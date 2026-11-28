@@ -40,7 +40,15 @@ fn entity_namespace_command_surface_has_no_active_org_alias() {
         .assert()
         .code(2);
 
-    let describe_stdout = stdout_for(&["--describe"], 0);
+    // `--describe` lists the core commands only; `entity` is a hidden group, so
+    // its rows are read from the all-commands contract. Neither names `org`.
+    let public_text = String::from_utf8(stdout_for(&["--describe"], 0)).expect("describe is UTF-8");
+    assert!(!public_text.contains("canon org"));
+    assert!(!public_text.contains("org run"));
+    assert!(!public_text.contains("canon_org"));
+    assert!(!public_text.contains("canon entity run"));
+
+    let describe_stdout = stdout_for(&["capabilities", "--json", "--all"], 0);
     let describe_text = String::from_utf8(describe_stdout.clone()).expect("describe is UTF-8");
     assert!(!describe_text.contains("canon org"));
     assert!(!describe_text.contains("org run"));
@@ -185,7 +193,8 @@ fn entity_namespace_rejects_removed_resolve_and_advertises_entity_link() {
         "removed top-level resolve command must not emit structured legacy JSON"
     );
 
-    let describe = json_stdout(&["--describe"], 0);
+    // `entity` is a hidden group: its rows are in the all-commands contract.
+    let describe = json_stdout(&["capabilities", "--json", "--all"], 0);
     let subcommands = describe["commands"]
         .as_array()
         .expect("describe subcommands");
@@ -194,7 +203,7 @@ fn entity_namespace_rejects_removed_resolve_and_advertises_entity_link() {
             .iter()
             .any(|entry| entry["name"].as_str() == Some("entity link")),
         cfg!(feature = "workbench"),
-        "describe must expose entity link exactly when the binary has it"
+        "the all-commands contract must expose entity link exactly when the binary has it"
     );
     assert!(
         subcommands.iter().all(|entry| !entry["name"]

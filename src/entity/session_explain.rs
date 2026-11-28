@@ -242,7 +242,7 @@ pub fn explain(request: SessionExplainRequest) -> Result<SessionExplainOutput, R
             to_move_up: Vec::new(),
             committed: None,
             next_command: Some(format!(
-                "canon entity session status {} --emit json",
+                "canon session status {} --emit json",
                 session.display()
             )),
         });
@@ -288,7 +288,7 @@ pub fn explain(request: SessionExplainRequest) -> Result<SessionExplainOutput, R
         to_move_up,
         committed,
         next_command: Some(format!(
-            "canon entity session status {} --emit json",
+            "canon session status {} --emit json",
             session.display()
         )),
     })
@@ -301,7 +301,7 @@ pub fn what_if(session: &Path, rules: &Path, extra: &Path) -> Result<SessionWhat
         explain_refusal(
             format!("Unable to read what-if input {}: {error}", extra.display()),
             json!({"path": extra.display().to_string(), "writes_performed": false}),
-            "Provide a readable JSONL file, then rerun canon entity session solve --what-if",
+            "Provide a readable JSONL file, then rerun canon session solve --what-if",
         )
     })?;
     let scratch = scratch_copy(&source, &extra_lines)?;
@@ -316,7 +316,7 @@ pub fn what_if(session: &Path, rules: &Path, extra: &Path) -> Result<SessionWhat
             explain_refusal(
                 format!("what-if line {} is invalid JSON: {error}", line_index + 1),
                 json!({"line": line_index + 1, "writes_performed": false}),
-                "Fix the what-if JSONL, then rerun canon entity session solve --what-if",
+                "Fix the what-if JSONL, then rerun canon session solve --what-if",
             )
         })?;
         if value.get("obs_id").is_some() {
@@ -393,7 +393,7 @@ pub fn what_if(session: &Path, rules: &Path, extra: &Path) -> Result<SessionWhat
         changes,
         rejected,
         next_command: Some(format!(
-            "canon entity session solve {} --rules {} --emit json",
+            "canon session solve {} --rules {} --emit json",
             session.display(),
             rules.display()
         )),
@@ -456,7 +456,7 @@ fn resolve_target(
         return Err(explain_refusal(
             format!("Session explain target '{query}' was not found"),
             json!({"query": query, "writes_performed": false}),
-            "Run canon entity session status for available session state, then rerun explain",
+            "Run canon session status for available session state, then rerun explain",
         ));
     };
     Ok(ResolvedTarget {
@@ -662,7 +662,7 @@ pub(crate) fn read_solve_hashed(session: &Path) -> Result<(SessionSolveArtifact,
             explain_refusal(
                 "Session solve generation is missing solve/solve.json",
                 json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": false}),
-                "Run canon entity session solve, then rerun explain",
+                "Run canon session solve, then rerun explain",
             )
         })?;
     let solve_hash = crate::witness::hash_bytes(bytes);
@@ -672,7 +672,7 @@ pub(crate) fn read_solve_hashed(session: &Path) -> Result<(SessionSolveArtifact,
             explain_refusal(
                 format!("Session solve artifact is invalid: {error}"),
                 json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": false}),
-                "Run canon entity session solve, then rerun explain",
+                "Run canon session solve, then rerun explain",
             )
         })
 }
@@ -685,14 +685,14 @@ pub(crate) fn read_manifest(session: &Path) -> Result<SessionManifest, Refusal> 
             explain_refusal(
                 "Session manifest generation is missing session/session.json",
                 json!({"stream": SESSION_MANIFEST_STREAM_ID, "writes_performed": false}),
-                "Run canon entity session init, then rerun explain",
+                "Run canon session init, then rerun explain",
             )
         })?;
     serde_json::from_slice(bytes).map_err(|error| {
         explain_refusal(
             format!("Session manifest is invalid: {error}"),
             json!({"stream": SESSION_MANIFEST_STREAM_ID, "writes_performed": false}),
-            "Run canon entity session init, then rerun explain",
+            "Run canon session init, then rerun explain",
         )
     })
 }

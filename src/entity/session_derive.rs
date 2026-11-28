@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `canon entity session derive`: Canon's existing entity operators run over
+//! `canon session derive`: Canon's existing entity operators run over
 //! the session's observations and append what they find to the session as
 //! canon.evidence.v1 records, through the same assert path an agent uses.
 //!
@@ -43,12 +43,76 @@ use std::{
 
 pub const SESSION_DERIVE_VERSION: &str = "canon.entity.session.derive.v1";
 const DERIVE_WORK_DIR: &str = "derive-work";
+const DERIVE_DEFAULTS_DIR: &str = "derive-defaults";
+
+/// The profile `derive` runs when the caller passes none: spellings that are
+/// equal once case, punctuation and legal form are removed become
+/// `name_equivalent`, person names are compared in their parsed form, and
+/// stated alternates (dba, fka) and member lists are read out of one surface.
+/// It declares no keys: solve derives `same_key` evidence on its own.
+pub const DEFAULT_DERIVE_PROFILE: &str = r#"profile: canon_session_default
+version: 0.1.0
+entity_type: organisation
+identity_semantics: same_normalized_name
+canonical_type: org
+required_fields: [source_row_id, surface]
+normalized_views:
+  core:
+    operators: [legal_basename]
+  row_key:
+    operators: [ascii_trim_upper]
+  person:
+    operators: [person_name]
+  structure:
+    operators: [name_structure]
+prepare:
+  primary_surface_fields: [surface]
+  canonical_surface_normalized_view: core
+  normalized_view_fields:
+    core: surface
+    row_key: source_row_id
+    person: surface
+    structure: surface
+  surface_key_fields: [row_key]
+  provenance_fields: [source_row_id, origin]
+blocking:
+  operators:
+    - op: exact_identity
+      view: core
+evidence:
+  support:
+    - op: exact_view
+      view: core
+  cannot_link:
+    - op: protected_token_conflict
+      view: core
+      params:
+        score_units: "0"
+  relation_hints:
+    - op: cross_profile_alignment
+      params:
+        merge_authorized: "false"
+        review_policy: relation_hint_only
+patch_namespaces:
+  aliases: canon_session_default.aliases
+  distinct: canon_session_default.distinct
+  relations: canon_session_default.relations
+solve:
+  hard_cannot_link: contradiction
+  standalone_surfaces: include
+"#;
+
+/// The strategy `derive` runs when the caller passes none.
+pub const DEFAULT_DERIVE_STRATEGY: &str =
+    "block:\n  preflight: false\n  max_candidates_per_run: 5000000\n";
 
 #[derive(Debug, Clone)]
 pub struct SessionDeriveRequest {
     pub session: PathBuf,
-    pub profile: String,
-    pub strategy: PathBuf,
+    /// `None` runs [`DEFAULT_DERIVE_PROFILE`].
+    pub profile: Option<String>,
+    /// `None` runs [`DEFAULT_DERIVE_STRATEGY`].
+    pub strategy: Option<PathBuf>,
     /// Registry aliases are candidates for the session's surfaces (day two).
     /// `false` is `--no-registry-candidates`.
     pub registry_candidates: bool,
@@ -149,7 +213,7 @@ fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path, what: &str) -> Result<V
                 path.display()
             ),
             json!({"writes_performed": false}),
-            "Rerun canon entity session derive",
+            "Rerun canon session derive",
         )
     })?;
     text.lines()
@@ -159,7 +223,7 @@ fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path, what: &str) -> Result<V
                 explain_refusal(
                     format!("The derive {what} is invalid: {error}"),
                     json!({"writes_performed": false}),
-                    "Rerun canon entity session derive",
+                    "Rerun canon session derive",
                 )
             })
         })
@@ -232,7 +296,7 @@ fn write_rows(
         explain_refusal(
             format!("Unable to write the derive rows file: {error}"),
             json!({"path": path.display().to_string(), "writes_performed": true}),
-            "Rerun canon entity session derive",
+            "Rerun canon session derive",
         )
     };
     let mut writer = csv::Writer::from_path(path).map_err(|error| io_error(error.to_string()))?;
@@ -695,7 +759,34 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
         )
     })?;
 
-    let loaded = load_prepare_profile_with_hash(&request.profile)?;
+    // The stages read a profile and a strategy from files. When the caller
+    // passes neither, the built-in ones are written beside the session's data.
+    let write_default = |name: &str, text: &str| -> Result<PathBuf, Refusal> {
+        let dir = session.join(DERIVE_DEFAULTS_DIR);
+        let path = dir.join(name);
+        fs::create_dir_all(&dir)
+            .and_then(|()| fs::write(&path, text))
+            .map_err(|error| {
+                explain_refusal(
+                    format!("Unable to write {}: {error}", path.display()),
+                    json!({"writes_performed": false}),
+                    "Check the session directory is writable, or pass --profile and --strategy",
+                )
+            })?;
+        Ok(path)
+    };
+    let profile = match &request.profile {
+        Some(profile) => profile.clone(),
+        None => write_default("profile.yaml", DEFAULT_DERIVE_PROFILE)?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let strategy = match &request.strategy {
+        Some(strategy) => strategy.clone(),
+        None => write_default("strategy.yaml", DEFAULT_DERIVE_STRATEGY)?,
+    };
+
+    let loaded = load_prepare_profile_with_hash(&profile)?;
     let (mut inert, relation_hints_not_executed) =
         split_inert(unwired_run_operators(&loaded.document));
     // derive runs same_slot itself; `entity run` does not
@@ -739,7 +830,7 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
             explain_refusal(
                 format!("No committed session observations are available: {error}"),
                 json!({"writes_performed": false}),
-                "Run canon entity session ingest, then rerun derive",
+                "Run canon session ingest, then rerun derive",
             )
         })?;
     let mut observations = shard_lines(&snapshot, "observations/")
@@ -756,7 +847,7 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
         return Err(explain_refusal(
             "The session has no observations to derive evidence from",
             json!({"writes_performed": false}),
-            "Run canon entity session ingest, then rerun derive",
+            "Run canon session ingest, then rerun derive",
         ));
     }
     let candidate_rows = if request.registry_candidates {
@@ -804,8 +895,8 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
     let stage_dir = work_dir.join("stages");
     let result = run_entity_workbench(EntityRunRequest {
         rows: &rows_path,
-        profile: &request.profile,
-        strategy: &request.strategy,
+        profile: &profile,
+        strategy: &strategy,
         registry: Path::new(&registry.path),
         work_dir: &stage_dir,
     })?;
@@ -1269,7 +1360,7 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
         explain_refusal(
             format!("Unable to write {}: {error}", assertions_path.display()),
             json!({"writes_performed": true}),
-            "Rerun canon entity session derive",
+            "Rerun canon session derive",
         )
     })?;
     let asserted = assert_evidence(SessionAssertRequest {

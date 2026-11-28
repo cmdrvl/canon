@@ -157,13 +157,33 @@ fn entity_namespace_migration_public_surfaces_expose_entity_not_org() {
         );
     }
 
-    let describe_text = command_text(&["--describe"], 0);
-    let describe_json: Value = serde_json::from_str(&describe_text).expect("describe JSON");
-    assert_operator_surface("canon --describe", &describe_text, &describe_json, &fixture);
+    // `entity` is a hidden group: `canon --describe` and operator.json list the
+    // core commands only, and the entity rows are in the all-commands contract.
+    let public_text = command_text(&["--describe"], 0);
+    assert_forbidden_tokens_absent(
+        "canon --describe",
+        &public_text,
+        &fixture.public_surface.forbidden_public_tokens,
+    );
 
-    let operator_text = fs::read_to_string(fixture_path("operator.json")).expect("operator.json");
+    let describe_text = command_text(&["capabilities", "--json", "--all"], 0);
+    let describe_json: Value = serde_json::from_str(&describe_text).expect("describe JSON");
+    assert_operator_surface(
+        "canon capabilities --json --all",
+        &describe_text,
+        &describe_json,
+        &fixture,
+    );
+
+    let operator_text =
+        fs::read_to_string(fixture_path("operator.all.json")).expect("operator.all.json");
     let operator_json: Value = serde_json::from_str(&operator_text).expect("operator JSON");
-    assert_operator_surface("operator.json", &operator_text, &operator_json, &fixture);
+    assert_operator_surface(
+        "operator.all.json",
+        &operator_text,
+        &operator_json,
+        &fixture,
+    );
 
     let robot_docs = command_text(&["doctor", "robot-docs"], 0);
     assert_forbidden_tokens_absent(

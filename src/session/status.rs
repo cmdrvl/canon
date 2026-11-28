@@ -96,19 +96,17 @@ pub fn next_command(inputs: &NextCommandInputs<'_>) -> Option<String> {
     let session = inputs.session;
     if !inputs.observations_present {
         return Some(format!(
-            "canon entity session ingest {session} <OBSERVATIONS.jsonl>"
+            "canon session ingest {session} <OBSERVATIONS.jsonl>"
         ));
     }
     if !inputs.solve_present || inputs.stale {
         return Some(format!(
-            "canon entity session solve {session} --rules {}",
+            "canon session solve {session} --rules {}",
             inputs.rules.unwrap_or("<RULES.yaml>")
         ));
     }
     if inputs.uncommitted_accepted_clusters > 0 {
-        return Some(format!(
-            "canon entity session commit {session} --bump patch"
-        ));
+        return Some(format!("canon session commit {session} --bump patch"));
     }
     None
 }
@@ -158,7 +156,7 @@ fn not_a_session(work_dir: &Path) -> Refusal {
         ),
         detail: json!({"session": work_dir.display().to_string(), "writes_performed": false}),
         next_command: Some(format!(
-            "Run canon entity session init --work-dir {} ...",
+            "Run canon session init --work-dir {} ...",
             work_dir.display()
         )),
     }
@@ -399,7 +397,7 @@ mod tests {
         assert!(
             next_command(&state)
                 .unwrap()
-                .starts_with("canon entity session ingest work/s")
+                .starts_with("canon session ingest work/s")
         );
 
         let mut state = inputs();
@@ -407,7 +405,7 @@ mod tests {
         assert!(
             next_command(&state)
                 .unwrap()
-                .starts_with("canon entity session solve work/s --rules")
+                .starts_with("canon session solve work/s --rules")
         );
 
         let mut state = inputs();
@@ -416,7 +414,7 @@ mod tests {
         state.rules = Some("rules.yaml");
         assert_eq!(
             next_command(&state).as_deref(),
-            Some("canon entity session solve work/s --rules rules.yaml"),
+            Some("canon session solve work/s --rules rules.yaml"),
             "a stale solve outranks uncommitted clusters"
         );
 
@@ -424,7 +422,7 @@ mod tests {
         state.uncommitted_accepted_clusters = 2;
         assert_eq!(
             next_command(&state).as_deref(),
-            Some("canon entity session commit work/s --bump patch")
+            Some("canon session commit work/s --bump patch")
         );
 
         assert_eq!(

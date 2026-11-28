@@ -553,7 +553,7 @@ fn export_without_a_commit_refuses_and_names_commit() {
         refusal["refusal"]["next_command"]
             .as_str()
             .unwrap()
-            .contains("canon entity session commit"),
+            .contains("canon session commit"),
         "{refusal}"
     );
     assert!(read_tree(out.path()).is_empty(), "nothing written");

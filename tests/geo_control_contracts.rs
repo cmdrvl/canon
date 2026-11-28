@@ -71,7 +71,8 @@ const CAPABILITIES_SCHEMA: &str = include_str!("../schemas/canon.geo.capabilitie
 const INVENTORY_SCHEMA: &str =
     include_str!("../schemas/canon.geo.regional_inventory.v1.schema.json");
 const BUDGET_SCHEMA: &str = include_str!("../schemas/canon.geo.resource_budget.v0.schema.json");
-const OPERATOR_JSON: &str = include_str!("../operator.json");
+// `geo` is a hidden group: its rows are in the all-commands manifest only.
+const OPERATOR_JSON: &str = include_str!("../operator.all.json");
 
 const PRIMARY_GEO_ROWS: [&str; 7] = [
     "geo capabilities",

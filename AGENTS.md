@@ -74,7 +74,7 @@ industry ontology, provider knowledge, or probabilistic runtime lookup.
 | `src/lookup.rs` | The production exact lookup: dedup, match precedence |
 | `src/registry/`, `src/registry.rs`, `src/registry_lint.rs` | Registry loading, validation, SQLite index, maintenance commands, lint |
 | `src/session/` | Session workspace layer: registry binding, intake, status |
-| `src/entity/session/`, `src/entity/session_*.rs` | The evidence-session engine behind `canon entity session` |
+| `src/entity/session/`, `src/entity/session_*.rs` | The evidence-session engine behind `canon session` (`canon entity session` is the earlier spelling and still parses) |
 | `src/evidence/` | Evidence IR types (mounted as `entity::evidence_ir` by `#[path]`) |
 | `src/entity/` | Build-time entity workbench artifacts, cluster/link flows, review, and promotion |
 | `src/org/` | **Live despite the name.** The files of `entity::runtime`, mounted by `#[path = "../org/..."]` in `src/entity/runtime.rs`; `src/session/` uses its types and `src/registry/identity.rs` uses `runtime::incumbent`. Never delete or treat as dead |
@@ -86,7 +86,8 @@ industry ontology, provider knowledge, or probabilistic runtime lookup.
 | `src/witness.rs` | Witness append behavior (BLAKE3 hashing) |
 
 Module status, the `#[path]` mounts, and which modules only the legacy workbench commands use are in "Active vs legacy source surface" in [`docs/IDENTITY_ARCHITECTURE.md`](./docs/IDENTITY_ARCHITECTURE.md). Check that map before you delete or move anything under `src/`.
-| `operator.json` | Machine-readable operator contract |
+| `operator.all.json` | The hand-maintained operator contract: a row for every command, including the hidden groups (`geo`, `entity`, `strategy`, `inbox`, `package`, `project`, `temporal`). Edit this one |
+| `operator.json` | The public operator contract, exactly what `canon --describe` prints: `operator.all.json` without the hidden groups. Do not edit it by hand; after changing `operator.all.json`, rebuild and run `canon --describe` into it (no trailing newline). `tests/contract_parity.rs` fails when it is stale |
 | `docs/PLAN_CANON.md` | Full specification |
 | `docs/ENTITY_WORKBENCH_AGENT_GUIDE.md` | `canon entity` how-to and operator catalog (which profile operators `run` executes) |
 | `docs/CANON_GEO_AGENT_ARCHITECTURE.md` | Geo abstraction tower, control loop, resumability, and agent API target |

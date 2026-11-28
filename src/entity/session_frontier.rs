@@ -380,7 +380,7 @@ pub fn frontier_partitioned(
                 "stale_reasons": stale,
                 "writes_performed": false,
             }),
-            "Run canon entity session solve, then rerun frontier",
+            "Run canon session solve, then rerun frontier",
         ));
     }
     let snapshot = open_stream(&session, SESSION_OBSERVATIONS_STREAM_ID)?;
@@ -1562,7 +1562,7 @@ fn resolve_seed(
         return Err(explain_refusal(
             format!("Frontier seed entity '{query}' was not found"),
             json!({"seed_entity": query, "writes_performed": false}),
-            "Run canon entity session status for the session state, then rerun frontier",
+            "Run canon session status for the session state, then rerun frontier",
         ));
     }
     let mut linked = BTreeSet::new();

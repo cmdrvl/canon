@@ -5,6 +5,12 @@ the JSON output shape. The [README](../README.md) describes the core; this file
 is the complete list. A test (`tests/contract_parity.rs`) fails if a compiled
 command or flag is missing from the first block below.
 
+`canon --help` and `canon --describe` list the lookup, `registry`, `session`,
+`doctor`, `capabilities` and `robot-docs`. The other groups below (`geo`,
+`entity`, `strategy`, `inbox`, `package`, `project`, `temporal`) are hidden from
+both but still run; `canon capabilities --json --all` includes their rows.
+`canon entity session ...` is the earlier spelling of `canon session ...`.
+
 ## CLI Reference
 
 ```bash
@@ -13,7 +19,7 @@ canon doctor [--json]
 canon doctor capabilities [--json]
 canon doctor triage [--json]
 canon doctor robot-docs
-canon capabilities [--json]
+canon capabilities [--json [--all]]
 canon robot-docs guide
 canon doctor health [--json]          # deprecated alias of `canon doctor [--json]`
 canon doctor --robot-triage           # deprecated alias of `canon doctor triage --json`
@@ -102,22 +108,22 @@ canon strategy list --registry <DIR> [--key-type schema|task] [--grade operator-
 canon strategy explain --registry <DIR> (--schema <SCHEMA.json>|--task <TASK>) --skill <SKILL.md>|--skill-hash <HASH> [--emit json|summary]
 canon strategy diff --old <OLD_DIR> --new <NEW_DIR> [--emit json|summary]
 canon entity run <ROWS> [--profile <PROFILE>] --strategy <YAML> --registry <DIR> [--work-dir <DIR>] [--cache-mode enabled|disabled] [--suite <DIR>] [--emit json|summary] [--no-witness]
-canon entity session init --goal <GOAL> (--registry <REGISTRY_DIR> | --registries <MAP_YAML>) --work-dir <DIR> [--entity-kind <KIND>] [--registry-id <ID>] [--prefix <PREFIX>] [--zero-pad <N>] [--emit json|summary]
-canon entity session ingest <SESSION> <OBSERVATIONS.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
-canon entity session assert <SESSION> <EVIDENCE.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
-canon entity session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>] [--emit json|summary]
-canon entity session rules init [--out <RULES.yaml>] [--emit json|summary]
-canon entity session rules validate <RULES.yaml> [--emit json|summary]
-canon entity session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]
-canon entity session status <SESSION> [--rules <RULES.yaml>] [--emit json|summary]
-canon entity session explain <SESSION> <OBS_ID|SURFACE|cluster:CLUSTER_ID> [--emit json|summary]
-canon entity session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--emit json|summary]
-canon entity session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--emit json|summary]
-canon entity session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]
-canon entity session next <SESSION> [--seed-entity <SURFACE_OR_ID>]
-canon entity session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]
-canon entity session derive <SESSION> --profile <PROFILE.yaml> --strategy <STRATEGY.yaml> [--no-registry-candidates] [--emit json|summary]
-canon entity session sample <SESSION> [--stratum tier_a|tier_b|tier_c|standalone|neighbourhood] [--count <N>] [--seed <SEED>] [--entity-type <TYPE>] [--blind] [--seed-entity <SURFACE_OR_ID>] [--score <LABELS.jsonl>] [--emit jsonl|json|summary]
+canon session init --goal <GOAL> (--registry <REGISTRY_DIR> | --registries <MAP_YAML>) --work-dir <DIR> [--entity-kind <KIND>] [--registry-id <ID>] [--prefix <PREFIX>] [--zero-pad <N>] [--emit json|summary]
+canon session ingest <SESSION> <OBSERVATIONS.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
+canon session assert <SESSION> <EVIDENCE.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
+canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>] [--emit json|summary]
+canon session rules init [--out <RULES.yaml>] [--emit json|summary]
+canon session rules validate <RULES.yaml> [--emit json|summary]
+canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]
+canon session status <SESSION> [--rules <RULES.yaml>] [--emit json|summary]
+canon session explain <SESSION> <OBS_ID|SURFACE|cluster:CLUSTER_ID> [--emit json|summary]
+canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--emit json|summary]
+canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--emit json|summary]
+canon session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]
+canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]
+canon session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]
+canon session derive <SESSION> [--profile <PROFILE.yaml>] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary]
+canon session sample <SESSION> [--stratum tier_a|tier_b|tier_c|standalone|neighbourhood] [--count <N>] [--seed <SEED>] [--entity-type <TYPE>] [--blind] [--seed-entity <SURFACE_OR_ID>] [--score <LABELS.jsonl>] [--emit jsonl|json|summary]
 canon entity link <REFERENCE> <TARGET> [--profile <PROFILE>] --strategy <YAML> --registry <DIR> [--work-dir <DIR>] [--suite <DIR>] [--gold <JSONL>] [--write-back] [--emit json|summary] [--cache-mode enabled|disabled] [--max-candidates <N>] [--max-rows <N>] [--max-bytes <N>] [--no-witness]
 canon entity calibrate sweep <RESULT|EVIDENCE> --gold <GOLD.jsonl> --strategy <STRATEGY.yaml> [--emit json|summary]
 canon entity calibrate em <EVIDENCE.jsonl> --strategy <STRATEGY.yaml> [--emit json|summary]

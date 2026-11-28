@@ -1,6 +1,6 @@
 [package]
 name = "canon"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 license = "MIT"
 
@@ -917,7 +917,7 @@ name = "temporal_relation_cli"
 required-features = ["integration"]
 
 # Targets that also need `geo` or `workbench`: every geo_* target, and the
-# contract targets that compare the whole CLI surface with operator.json.
+# contract targets that compare the whole CLI surface with operator.all.json.
 [[test]]
 name = "canon_v1_contract_inventory"
 required-features = ["geo", "workbench", "integration"]

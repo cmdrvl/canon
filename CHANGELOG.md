@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.18.0 — 2026-11-28
+
+`canon --help` and `canon --describe` now show what canon is for: lookup,
+registries and evidence sessions. Nothing was removed from the binary.
+
+Changed:
+
+- Evidence sessions are `canon session ...`. `canon entity session ...` still
+  parses and takes the same arguments. Messages, refusals and `next_command`
+  values now print the `canon session` spelling; a script that matches those
+  strings needs updating.
+- `canon --help` lists `doctor`, `capabilities`, `robot-docs`, `registry` and
+  `session`. `geo`, `entity`, `strategy`, `inbox`, `package`, `project` and
+  `temporal` are hidden: they run when called and `canon <group> --help` works.
+- `canon --describe`, `canon capabilities --json` and `operator.json` list 42
+  commands instead of 118. `canon capabilities --json --all` prints the contract
+  with the hidden groups' rows. A client that read geo or entity rows from
+  `--describe` must add `--all`. In the repository, `operator.all.json` is the
+  hand-maintained file and `operator.json` is generated from it.
+- `canon session derive <SESSION>` runs without `--profile` and `--strategy`. It
+  then uses a built-in name comparison (case, punctuation, legal form,
+  person-name order, stated alternates) and writes the two files it used to
+  `<SESSION>/derive-defaults/`. Passing both flags behaves as before.
+
+Fixed:
+
+- A pair with a `distinct` veto was reported twice by `session solve` and
+  `session frontier`: once as vetoed and once as a review pair open to
+  corroboration. It is now listed once, as needing a human. The `review` count
+  from `solve` is lower by the number of such pairs.
+- A `distinct` assertion with no `basis.authority` named the missing field as
+  `authority`. The refusal now says `basis.authority` and gives the two accepted
+  values (`reviewed`, `authoritative_incompatibility`). The code is still
+  `missing_field:authority`.
+
 ## 0.17.0 — 2026-11-28
 
 canon is now presented as three things: exact lookup, versioned registries and

@@ -53,15 +53,17 @@ fn assert_nothing_written(dir: &Path) {
 }
 
 /// True when this binary has the `canon geo` commands. Read from the binary's
-/// own `--describe` contract, which lists only the commands it was compiled
-/// with, so the answer is right in every build profile.
+/// own all-commands contract (`capabilities --json --all`), which lists only
+/// the commands it was compiled with, so the answer is right in every build
+/// profile. `--describe` never lists `geo`: it is a hidden group.
 fn geo_compiled(dir: &Path) -> bool {
-    let run = run_canon(dir, &["--describe"], &[]);
+    let run = run_canon(dir, &["capabilities", "--json", "--all"], &[]);
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
-    let manifest: Value = serde_json::from_str(&run.stdout).expect("--describe emits JSON");
+    let manifest: Value =
+        serde_json::from_str(&run.stdout).expect("capabilities --json --all emits JSON");
     manifest["commands"]
         .as_array()
-        .expect("--describe lists commands")
+        .expect("the all-commands contract lists commands")
         .iter()
         .any(|entry| {
             entry["name"]

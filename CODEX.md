@@ -59,7 +59,8 @@ on `main`; release packaging and Homebrew tap updates are in
 
 ## Session Caveats
 
-Keep `operator.json`, `canon --describe`, README examples, and
+Keep `operator.all.json` (hand-maintained, every command), `operator.json`
+(generated: `canon --describe`), README examples, and
 [docs/PLAN_CANON.md](./docs/PLAN_CANON.md) aligned when CLI behavior changes.
 Registry maintenance commands author flat exact-match entries; do not document
 or implement fuzzy lookup in the core path.

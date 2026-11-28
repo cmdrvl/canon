@@ -893,7 +893,7 @@ fn rules_refusal(
         message: format!("Rules YAML path {yaml_path}: {}", message.into()),
         detail,
         next_command: Some(format!(
-            "Fix {yaml_path} in {}, then rerun canon entity session rules validate",
+            "Fix {yaml_path} in {}, then rerun canon session rules validate",
             path.display()
         )),
     }

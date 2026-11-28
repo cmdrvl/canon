@@ -680,7 +680,7 @@ fn sample_refusal(message: impl Into<String>, detail: Value) -> Refusal {
         code: RefusalCode::EEntityArtifactContract,
         message: message.into(),
         detail,
-        next_command: Some("Run canon entity session solve, then rerun session sample".to_string()),
+        next_command: Some("Run canon session solve, then rerun session sample".to_string()),
     }
 }
 

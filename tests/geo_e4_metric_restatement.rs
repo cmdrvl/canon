@@ -32,7 +32,8 @@ const DENOMINATOR_RESTATEMENT_FILES: [&str; 15] = [
     "scripts/geo_measurements/fixtures/e4_gsf_property_row_binding_2026-09-08/measurement.json",
     "scripts/geo_measurements/fixtures/e4_rho_admission_policy_2026-09-08/measurement.json",
     "scripts/geo_measurements/fixtures/e4_denominator_deficit_2026-09-08/measurement.json",
-    "operator.json",
+    // The geo rows are in the all-commands manifest; `geo` is a hidden group.
+    "operator.all.json",
 ];
 
 #[test]
@@ -65,7 +66,7 @@ fn truth_exclusion_report_without_incomplete_count_is_rejected() {
 fn restated_denominator_reports_keep_previous_and_current_denominators() {
     for path in DENOMINATOR_RESTATEMENT_FILES {
         let report = read_json(path);
-        if path == "operator.json" {
+        if path == "operator.all.json" {
             let rendered = serde_json::to_string(&report).expect("operator renders");
             assert!(rendered.contains("77-subject E4 gate"), "{path}");
             assert!(rendered.contains("previously reported as 79"), "{path}");

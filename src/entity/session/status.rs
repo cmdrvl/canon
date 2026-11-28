@@ -1,4 +1,4 @@
-//! `canon entity session status` (bd-vdcw.5): where an evidence session stands,
+//! `canon session status` (bd-vdcw.5): where an evidence session stands,
 //! computed from the published streams and never stored.
 //!
 //! The entity-free part (stream heads, staleness reasons, the commit receipt
@@ -309,14 +309,14 @@ pub fn session_status(request: SessionStatusRequest) -> Result<SessionStatusOutp
                 solve_refusal(
                     "Session solve generation is missing solve/solve.json",
                     json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": false}),
-                    "Rerun canon entity session solve",
+                    "Rerun canon session solve",
                 )
             })?;
         let artifact = serde_json::from_slice::<SessionSolveArtifact>(bytes).map_err(|error| {
             solve_refusal(
                 format!("Session solve artifact is invalid: {error}"),
                 json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": false}),
-                "Rerun canon entity session solve",
+                "Rerun canon session solve",
             )
         })?;
         let solve_hash = hash_bytes(bytes);
@@ -431,14 +431,14 @@ fn count_unreceipted_observations(
             solve_refusal(
                 format!("Observation shard {logical_path} is missing"),
                 json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
-                "Repair the observation stream, then rerun canon entity session status",
+                "Repair the observation stream, then rerun canon session status",
             )
         })?;
         let text = std::str::from_utf8(bytes).map_err(|error| {
             solve_refusal(
                 format!("Observation shard {logical_path} is not UTF-8: {error}"),
                 json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
-                "Repair the observation stream, then rerun canon entity session status",
+                "Repair the observation stream, then rerun canon session status",
             )
         })?;
         for (line_index, line) in text.lines().enumerate() {
@@ -456,7 +456,7 @@ fn count_unreceipted_observations(
                         "line": line_index + 1,
                         "writes_performed": false
                     }),
-                    "Repair the observation stream, then rerun canon entity session status",
+                    "Repair the observation stream, then rerun canon session status",
                 )
             })?;
             let source = value.get("source").and_then(serde_json::Value::as_object);

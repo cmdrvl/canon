@@ -804,9 +804,31 @@ pub fn public_leaf_commands_from(command: &Command) -> Vec<String> {
         .collect()
 }
 
+/// Leaf commands of the public surface: what `canon --help` lists.
 pub fn public_leaf_long_flags_from(command: &Command) -> Vec<PublicLeafLongFlags> {
+    leaf_long_flags_from(command, ManifestScope::Public)
+}
+
+/// Leaf commands of the whole CLI, including the hidden groups.
+// Path-included integration tests compile this public lib helper as a private module.
+#[allow(dead_code)]
+pub fn all_leaf_long_flags_from(command: &Command) -> Vec<PublicLeafLongFlags> {
+    leaf_long_flags_from(command, ManifestScope::All)
+}
+
+/// Leaf command names of the whole CLI, including the hidden groups.
+// Path-included integration tests compile this public lib helper as a private module.
+#[allow(dead_code)]
+pub fn all_leaf_commands_from(command: &Command) -> Vec<String> {
+    all_leaf_long_flags_from(command)
+        .into_iter()
+        .map(|surface| surface.command)
+        .collect()
+}
+
+fn leaf_long_flags_from(command: &Command, scope: ManifestScope) -> Vec<PublicLeafLongFlags> {
     let command = built_command(command);
-    let mut surfaces = compiled_command_surfaces(&command)
+    let mut surfaces = compiled_command_surfaces(&command, scope)
         .into_iter()
         .filter(|surface| surface.leaf)
         .map(|surface| PublicLeafLongFlags {
@@ -846,24 +868,53 @@ pub fn command_behavior_metadata() -> Vec<OperatorBehaviorMetadata> {
     metadata
 }
 
-const EMBEDDED_OPERATOR_JSON: &str = include_str!("../operator.json");
+/// `operator.all.json`: the hand-maintained `operator.v1` document with a row
+/// for every command the CLI can run, including the hidden groups.
+const EMBEDDED_ALL_COMMANDS_JSON: &str = include_str!("../operator.all.json");
 
-/// The embedded `operator.json` text, an `operator.v1` document, restricted to
-/// the commands this build has.
+/// Top-level command groups that are hidden from `canon --help` and left out of
+/// the public `operator.v1` document. They still run when called.
+/// `canon entity session` is the earlier spelling of `canon session`; it is
+/// covered by the `session` rows and has none of its own.
+pub const HIDDEN_COMMAND_GROUPS: &[&str] = &[
+    "entity", "geo", "inbox", "package", "project", "strategy", "temporal",
+];
+
+const SESSION_ALIAS: &str = "entity session";
+
+/// The public `operator.v1` document: `operator.all.json` without the hidden
+/// command groups.
 ///
 /// `canon --describe`, `canon capabilities --json` and the `contract` of
 /// `canon doctor capabilities --json` all render this one value, so the three
 /// cannot drift apart (spine-rules `r006_capabilities_json_matches_describe` and
-/// `family_doctor_capabilities_conforms` assert it). Anything that narrows the
-/// manifest for a build belongs in this function.
+/// `family_doctor_capabilities_conforms` assert it). The checked-in
+/// `operator.json` is a copy of it (`canon --describe > operator.json`), and
+/// `contract_parity` fails when the two differ.
 ///
-/// A build with every feature returns `operator.json` byte for byte. A build
-/// without a feature drops that feature's command rows and `invocation.usage`
-/// lines, so `--describe` and `doctor` never advertise a command the binary
-/// lacks. The narrower form is re-serialised, so its keys come out sorted.
+/// The document is re-serialised, so its keys come out sorted.
 // Path-included integration tests compile this public lib helper as a private module.
 #[allow(dead_code)]
 pub fn embedded_operator_manifest() -> std::borrow::Cow<'static, str> {
+    static PUBLIC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    std::borrow::Cow::Borrowed(
+        PUBLIC
+            .get_or_init(|| {
+                manifest_without_commands(EMBEDDED_ALL_COMMANDS_JSON, HIDDEN_COMMAND_GROUPS)
+            })
+            .as_str(),
+    )
+}
+
+/// `operator.all.json` restricted to the commands this build has: the public
+/// commands and the hidden groups. `canon doctor` checks the compiled CLI
+/// against it.
+///
+/// A build with every feature returns the file byte for byte. A build without
+/// a feature drops that feature's rows and `invocation.usage` lines.
+// Path-included integration tests compile this public lib helper as a private module.
+#[allow(dead_code)]
+pub fn embedded_all_commands_manifest() -> std::borrow::Cow<'static, str> {
     let absent_roots: &[&str] = &[
         #[cfg(not(feature = "geo"))]
         "geo",
@@ -871,10 +922,10 @@ pub fn embedded_operator_manifest() -> std::borrow::Cow<'static, str> {
         "entity link",
     ];
     if absent_roots.is_empty() {
-        return std::borrow::Cow::Borrowed(EMBEDDED_OPERATOR_JSON);
+        return std::borrow::Cow::Borrowed(EMBEDDED_ALL_COMMANDS_JSON);
     }
     std::borrow::Cow::Owned(manifest_without_commands(
-        EMBEDDED_OPERATOR_JSON,
+        EMBEDDED_ALL_COMMANDS_JSON,
         absent_roots,
     ))
 }
@@ -920,17 +971,41 @@ pub fn stable_manifest_digest(manifest: &Value) -> String {
 
 // Path-included integration tests compile this public lib helper as a private module.
 #[allow(dead_code)]
+/// Check the public `operator.v1` document (`canon --describe`) against the
+/// commands `canon --help` lists.
 pub fn validate_operator_manifest_json(
     command: &Command,
     manifest_json: &str,
 ) -> OperatorManifestValidationReport {
+    validate_manifest_json(command, manifest_json, ManifestScope::Public)
+}
+
+/// Check `operator.all.json` against every compiled command, including the
+/// hidden groups.
+// Path-included integration tests compile this public lib helper as a private module.
+#[allow(dead_code)]
+pub fn validate_all_commands_manifest_json(
+    command: &Command,
+    manifest_json: &str,
+) -> OperatorManifestValidationReport {
+    validate_manifest_json(command, manifest_json, ManifestScope::All)
+}
+
+fn validate_manifest_json(
+    command: &Command,
+    manifest_json: &str,
+    scope: ManifestScope,
+) -> OperatorManifestValidationReport {
     match serde_json::from_str::<Value>(manifest_json) {
-        Ok(manifest) => validate_operator_manifest(command, &manifest),
+        Ok(manifest) => validate_manifest(command, &manifest, scope),
         Err(error) => OperatorManifestValidationReport {
             ok: false,
             manifest_digest: None,
             manifest_errors: vec![format!("operator manifest JSON parse failed: {error}")],
-            missing_leaf_commands: public_leaf_commands_from(command),
+            missing_leaf_commands: leaf_long_flags_from(command, scope)
+                .into_iter()
+                .map(|surface| surface.command)
+                .collect(),
             extra_operator_commands: Vec::new(),
             flag_drifts: Vec::new(),
             missing_required_fields: Vec::new(),
@@ -939,13 +1014,22 @@ pub fn validate_operator_manifest_json(
     }
 }
 
+/// Check a manifest against the commands `canon --help` lists.
 pub fn validate_operator_manifest(
     command: &Command,
     manifest: &Value,
 ) -> OperatorManifestValidationReport {
+    validate_manifest(command, manifest, ManifestScope::Public)
+}
+
+fn validate_manifest(
+    command: &Command,
+    manifest: &Value,
+    scope: ManifestScope,
+) -> OperatorManifestValidationReport {
     let command = built_command(command);
     let manifest_digest = Some(stable_manifest_digest(manifest));
-    let actual_all_surfaces = compiled_command_surfaces(&command)
+    let actual_all_surfaces = compiled_command_surfaces(&command, scope)
         .into_iter()
         .map(|surface| {
             (
@@ -1196,9 +1280,25 @@ struct OperatorPositionalArg {
     position: usize,
 }
 
-fn compiled_command_surfaces(command: &Command) -> Vec<CompiledCommandSurface> {
+/// Which compiled commands a manifest is compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestScope {
+    /// Every command, including the hidden groups.
+    All,
+    /// The commands `canon --help` lists.
+    Public,
+}
+
+fn compiled_command_surfaces(
+    command: &Command,
+    scope: ManifestScope,
+) -> Vec<CompiledCommandSurface> {
     let mut surfaces = Vec::new();
     for subcommand in visible_subcommands(command) {
+        if scope == ManifestScope::Public && HIDDEN_COMMAND_GROUPS.contains(&subcommand.get_name())
+        {
+            continue;
+        }
         collect_leaf_surface("", subcommand, &mut surfaces);
     }
     surfaces.sort_by(|left, right| left.command.cmp(&right.command));
@@ -1215,6 +1315,11 @@ fn collect_leaf_surface(
     } else {
         format!("{prefix} {}", command.get_name())
     };
+    // The earlier spelling of `canon session` parses into the same type, so it
+    // has no rows of its own.
+    if command_name == SESSION_ALIAS {
+        return;
+    }
     let flags = local_long_flags(command);
     let positionals = local_positionals(command);
     let subcommands = visible_subcommands(command);
@@ -2644,7 +2749,9 @@ mod tests {
             ]
         });
 
-        let report = validate_operator_manifest(&command, &manifest);
+        // `package` is a hidden group, so its rows are checked in the
+        // all-commands scope.
+        let report = validate_manifest(&command, &manifest, ManifestScope::All);
 
         assert!(
             report.manifest_errors.iter().any(|error| error.contains(
@@ -2867,8 +2974,41 @@ mod tests {
     }
 
     #[test]
-    fn embedded_manifest_advertises_only_compiled_commands() {
+    fn the_public_manifest_lists_no_hidden_group_and_every_session_command() {
         let manifest: Value = serde_json::from_str(&embedded_operator_manifest()).unwrap();
+        let names = manifest["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        for name in &names {
+            let root = name.split(' ').next().unwrap();
+            assert!(
+                !HIDDEN_COMMAND_GROUPS.contains(&root),
+                "hidden command in the public manifest: {name}"
+            );
+        }
+        for line in manifest["invocation"]["usage"].as_array().unwrap() {
+            let root = line.as_str().unwrap().split(' ').nth(1).unwrap_or("");
+            assert!(
+                !HIDDEN_COMMAND_GROUPS.contains(&root),
+                "hidden command in public usage: {line}"
+            );
+        }
+        assert!(names.iter().any(|name| name == "session init"));
+        assert!(names.iter().any(|name| name == "session frontier claim"));
+        assert!(names.iter().any(|name| name == "registry mint"));
+        assert!(
+            names.len() < 50,
+            "the public manifest is the core only, got {} commands",
+            names.len()
+        );
+    }
+
+    #[test]
+    fn the_all_commands_manifest_advertises_only_compiled_commands() {
+        let manifest: Value = serde_json::from_str(&embedded_all_commands_manifest()).unwrap();
         let has_geo = manifest["commands"].as_array().unwrap().iter().any(|row| {
             row["name"]
                 .as_str()
@@ -2888,8 +3028,8 @@ mod tests {
     }
 
     #[test]
-    fn embedded_manifest_advertises_workbench_leaves_only_when_compiled() {
-        let manifest: Value = serde_json::from_str(&embedded_operator_manifest()).unwrap();
+    fn the_all_commands_manifest_advertises_workbench_leaves_only_when_compiled() {
+        let manifest: Value = serde_json::from_str(&embedded_all_commands_manifest()).unwrap();
         let has_row = |leaf: &str| {
             manifest["commands"]
                 .as_array()
@@ -2914,8 +3054,10 @@ mod tests {
         }
         assert_eq!(has_row("entity link"), cfg!(feature = "workbench"));
         assert_eq!(has_usage("entity link"), cfg!(feature = "workbench"));
-        // The core session leaves are never filtered.
-        assert!(has_row("entity session init"));
+        // The core session leaves are never filtered, and the earlier spelling
+        // has no rows of its own.
+        assert!(has_row("session init"));
+        assert!(!has_row("entity session init"));
     }
 
     #[test]

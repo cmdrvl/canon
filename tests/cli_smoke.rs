@@ -1219,13 +1219,15 @@ fn entity_namespace_cli() {
         .assert()
         .failure();
 
+    // `entity` is a hidden group: `canon --describe` lists the core commands
+    // only, so the entity rows are read from the all-commands contract.
     let describe = Command::new(env!("CARGO_BIN_EXE_canon"))
-        .arg("--describe")
+        .args(["capabilities", "--json", "--all"])
         .assert()
         .success();
     let describe_stdout = String::from_utf8(describe.get_output().stdout.clone()).unwrap();
-    let describe_json: Value =
-        serde_json::from_str(&describe_stdout).expect("--describe should output valid JSON");
+    let describe_json: Value = serde_json::from_str(&describe_stdout)
+        .expect("capabilities --json --all should output valid JSON");
     // Regression guard: the embedded operator.json contract version must track the
     // crate version. A release bump that updates Cargo.toml but forgets operator.json
     // would otherwise ship a stale contract (and fail `doctor`).
@@ -1503,8 +1505,33 @@ fn test_describe_command() {
         "the pre-v1 spellings `version` and `subcommands` must be gone"
     );
     assert!(json["capabilities"].is_object());
+    // `--describe` lists the core commands; the hidden groups are in the
+    // all-commands contract, which has `entity link` exactly when the binary does.
+    let names = json["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"session solve") && names.contains(&"registry mint"));
+    for group in [
+        "entity", "geo", "strategy", "inbox", "package", "project", "temporal",
+    ] {
+        assert!(
+            !names
+                .iter()
+                .any(|name| *name == group || name.starts_with(&format!("{group} "))),
+            "--describe must not list the hidden group {group}"
+        );
+    }
+    let all_output = Command::new(env!("CARGO_BIN_EXE_canon"))
+        .args(["capabilities", "--json", "--all"])
+        .assert()
+        .success();
+    let all: Value = serde_json::from_slice(&all_output.get_output().stdout)
+        .expect("capabilities --json --all should output valid JSON");
     assert_eq!(
-        json["commands"]
+        all["commands"]
             .as_array()
             .unwrap()
             .iter()
@@ -1680,7 +1707,9 @@ fn test_doctor_robot_docs_is_plain_text_and_read_only() {
         .stdout(predicate::str::contains("canon doctor --json"))
         .stdout(predicate::str::contains("canon doctor triage --json"))
         .stdout(predicate::str::contains("deprecated_aliases:"))
-        .stdout(predicate::str::contains("entity:"))
+        .stdout(predicate::str::contains("sessions:"))
+        .stdout(predicate::str::contains("canon session init"))
+        .stdout(predicate::str::contains("other_groups:"))
         .stdout(predicate::str::contains("ENTITY_WORKBENCH_AGENT_GUIDE.md"))
         .stdout(predicate::str::contains("composition:"))
         .stdout(predicate::str::contains(

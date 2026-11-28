@@ -11,7 +11,9 @@ use std::{
 };
 
 const INVENTORY_JSON: &str = include_str!("fixtures/canon_v1/contract_inventory.json");
-const OPERATOR_JSON: &str = include_str!("../operator.json");
+// The inventory covers every shipped command, so it reads the all-commands
+// manifest, not the public one that `canon --describe` prints.
+const OPERATOR_JSON: &str = include_str!("../operator.all.json");
 const REQUIRED_SPECIAL_SURFACES: &[&str] = &[
     "canon <INPUT>",
     "canon",
@@ -585,6 +587,9 @@ fn clap_leaf_commands() -> BTreeSet<String> {
         let subcommands = command
             .get_subcommands()
             .filter(|subcommand| subcommand.get_name() != "help")
+            // `canon entity session` is the earlier spelling of `canon session`
+            // (the same parser); the inventory lists the commands once.
+            .filter(|subcommand| !(prefix == "entity" && subcommand.get_name() == "session"))
             .collect::<Vec<_>>();
         if subcommands.is_empty() {
             out.insert(prefix.to_string());
@@ -629,7 +634,7 @@ fn operator_subcommands() -> BTreeSet<String> {
 fn shipped_contract_ids() -> BTreeSet<String> {
     let mut files = Vec::new();
     collect_files(&repo_root().join("src"), &mut files);
-    files.push(repo_root().join("operator.json"));
+    files.push(repo_root().join("operator.all.json"));
 
     let mut ids = BTreeSet::new();
     for path in files {

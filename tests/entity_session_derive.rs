@@ -272,6 +272,55 @@ fn an_exact_view_on_a_normalised_name_derives_name_equivalent_and_the_session_ac
 }
 
 #[test]
+fn derive_without_a_profile_or_strategy_runs_the_built_in_name_profile() {
+    let case = init(RULES);
+    case.ingest(&[
+        observation("a1", "fundA", "Apex Capital LLC", json!({})),
+        observation("a2", "fundB", "APEX CAPITAL, LLC.", json!({})),
+        observation("m1", "fundA", "Mozart Borrower LP (dba Medline)", json!({})),
+        observation("m2", "fundB", "Medline", json!({})),
+        observation("z1", "fundA", "Zenith Partners", json!({})),
+    ]);
+    let derived = run_json(&["entity", "session", "derive", p(&case.session)], 0);
+    eprintln!("derive: {derived}");
+    assert_eq!(derived["profile"], "canon_session_default");
+    assert_eq!(count(&derived, "name_equivalent"), 1, "{derived}");
+    assert_eq!(
+        count(&derived, "asserted_alias"),
+        1,
+        "the stated alternate is read out of the surface: {derived}"
+    );
+
+    // The same run again adds nothing.
+    let again = run_json(&["entity", "session", "derive", p(&case.session)], 0);
+    assert_eq!(again["accepted"], 0, "{again}");
+
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_b"], 1, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_a"], 1, "{solved}");
+
+    // Either flag alone still works; the other falls back to the built-in.
+    let profile_path = case.root.join("explicit-profile.yaml");
+    fs::write(
+        &profile_path,
+        profile(EXACT_SUPPORT, NO_CANNOT, EXACT_BLOCK, ""),
+    )
+    .unwrap();
+    let explicit = run_json(
+        &[
+            "entity",
+            "session",
+            "derive",
+            p(&case.session),
+            "--profile",
+            p(&profile_path),
+        ],
+        0,
+    );
+    assert_eq!(explicit["profile"], "session_derive_test");
+}
+
+#[test]
 fn preserve_legal_form_derives_variant_equivalence_and_keeps_distinct_forms() {
     let case = init(RULES);
     case.ingest(&[

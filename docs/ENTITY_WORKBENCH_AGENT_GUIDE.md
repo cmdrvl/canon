@@ -14,7 +14,7 @@ reviewed, versioned registry. Nothing below loosens that.
 For a new registry, initialize the session and registry together:
 
 ```bash
-canon entity session init \
+canon session init \
   --goal "dedupe BDC borrowers" \
   --registry registries/organisations \
   --work-dir work/bdc-session \
@@ -32,8 +32,8 @@ Repeat the same command to get an idempotent `already_initialised` result.
 Changing the goal or registry id for an existing work directory is refused;
 use a new `--work-dir`. If the registry already exists, `--registry-id`
 and `--prefix` are only needed when you want to check the requested registry id.
-The next session steps are `canon entity session ingest` for observations and
-`canon entity session assert` for typed evidence.
+The next session steps are `canon session ingest` for observations and
+`canon session assert` for typed evidence.
 
 ## Ingest observations
 
@@ -41,8 +41,8 @@ Append one observation JSON object per line to the session. The file may be
 replaced with `-` to read JSONL from stdin:
 
 ```bash
-canon entity session ingest work/bdc-session observations.jsonl --emit json
-cat observations.jsonl | canon entity session ingest work/bdc-session - --emit json
+canon session ingest work/bdc-session observations.jsonl --emit json
+cat observations.jsonl | canon session ingest work/bdc-session - --emit json
 ```
 
 When an Evidence Machine hands Canon a payload, verify the raw bytes before
@@ -50,10 +50,10 @@ projection. The artifact and receipt are local JSON documents; Canon does not
 call the Evidence Machine or any other network service:
 
 ```bash
-canon entity session ingest work/bdc-session sponsors.payload.json \
+canon session ingest work/bdc-session sponsors.payload.json \
   --rows-field rows --column-map sponsors.map.yaml \
   --artifact sponsors.artifact.json --receipt sponsors.receipt.json --emit json
-canon entity session ingest work/bdc-session observations.jsonl \
+canon session ingest work/bdc-session observations.jsonl \
   --expect-digest blake3:<64-hex-digits> --emit json
 ```
 
@@ -81,8 +81,8 @@ Append typed evidence assertions to the same session, from a JSONL file or
 stdin:
 
 ```bash
-canon entity session assert work/bdc-session evidence.jsonl --emit json
-cat evidence.jsonl | canon entity session assert work/bdc-session - --emit json
+canon session assert work/bdc-session evidence.jsonl --emit json
+cat evidence.jsonl | canon session assert work/bdc-session - --emit json
 ```
 
 Evidence Machine query results can use the same verified artifact/receipt path.
@@ -122,9 +122,9 @@ Use a declared rule table to classify exact observation nodes as tier A, tier B,
 review, standalone, or contradiction:
 
 ```bash
-canon entity session rules init --out session-rules.yaml --emit json
-canon entity session rules validate session-rules.yaml --emit json
-canon entity session solve work/bdc-session --rules session-rules.yaml --emit json
+canon session rules init --out session-rules.yaml --emit json
+canon session rules validate session-rules.yaml --emit json
+canon session solve work/bdc-session --rules session-rules.yaml --emit json
 ```
 
 The solve reads the committed observation and evidence generations, performs
@@ -165,8 +165,8 @@ incumbent_attach:
 Commit only accepted tier A/B clusters into the registry bound by the session:
 
 ```bash
-canon entity session commit work/bdc-session --next-version 0.1.0 --emit json
-# or: canon entity session commit work/bdc-session --bump patch --emit summary
+canon session commit work/bdc-session --next-version 0.1.0 --emit json
+# or: canon session commit work/bdc-session --bump patch --emit summary
 ```
 
 The commit is a bounded local registry transaction. It derives the canonical
@@ -183,11 +183,11 @@ To accrete into an existing registry, initialize the next session with the
 same `--registry` directory rather than seeding a second copy:
 
 ```bash
-canon entity session init --goal "day two aliases" \
+canon session init --goal "day two aliases" \
   --registry registries/organisations/ --work-dir work/day-two \
   --entity-kind organisation
-canon entity session solve work/day-two --rules rules.yaml
-canon entity session commit work/day-two --bump patch --emit json
+canon session solve work/day-two --rules rules.yaml
+canon session commit work/day-two --bump patch --emit json
 ```
 
 An accepted cluster with one incumbent ID attaches only new exact surfaces to
@@ -282,7 +282,7 @@ A repeat of the same commit, or one with `nothing_to_commit`, shows `base` equal
 One call answers it, without opening any artifact file:
 
 ```bash
-canon entity session status work/bdc-session --emit json
+canon session status work/bdc-session --emit json
 # add --rules rules.yaml to also detect rule drift against the recorded solve
 ```
 
@@ -310,9 +310,9 @@ Use the recorded solve and evidence streams to inspect one observation, exact
 surface, or cluster without opening artifact files:
 
 ```bash
-canon entity session explain work/bdc-session r8 --emit json
-canon entity session explain work/bdc-session 'surface:Medline Borrower, LP' --emit summary
-canon entity session explain work/bdc-session 'cluster:<DIGEST>' --emit json
+canon session explain work/bdc-session r8 --emit json
+canon session explain work/bdc-session 'surface:Medline Borrower, LP' --emit summary
+canon session explain work/bdc-session 'cluster:<DIGEST>' --emit json
 ```
 
 `canon.entity.session.explain.v1` reports the target node, its observations,
@@ -320,7 +320,7 @@ lineages, keys, cluster outcome and tier, every touching evidence edge with its
 asserted-by and basis fields, contradictions, relations, and concrete
 `to_move_up` conditions in rule-table terms. A stale solve is marked
 `stale:true` and does not present its old cluster as current. Use
-`canon entity session solve <SESSION> --rules <RULES.yaml> --what-if <EXTRA.jsonl>`
+`canon session solve <SESSION> --rules <RULES.yaml> --what-if <EXTRA.jsonl>`
 to evaluate additional observation/assertion rows in an isolated copy; it
 returns only changed edge states and rejected rows and never changes the source
 session.
@@ -331,9 +331,9 @@ session.
 does not choose the next action; a driver does that.
 
 ```bash
-canon entity session frontier work/bdc-session --emit json
-canon entity session frontier work/bdc-session --seed-entity 'Beacon Sponsor LLC'
-canon entity session next work/bdc-session        # the same data, one line per fact
+canon session frontier work/bdc-session --emit json
+canon session frontier work/bdc-session --seed-entity 'Beacon Sponsor LLC'
+canon session next work/bdc-session        # the same data, one line per fact
 ```
 
 `canon.entity.session.frontier.v1` is bound to `solve_hash` and refuses
@@ -369,9 +369,9 @@ are not part of the frontier.
 **Several workers.** Either split the work with no coordination, or lease it:
 
 ```bash
-canon entity session frontier work/bdc-session --shard 0/4 --limit 20 --emit json
-canon entity session frontier claim work/bdc-session --worker w1 --limit 5 --ttl-secs 900
-canon entity session frontier release work/bdc-session --claim-id <CLAIM_ID>
+canon session frontier work/bdc-session --shard 0/4 --limit 20 --emit json
+canon session frontier claim work/bdc-session --worker w1 --limit 5 --ttl-secs 900
+canon session frontier release work/bdc-session --claim-id <CLAIM_ID>
 ```
 
 Shards `0/N` to `N-1/N` are disjoint and together hold the whole frontier.
@@ -389,8 +389,8 @@ rests on, as local files `pack seal` can seal. Canon seals, uploads and indexes
 nothing.
 
 ```bash
-canon entity session export work/bdc-session --format evidence-closure --out out/closures
-canon entity session export work/bdc-session --format evidence-closure --out out/one --outcome cmdrvl://canon/outcome/organisations/minted_id/<HASH>
+canon session export work/bdc-session --format evidence-closure --out out/closures
+canon session export work/bdc-session --format evidence-closure --out out/one --outcome cmdrvl://canon/outcome/organisations/minted_id/<HASH>
 pack seal out/closures            # one pack per commit
 pack seal out/closures/<HEX>      # one pack per outcome
 ```
@@ -495,8 +495,8 @@ appends their findings as evidence, so a session does not need a script to
 assert name evidence:
 
 ```bash
-canon entity session derive work/bdc-session --profile profile.yaml --strategy strategy.yaml
-canon entity session solve work/bdc-session --rules rules.yaml
+canon session derive work/bdc-session --profile profile.yaml --strategy strategy.yaml
+canon session solve work/bdc-session --rules rules.yaml
 ```
 
 Which operator emits which evidence type:
@@ -896,7 +896,7 @@ Every operator the profile validator accepts, and whether `canon entity run`
 executes it. **"declared only" means the validator accepts it but `run` does
 nothing with it** — `entity run --emit summary` prints a warning naming them.
 Relation hints are never executed per operator: `run` emits one generic review
-hint per retained candidate. `same_slot` is run by `entity session derive`, not
+hint per retained candidate. `same_slot` is run by `session derive`, not
 by `run`.
 
 <!-- operator-catalog:start -->

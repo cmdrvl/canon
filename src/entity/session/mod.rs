@@ -391,7 +391,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         return Err(solve_refusal(
             "The session manifest has no registry binding",
             json!({"field": "registries", "writes_performed": false}),
-            "Reinitialize the session with --registry, then rerun canon entity session solve",
+            "Reinitialize the session with --registry, then rerun canon session solve",
         ));
     };
     let mut registry_metadata_parts = Vec::new();
@@ -630,7 +630,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
                     "right_entity_type": right_target.entity_type,
                     "writes_performed": false
                 }),
-                "Split observations by entity_type into separate sessions, then rerun canon entity session solve",
+                "Split observations by entity_type into separate sessions, then rerun canon session solve",
             ));
         }
         let left_node = left_target.node_key.clone();
@@ -797,7 +797,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
                 "max_cluster_surfaces": rules.max_cluster_surfaces,
                 "writes_performed": false
             }),
-            "Lower guards.max_cluster_surfaces, then rerun canon entity session solve",
+            "Lower guards.max_cluster_surfaces, then rerun canon session solve",
         )
     })?;
     let mut summary = SessionSolveSummary {
@@ -1059,7 +1059,12 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
             nodes.get(&facts.right),
             &registry_pending_clusters,
         );
-        if registry_cannot_link_pairs.contains(&(facts.left.clone(), facts.right.clone())) {
+        // A pair that carries a veto, from the registry or from `distinct`
+        // evidence in this session, is reported once as a contradiction. It is
+        // not also a review pair: more supporting evidence cannot settle it.
+        if registry_cannot_link_pairs.contains(&(facts.left.clone(), facts.right.clone()))
+            || has_positive_distinct(facts)
+        {
             suppressed_by_cannot_link += 1;
             continue;
         }
@@ -1263,7 +1268,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         solve_refusal(
             format!("Failed to serialize session solve artifact: {error}"),
             json!({"writes_performed": false}),
-            "Rerun canon entity session solve after repairing the session inputs",
+            "Rerun canon session solve after repairing the session inputs",
         )
     })?;
     let mut upstream_artifacts = vec![EntityPublicationUpstreamRef {
@@ -1311,7 +1316,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         solve_refusal(
             format!("Unable to publish session solve: {error}"),
             json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": error.writes_performed}),
-            "Rerun the same canon entity session solve command",
+            "Rerun the same canon session solve command",
         )
     })?;
     Ok(SessionSolveOutput {
@@ -1330,7 +1335,7 @@ pub fn commit(
         return Err(solve_refusal(
             "The session manifest has no registry binding",
             json!({"field": "registries", "writes_performed": false}),
-            "Reinitialize the session with --registry, then rerun canon entity session commit",
+            "Reinitialize the session with --registry, then rerun canon session commit",
         ));
     }
     let solve_snapshot = open_required_stream(&session, SESSION_SOLVE_STREAM_ID, "solve")?;
@@ -1340,7 +1345,7 @@ pub fn commit(
             solve_refusal(
                 "Session solve generation is missing solve/solve.json",
                 json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": false}),
-                "Run canon entity session solve, then rerun canon entity session commit",
+                "Run canon session solve, then rerun canon session commit",
             )
         })?;
     let solve_hash = hash_bytes(solve_bytes);
@@ -1349,7 +1354,7 @@ pub fn commit(
             solve_refusal(
                 format!("Session solve artifact is invalid: {error}"),
                 json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": false}),
-                "Run canon entity session solve, then rerun canon entity session commit",
+                "Run canon session solve, then rerun canon session commit",
             )
         })?;
     let observations_snapshot =
@@ -1573,7 +1578,7 @@ pub fn commit(
                     "registry": binding.path,
                     "writes_performed": false
                 }),
-                "Run canon entity session solve after canon registry scope-policy --registry <DIR> --optional-dimension role --bump patch, then rerun commit",
+                "Run canon session solve after canon registry scope-policy --registry <DIR> --optional-dimension role --bump patch, then rerun commit",
             ));
         }
         let memory = build_registry_memory_write(
@@ -1631,7 +1636,7 @@ pub fn commit(
         solve_refusal(
             "Session commit produced no registry result",
             json!({"writes_performed": false}),
-            "Rerun canon entity session commit",
+            "Rerun canon session commit",
         )
     })
 }
@@ -1771,7 +1776,7 @@ fn build_registry_memory_write(
                 solve_refusal(
                     format!("Unable to build the evidence closure of a cannot-link fact: {error}"),
                     json!({"left_key": left_key, "right_key": right_key, "writes_performed": false}),
-                    "Rerun canon entity session solve, then rerun commit",
+                    "Rerun canon session solve, then rerun commit",
                 )
             })?;
             slot.insert(CannotLinkFact {
@@ -2088,7 +2093,7 @@ fn clear_pending_for_surfaces(
                     registry_path.display()
                 ),
                 json!({"registry": registry_path.display().to_string(), "writes_performed": false}),
-                "Repair registry memory sidecars, then rerun canon entity session commit",
+                "Repair registry memory sidecars, then rerun canon session commit",
             )
         },
     )?;
@@ -2263,7 +2268,7 @@ fn build_commit_plan(
                     cluster.cluster_id
                 ),
                 json!({"cluster_id": cluster.cluster_id, "writes_performed": false}),
-                "Rerun canon entity session solve, then rerun commit",
+                "Rerun canon session solve, then rerun commit",
             )
         })?;
         let mut entry_authority = None;
@@ -2301,7 +2306,7 @@ fn build_commit_plan(
                             alias.input, cluster.cluster_id
                         ),
                         json!({"cluster_id": cluster.cluster_id, "input": alias.input, "writes_performed": false}),
-                        "Rerun canon entity session solve, then rerun commit",
+                        "Rerun canon session solve, then rerun commit",
                     )
                 })?
             };
@@ -2391,7 +2396,7 @@ fn build_commit_plan(
                     scoped.surface, cluster.cluster_id
                 ),
                 json!({"cluster_id": cluster.cluster_id, "input": scoped.surface, "writes_performed": false}),
-                "Rerun canon entity session solve, then rerun commit",
+                "Rerun canon session solve, then rerun commit",
             )
         })?;
         let alias = SessionCommitAlias {
@@ -2604,7 +2609,7 @@ fn stale_solve_refusal(field: &str, expected: &str, actual: &str) -> Refusal {
             "actual": actual,
             "writes_performed": false,
         }),
-        "Run canon entity session solve, then rerun canon entity session commit",
+        "Run canon session solve, then rerun canon session commit",
     )
 }
 
@@ -2637,7 +2642,7 @@ fn open_required_stream(
         solve_refusal(
             format!("No committed {label} generation is available: {error}"),
             json!({"stream": stream_id, "writes_performed": false}),
-            format!("Run the session {label} command, then rerun canon entity session solve"),
+            format!("Run the session {label} command, then rerun canon session solve"),
         )
     })
 }
@@ -2657,7 +2662,7 @@ fn open_optional_stream(
         Err(error) => Err(solve_refusal(
             format!("Unable to read session stream {stream_id}: {error}"),
             json!({"stream": stream_id, "writes_performed": false}),
-            "Repair the session publication, then rerun canon entity session solve",
+            "Repair the session publication, then rerun canon session solve",
         )),
     }
 }
@@ -2674,14 +2679,14 @@ fn read_observation_values(
             solve_refusal(
                 format!("Observation shard {logical_path} is missing"),
                 json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
-                "Repair the observation stream, then rerun canon entity session commit",
+                "Repair the observation stream, then rerun canon session commit",
             )
         })?;
         let text = std::str::from_utf8(bytes).map_err(|error| {
             solve_refusal(
                 format!("Observation shard {logical_path} is not UTF-8: {error}"),
                 json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
-                "Repair the observation shard, then rerun canon entity session commit",
+                "Repair the observation shard, then rerun canon session commit",
             )
         })?;
         for (line_number, line) in text.lines().enumerate() {
@@ -2695,7 +2700,7 @@ fn read_observation_values(
                         line_number + 1
                     ),
                     json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "line": line_number + 1, "writes_performed": false}),
-                    "Repair the observation stream, then rerun canon entity session commit",
+                    "Repair the observation stream, then rerun canon session commit",
                 )
             })?;
             let Some(surface) = value.get("surface").and_then(Value::as_str) else {
@@ -2724,14 +2729,14 @@ fn read_observations(snapshot: &EntityPublicationSnapshot) -> Result<Vec<Observa
             solve_refusal(
                 format!("Observation shard {logical_path} is missing"),
                 json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
-                "Repair the observation stream, then rerun canon entity session solve",
+                "Repair the observation stream, then rerun canon session solve",
             )
         })?;
         let text = std::str::from_utf8(bytes).map_err(|error| {
             solve_refusal(
                 format!("Observation shard {logical_path} is not UTF-8: {error}"),
                 json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
-                "Repair the observation shard, then rerun canon entity session solve",
+                "Repair the observation shard, then rerun canon session solve",
             )
         })?;
         for (line_index, line) in text.lines().enumerate() {
@@ -2745,7 +2750,7 @@ fn read_observations(snapshot: &EntityPublicationSnapshot) -> Result<Vec<Observa
                         line_index + 1
                     ),
                     json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "line": line_index + 1, "writes_performed": false}),
-                    "Repair the observation stream, then rerun canon entity session solve",
+                    "Repair the observation stream, then rerun canon session solve",
                 )
             })?;
             let obs_id = ascii_trim(&raw.obs_id).to_string();
@@ -2758,7 +2763,7 @@ fn read_observations(snapshot: &EntityPublicationSnapshot) -> Result<Vec<Observa
                         line_index + 1
                     ),
                     json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "line": line_index + 1, "writes_performed": false}),
-                    "Repair the observation identity fields, then rerun canon entity session solve",
+                    "Repair the observation identity fields, then rerun canon session solve",
                 ));
             }
             let keys = raw
@@ -2844,14 +2849,14 @@ fn read_evidence(
             solve_refusal(
                 format!("Evidence shard {logical_path} is missing"),
                 json!({"stream": SESSION_EVIDENCE_STREAM_ID, "writes_performed": false}),
-                "Repair the evidence stream, then rerun canon entity session solve",
+                "Repair the evidence stream, then rerun canon session solve",
             )
         })?;
         let text = std::str::from_utf8(bytes).map_err(|error| {
             solve_refusal(
                 format!("Evidence shard {logical_path} is not UTF-8: {error}"),
                 json!({"stream": SESSION_EVIDENCE_STREAM_ID, "writes_performed": false}),
-                "Repair the evidence shard, then rerun canon entity session solve",
+                "Repair the evidence shard, then rerun canon session solve",
             )
         })?;
         for (line_index, line) in text.lines().enumerate() {
@@ -2866,7 +2871,7 @@ fn read_evidence(
                             line_index + 1
                         ),
                         json!({"stream": SESSION_EVIDENCE_STREAM_ID, "line": line_index + 1, "writes_performed": false}),
-                        "Repair the evidence stream, then rerun canon entity session solve",
+                        "Repair the evidence stream, then rerun canon session solve",
                     )
                 })?;
             let record = crate::entity::evidence_ir::canonicalize_record(record).map_err(|error| {
@@ -2876,7 +2881,7 @@ fn read_evidence(
                         line_index + 1
                     ),
                     json!({"stream": SESSION_EVIDENCE_STREAM_ID, "line": line_index + 1, "writes_performed": false}),
-                    "Repair the evidence stream, then rerun canon entity session solve",
+                    "Repair the evidence stream, then rerun canon session solve",
                 )
             })?;
             let id = record.evidence_id.clone();
@@ -2887,7 +2892,7 @@ fn read_evidence(
                         line_index + 1
                     ),
                     json!({"stream": SESSION_EVIDENCE_STREAM_ID, "line": line_index + 1, "writes_performed": false}),
-                    "Repair the evidence stream, then rerun canon entity session solve",
+                    "Repair the evidence stream, then rerun canon session solve",
                 )
             })?;
             if let Some(previous) = records.insert(id.clone(), (record, bytes.clone())) {
@@ -2895,14 +2900,14 @@ fn read_evidence(
                     solve_refusal(
                         format!("Evidence id {id} cannot be compared: {error}"),
                         json!({"stream": SESSION_EVIDENCE_STREAM_ID, "writes_performed": false}),
-                        "Repair the evidence stream, then rerun canon entity session solve",
+                        "Repair the evidence stream, then rerun canon session solve",
                     )
                 })?;
                 if previous_bytes != bytes {
                     return Err(solve_refusal(
                         format!("Evidence id {id} occurs with conflicting bytes"),
                         json!({"stream": SESSION_EVIDENCE_STREAM_ID, "evidence_id": id, "writes_performed": false}),
-                        "Repair the evidence stream, then rerun canon entity session solve",
+                        "Repair the evidence stream, then rerun canon session solve",
                     ));
                 }
             }
@@ -2942,7 +2947,7 @@ fn load_stripped_names(
         solve_refusal(
             format!("Unable to index session registry names: {error}"),
             json!({"registry": registry_path.display().to_string(), "writes_performed": false}),
-            "Repair the registry index, then rerun canon entity session solve",
+            "Repair the registry index, then rerun canon session solve",
         )
     };
     let mut statement = connection
@@ -3111,9 +3116,7 @@ fn load_registry_info(
             registry_path.display()
         ),
         detail: json!({"registry": registry_path.display().to_string(), "writes_performed": false}),
-        next_command: Some(
-            "Repair the registry, then rerun canon entity session solve".to_string(),
-        ),
+        next_command: Some("Repair the registry, then rerun canon session solve".to_string()),
     })?;
     let memory = crate::entity::runtime::incumbent::load_incumbent_memory(registry_path).map_err(
         |error| {
@@ -3123,7 +3126,7 @@ fn load_registry_info(
                     registry_path.display()
                 ),
                 json!({"registry": registry_path.display().to_string(), "writes_performed": false}),
-                "Repair registry memory sidecars, then rerun canon entity session solve",
+                "Repair registry memory sidecars, then rerun canon session solve",
             )
         },
     )?;
@@ -3223,9 +3226,7 @@ fn load_registry_info(
         code: RefusalCode::EBadRegistry,
         message: format!("Unable to perform exact registry lookup: {error}"),
         detail: json!({"registry": registry_path.display().to_string(), "writes_performed": false}),
-        next_command: Some(
-            "Repair the registry index, then rerun canon entity session solve".to_string(),
-        ),
+        next_command: Some("Repair the registry index, then rerun canon session solve".to_string()),
     })?;
     let mappings = resolved
         .mappings
@@ -3277,7 +3278,7 @@ fn load_registry_info(
                 message: format!("Unable to perform role-scoped registry lookup: {error}"),
                 detail: json!({"registry": registry_path.display().to_string(), "writes_performed": false}),
                 next_command: Some(
-                    "Repair the registry index, then rerun canon entity session solve".to_string(),
+                    "Repair the registry index, then rerun canon session solve".to_string(),
                 ),
             })?;
             for mapping in scoped.mappings {
@@ -3316,7 +3317,7 @@ fn load_registry_info(
         solve_refusal(
             format!("Unable to open session registry index: {error}"),
             json!({"registry": registry_path.display().to_string(), "writes_performed": false}),
-            "Repair the registry index, then rerun canon entity session solve",
+            "Repair the registry index, then rerun canon session solve",
         )
     })?;
     let mut rows_by_id = BTreeMap::new();
@@ -3536,7 +3537,7 @@ fn registry_escrow_snapshot_hash(path: &Path) -> Result<String, Refusal> {
                 path.display()
             ),
             json!({"registry": path.display().to_string(), "writes_performed": false}),
-            "Repair registry memory sidecars, then rerun canon entity session solve",
+            "Repair registry memory sidecars, then rerun canon session solve",
         )
     })
 }
@@ -3600,7 +3601,7 @@ fn registry_rows_for_id(
             solve_refusal(
                 format!("Unable to query registry entries for {canonical_id}: {error}"),
                 json!({"registry": registry_path.display().to_string(), "canonical_id": canonical_id, "writes_performed": false}),
-                "Repair the registry index, then rerun canon entity session solve",
+                "Repair the registry index, then rerun canon session solve",
             )
         })?;
     statement
@@ -3614,7 +3615,7 @@ fn registry_rows_for_id(
             solve_refusal(
                 format!("Unable to read registry entries for {canonical_id}: {error}"),
                 json!({"registry": registry_path.display().to_string(), "canonical_id": canonical_id, "writes_performed": false}),
-                "Repair the registry index, then rerun canon entity session solve",
+                "Repair the registry index, then rerun canon session solve",
             )
         })?
         .collect::<Result<Vec<_>, _>>()
@@ -3622,7 +3623,7 @@ fn registry_rows_for_id(
             solve_refusal(
                 format!("Unable to decode registry entries for {canonical_id}: {error}"),
                 json!({"registry": registry_path.display().to_string(), "canonical_id": canonical_id, "writes_performed": false}),
-                "Repair the registry index, then rerun canon entity session solve",
+                "Repair the registry index, then rerun canon session solve",
             )
         })
 }
@@ -3700,7 +3701,7 @@ fn collect_registry_files(
                     path.display()
                 ),
                 json!({"registry": root.display().to_string(), "writes_performed": false}),
-                "Repair the registry directory, then rerun canon entity session solve",
+                "Repair the registry directory, then rerun canon session solve",
             )
         })?
         .collect::<Result<Vec<_>, _>>()
@@ -3711,7 +3712,7 @@ fn collect_registry_files(
                     path.display()
                 ),
                 json!({"registry": root.display().to_string(), "writes_performed": false}),
-                "Repair the registry directory, then rerun canon entity session solve",
+                "Repair the registry directory, then rerun canon session solve",
             )
         })?;
     entries.sort_by_key(|entry| entry.file_name());
@@ -3731,7 +3732,7 @@ fn collect_registry_files(
                             child.display()
                         ),
                         json!({"registry": root.display().to_string(), "writes_performed": false}),
-                        "Repair the registry directory, then rerun canon entity session solve",
+                        "Repair the registry directory, then rerun canon session solve",
                     )
                 })?
                 .to_string_lossy()
@@ -3740,7 +3741,7 @@ fn collect_registry_files(
                 solve_refusal(
                     format!("Unable to read registry sidecar '{}': {error}", child.display()),
                     json!({"registry": root.display().to_string(), "path": relative, "writes_performed": false}),
-                    "Repair the registry directory, then rerun canon entity session solve",
+                    "Repair the registry directory, then rerun canon session solve",
                 )
             })?;
             output.push((relative, hash_bytes(&content)));
@@ -4395,7 +4396,7 @@ fn read_related_registry_pairs(
                     path.display()
                 ),
                 json!({"registry": registry_path.display().to_string(), "writes_performed": false}),
-                "Repair relations.jsonl, then rerun canon entity session solve",
+                "Repair relations.jsonl, then rerun canon session solve",
             ));
         }
     };
@@ -4406,7 +4407,7 @@ fn read_related_registry_pairs(
                 path.display()
             ),
             json!({"registry": registry_path.display().to_string(), "writes_performed": false}),
-            "Repair relations.jsonl, then rerun canon entity session solve",
+            "Repair relations.jsonl, then rerun canon session solve",
         )
     })?;
     let mut pairs = BTreeSet::new();
@@ -4418,14 +4419,14 @@ fn read_related_registry_pairs(
             solve_refusal(
                 format!("Registry relation line {} is invalid: {error}", line + 1),
                 json!({"registry": registry_path.display().to_string(), "line": line + 1, "writes_performed": false}),
-                "Repair relations.jsonl, then rerun canon entity session solve",
+                "Repair relations.jsonl, then rerun canon session solve",
             )
         })?;
         let fact = finalize_relation(fact).map_err(|error| {
             solve_refusal(
                 format!("Registry relation line {} is not canonical: {error}", line + 1),
                 json!({"registry": registry_path.display().to_string(), "line": line + 1, "writes_performed": false}),
-                "Repair relations.jsonl, then rerun canon entity session solve",
+                "Repair relations.jsonl, then rerun canon session solve",
             )
         })?;
         let relation_name = match &fact.relation {
@@ -4479,14 +4480,14 @@ fn read_role_relations(
             solve_refusal(
                 format!("Observation shard {logical_path} is missing"),
                 json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
-                "Repair the observation stream, then rerun canon entity session solve",
+                "Repair the observation stream, then rerun canon session solve",
             )
         })?;
         let text = std::str::from_utf8(bytes).map_err(|error| {
             solve_refusal(
                 format!("Observation shard {logical_path} is not UTF-8: {error}"),
                 json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
-                "Repair the observation stream, then rerun canon entity session solve",
+                "Repair the observation stream, then rerun canon session solve",
             )
         })?;
         for (line, value) in text.lines().enumerate() {
@@ -4500,7 +4501,7 @@ fn read_role_relations(
                         line + 1
                     ),
                     json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "line": line + 1, "writes_performed": false}),
-                    "Repair the observation stream, then rerun canon entity session solve",
+                    "Repair the observation stream, then rerun canon session solve",
                 )
             })?;
             let Some(role) = map_role(raw.context.get("role").or_else(|| raw.attrs.get("role")))

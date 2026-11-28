@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `canon entity session export --format evidence-closure`: the evidence behind
+//! `canon session export --format evidence-closure`: the evidence behind
 //! each outcome of a commit, written as deterministic local files that
 //! `pack seal` can seal. Canon seals, uploads and indexes nothing here; the
 //! closure refers to upstream inputs by handle and copies no source bytes.
@@ -132,7 +132,7 @@ fn open_stream(
                 Err(refusal(
                     format!("No committed {stream} generation is available: {error}"),
                     json!({"stream": stream, "writes_performed": false}),
-                    "Run canon entity session commit, then rerun the export",
+                    "Run canon session commit, then rerun the export",
                 ))
             } else {
                 Ok(None)
@@ -198,7 +198,7 @@ fn jsonl_bytes(values: &[Value]) -> Result<Vec<u8>, Refusal> {
             refusal(
                 format!("Unable to serialize a closure record: {error}"),
                 json!({"writes_performed": false}),
-                "Rerun canon entity session export",
+                "Rerun canon session export",
             )
         })?);
         bytes.push(b'\n');
@@ -228,7 +228,7 @@ pub fn export_evidence_closure(
             return Err(refusal(
                 "The session has no commit; there is no outcome to export evidence for",
                 json!({"reason": "no_commit", "writes_performed": false}),
-                "canon entity session commit <SESSION> --next-version <VER>",
+                "canon session commit <SESSION> --next-version <VER>",
             ));
         }
     };
@@ -247,7 +247,7 @@ pub fn export_evidence_closure(
         return Err(refusal(
             "The latest commit wrote no outcome closures",
             json!({"reason": "no_closures", "writes_performed": false}),
-            "canon entity session commit <SESSION> --next-version <VER>",
+            "canon session commit <SESSION> --next-version <VER>",
         ));
     };
     let mut closure_refs = set_value
@@ -270,7 +270,7 @@ pub fn export_evidence_closure(
             return Err(refusal(
                 format!("The latest commit has no outcome '{wanted}'"),
                 json!({"reason": "unknown_outcome", "outcome": wanted, "writes_performed": false}),
-                "canon entity session export <SESSION> --format evidence-closure --out <DIR>",
+                "canon session export <SESSION> --format evidence-closure --out <DIR>",
             ));
         }
     }

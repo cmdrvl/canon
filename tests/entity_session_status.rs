@@ -254,7 +254,7 @@ fn status_tracks_the_loop_from_init_to_commit() {
         fresh["next_command"]
             .as_str()
             .unwrap()
-            .starts_with(&format!("canon entity session ingest {session_arg}"))
+            .starts_with(&format!("canon session ingest {session_arg}"))
     );
 
     // ingest + assert: still no solve, and the next step is to solve.
@@ -280,7 +280,7 @@ fn status_tracks_the_loop_from_init_to_commit() {
     assert!(logged["solve"].get("counts").is_none());
     assert_eq!(
         logged["next_command"],
-        format!("canon entity session solve {session_arg} --rules <RULES.yaml>")
+        format!("canon session solve {session_arg} --rules <RULES.yaml>")
     );
 
     // solve: counts restate solve.json exactly.
@@ -320,7 +320,7 @@ fn status_tracks_the_loop_from_init_to_commit() {
     assert_eq!(accepted_new, 4, "four accepted clusters wait to be minted");
     assert_eq!(
         after_solve["next_command"],
-        format!("canon entity session commit {session_arg} --bump patch")
+        format!("canon session commit {session_arg} --bump patch")
     );
     let review = after_solve["top_unresolved"]
         .as_array()
@@ -354,7 +354,7 @@ fn status_tracks_the_loop_from_init_to_commit() {
         stale["next_command"]
             .as_str()
             .unwrap()
-            .starts_with(&format!("canon entity session solve {session_arg} --rules"))
+            .starts_with(&format!("canon session solve {session_arg} --rules"))
     );
     let with_rules = status(
         &temp,
@@ -365,7 +365,7 @@ fn status_tracks_the_loop_from_init_to_commit() {
     assert_eq!(
         with_rules["next_command"],
         format!(
-            "canon entity session solve {session_arg} --rules {}",
+            "canon session solve {session_arg} --rules {}",
             rules.display()
         )
     );

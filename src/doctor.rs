@@ -1,5 +1,5 @@
 use crate::{
-    cli::{Cli, DoctorArgs, DoctorCommand, DoctorJsonArgs},
+    cli::{Cli, DoctorArgs, DoctorCommand},
     operator::{
         DOCTOR_SCHEMA_VERSION, OperatorManifestValidationReport, embedded_operator_manifest,
         validate_operator_manifest_json,
@@ -95,8 +95,13 @@ fn run_doctor_capabilities(json: bool) -> Result<u8, Box<dyn Error>> {
 /// byte for byte the document `canon --describe` prints (spine-rules asserts
 /// they match). It is not a doctor report; `canon doctor capabilities --json`
 /// wraps this same document in a `cmdrvl.doctor.v1` report.
-pub fn run_capabilities(args: &DoctorJsonArgs) -> Result<u8, Box<dyn Error>> {
-    if args.json {
+///
+/// `--json --all` prints `operator.all.json` instead: the same document with
+/// the rows of the hidden command groups this build has.
+pub fn run_capabilities(args: &crate::cli::CapabilitiesArgs) -> Result<u8, Box<dyn Error>> {
+    if args.json && args.all {
+        println!("{}", crate::operator::embedded_all_commands_manifest());
+    } else if args.json {
         println!("{}", embedded_operator_manifest());
     } else {
         println!("canon capabilities");
@@ -689,11 +694,18 @@ fn print_robot_docs() {
             "  - the guide is documentation, not a planning capability artifact; use geo capabilities without --guide for --capabilities"
         );
     }
-    println!("entity:");
+    println!("sessions:");
     println!(
-        "  - the entity workbench how-to and operator catalog is docs/ENTITY_WORKBENCH_AGENT_GUIDE.md in the canon repo"
+        "  - canon session init, ingest, derive, assert, solve, commit; canon session status names the next command"
     );
-    println!("  - start with canon entity profile list, then canon entity run");
+    println!("other_groups:");
+    println!(
+        "  - {} still run when called; canon --help and canon --describe do not list them, canon capabilities --json --all does",
+        compiled_hidden_groups()
+    );
+    println!(
+        "  - the entity pipeline how-to and operator catalog is docs/ENTITY_WORKBENCH_AGENT_GUIDE.md in the canon repo"
+    );
     println!("read_only:");
     println!(
         "  - does not read stdin, input tapes, registries, schemas, review queues, or SQLite indexes"
@@ -716,7 +728,20 @@ fn print_robot_docs() {
     println!("  - no --fix surface is implemented in this release");
     println!("next_steps:");
     println!("  - use canon registry lint for registry diagnostics");
-    println!("  - use canon --describe for the full operator manifest");
+    println!("  - use canon --describe for the operator manifest of the core commands");
+}
+
+/// The hidden command groups this binary was compiled with, as a
+/// comma-separated list. Read from the compiled command tree, so a build
+/// without `geo` does not name it.
+fn compiled_hidden_groups() -> String {
+    let command = Cli::command();
+    crate::operator::HIDDEN_COMMAND_GROUPS
+        .iter()
+        .copied()
+        .filter(|group| command.find_subcommand(group).is_some())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The `canon robot-docs guide` body. Plain markdown with no ANSI escapes, so
@@ -757,23 +782,32 @@ fn robot_guide_markdown() -> String {
          Composition:\n\
          - Run `canon <old.csv> --registry <REGISTRY> --column <COLUMN> --emit csv --map-out evidence/old.map.json > old.canon.csv` before `shape` and `rvl` when source identifiers are aliases or legacy IDs.\n\
          - Keep the `--map-out` artifacts; they explain how each source ID mapped to a canonical ID.\n\
-         - Lookup is exact byte match after ASCII-trim. Uncertain evidence belongs in `canon entity` and `canon resolve`, not in lookup.\n",
+         - Lookup is exact byte match after ASCII-trim. Uncertain evidence belongs in an evidence session (`canon session`), not in lookup.\n\
+         \n\
+         Registries (`canon registry ...`):\n\
+         - A registry is a versioned directory of exact aliases. `canon registry init` creates one, `mint`, `mint-batch`, `add-entry` and `add-entries` write a new version, `correct` records merges, splits and successions, and `lint`, `diff`, `audit` and `export` read it.\n\
+         \n\
+         Evidence sessions (`canon session ...`):\n\
+         - Use a session when names or places are not yet known to be the same entity. The loop is `init`, `ingest` (observations), `derive` and `assert` (evidence), `solve --rules <RULES.yaml>`, then `commit`, which mints registry entries for the accepted clusters.\n\
+         - `canon session rules init` writes a starting rule table. `canon session derive <SESSION>` with no other flags runs the built-in name profile.\n\
+         - `canon session status <SESSION>` says where a session stands and names the next command. `canon session frontier <SESSION>` lists what is still unresolved and the evidence that would settle it; `frontier claim` and `frontier release` lease that work to one worker at a time.\n\
+         - `canon entity session ...` is the earlier spelling and takes the same arguments.\n",
     );
+    guide.push_str(&format!(
+        "\n\
+         Other command groups:\n\
+         - These groups still run when called, but `canon --help` and `canon --describe` do not list them: {}. `canon capabilities --json --all` prints the contract with their rows, and `canon <group> --help` prints their usage.\n",
+        compiled_hidden_groups()
+    ));
     // Ask the compiled command tree, not a build flag, so the guide never
     // advertises a command this binary cannot run.
     if Cli::command().find_subcommand("geo").is_some() {
         guide.push_str(
-            "\n\
-             Geo:\n\
-             - Start with `canon geo capabilities --guide` for supported clues, input schemas, and an offline example.\n\
-             - The guide is documentation, not a planning capability artifact; use `canon geo capabilities` without `--guide` for the capabilities JSON.\n",
+            "- Geo: start with `canon geo capabilities --guide` for supported clues, input schemas, and an offline example. The guide is documentation, not a planning capability artifact; use `canon geo capabilities` without `--guide` for the capabilities JSON.\n",
         );
     }
     guide.push_str(
-        "\n\
-         Entity workbench:\n\
-         - The how-to and operator catalog is docs/ENTITY_WORKBENCH_AGENT_GUIDE.md in the canon repo.\n\
-         - Start with `canon entity profile list`, then `canon entity run`.\n\
+        "- Entity pipeline: the how-to and operator catalog is docs/ENTITY_WORKBENCH_AGENT_GUIDE.md in the canon repo.\n\
          \n\
          Repair policy: canon doctor has no --fix surface in this release. Use `canon doctor triage --json` or `canon capabilities --json` for read-only diagnostics, and `canon registry lint` for registry-file diagnostics.\n",
     );

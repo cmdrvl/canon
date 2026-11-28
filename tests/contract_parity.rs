@@ -4,14 +4,18 @@ use assert_cmd::Command;
 use canon::{
     cli::Cli,
     operator::{
-        OperatorManifestValidationReport, public_leaf_commands_from, public_leaf_long_flags_from,
-        stable_manifest_digest, validate_operator_manifest_json,
+        HIDDEN_COMMAND_GROUPS, OperatorManifestValidationReport, all_leaf_long_flags_from,
+        public_leaf_commands_from, public_leaf_long_flags_from, stable_manifest_digest,
+        validate_all_commands_manifest_json, validate_operator_manifest_json,
     },
 };
 use clap::CommandFactory;
 use serde_json::{Value, json};
 
+/// The public operator.v1 document: what `canon --describe` prints.
 const OPERATOR_JSON: &str = include_str!("../operator.json");
+/// The hand-maintained source: a row for every command, hidden groups included.
+const OPERATOR_ALL_JSON: &str = include_str!("../operator.all.json");
 const README_MD: &str = include_str!("../README.md");
 const PLAN_CANON_MD: &str = include_str!("../docs/PLAN_CANON.md");
 // The README's full command list and its longer sections moved to these files
@@ -51,6 +55,128 @@ fn compiled_clap_describe_and_operator_contract_match_fail_closed() {
         &Cli::command(),
         OPERATOR_JSON,
     ));
+}
+
+#[test]
+fn the_all_commands_manifest_has_a_row_for_every_compiled_command() {
+    assert_report_ok(validate_all_commands_manifest_json(
+        &Cli::command(),
+        OPERATOR_ALL_JSON,
+    ));
+}
+
+#[test]
+fn the_public_surface_is_lookup_registry_session_and_discovery() {
+    let public = public_leaf_commands_from(&Cli::command());
+    let groups = public
+        .iter()
+        .map(|leaf| leaf.split(' ').next().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        groups.into_iter().collect::<Vec<_>>(),
+        [
+            "capabilities",
+            "doctor",
+            "registry",
+            "robot-docs",
+            "session"
+        ]
+    );
+
+    // `canon --describe` lists exactly those commands.
+    let described = operator_manifest()["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.get("aggregate").and_then(Value::as_bool) != Some(true))
+        .map(|row| row["name"].as_str().unwrap().to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        described,
+        public
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    assert!(
+        operator_manifest()["commands"].as_array().unwrap().len() < 50,
+        "the public manifest is the core only"
+    );
+
+    // `canon --help` does not list a hidden group.
+    let help = Command::new(env!("CARGO_BIN_EXE_canon"))
+        .arg("--help")
+        .output()
+        .expect("run canon --help");
+    let help = String::from_utf8(help.stdout).unwrap();
+    let listed = help
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        [
+            "doctor",
+            "capabilities",
+            "robot-docs",
+            "registry",
+            "session",
+            "help"
+        ]
+    );
+
+    // Every hidden group still parses and prints its own help.
+    for group in HIDDEN_COMMAND_GROUPS {
+        let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+            .args([group, "--help"])
+            .output()
+            .expect("run a hidden group's help");
+        assert_eq!(output.status.code(), Some(0), "canon {group} --help");
+    }
+}
+
+#[test]
+fn the_earlier_session_spelling_takes_the_same_arguments() {
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+            .args(args)
+            .output()
+            .expect("run canon");
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    let (code, new_rules) = run(&["session", "rules", "init"]);
+    assert_eq!(code, Some(0));
+    let (code, old_rules) = run(&["entity", "session", "rules", "init"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(new_rules, old_rules);
+    assert!(!new_rules.is_empty());
+
+    for leaf in public_leaf_commands_from(&Cli::command()) {
+        let Some(rest) = leaf.strip_prefix("session ") else {
+            continue;
+        };
+        let mut old = vec!["entity", "session"];
+        old.extend(rest.split(' '));
+        old.push("--help");
+        let mut new = vec!["session"];
+        new.extend(rest.split(' '));
+        new.push("--help");
+        let (old_code, old_help) = run(&old);
+        let (new_code, new_help) = run(&new);
+        assert_eq!(old_code, Some(0), "canon entity {leaf} --help");
+        assert_eq!(new_code, Some(0), "canon {leaf} --help");
+        assert_eq!(
+            old_help.replace("canon entity session", "canon session"),
+            new_help,
+            "the two spellings of {leaf} take the same arguments"
+        );
+    }
 }
 
 #[test]
@@ -248,7 +374,8 @@ fn readme_and_plan_cli_reference_blocks_cover_compiled_leaves_and_flags() {
         ),
     ];
     let mut missing = Vec::new();
-    for leaf in public_leaf_long_flags_from(&Cli::command()) {
+    // The reference lists every command, hidden groups included.
+    for leaf in all_leaf_long_flags_from(&Cli::command()) {
         let needle = format!("canon {}", leaf.command);
         for (label, block) in &blocks {
             let Some(line) = block.lines().find(|line| line.contains(&needle)) else {

@@ -25,8 +25,8 @@ use canon::{
         cli::geo_ledger_subcommand_names, compile_evidence, solve_composition,
     },
     operator::{
-        public_leaf_commands_from, public_leaf_long_flags_from, stable_manifest_digest,
-        validate_operator_manifest_json,
+        all_leaf_commands_from, all_leaf_long_flags_from, stable_manifest_digest,
+        validate_all_commands_manifest_json,
     },
     refusal,
 };
@@ -40,7 +40,11 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
+/// The public contract: what `canon --describe` prints.
 const OPERATOR_JSON: &str = include_str!("../operator.json");
+/// Every command, including the hidden groups. The help and runtime corpora
+/// cover all of them, because hidden commands still run.
+const OPERATOR_ALL_JSON: &str = include_str!("../operator.all.json");
 
 #[derive(Debug, Deserialize)]
 struct OperatorManifest {
@@ -391,7 +395,7 @@ fn entity_review_import_cli_expands_group_decisions_against_source_review() {
 #[test]
 fn generated_runtime_corpus_executes_expected_outputs_and_mutations() {
     assert!(
-        validate_operator_manifest_json(&Cli::command(), OPERATOR_JSON).ok,
+        validate_all_commands_manifest_json(&Cli::command(), OPERATOR_ALL_JSON).ok,
         "operator manifest must be valid before deriving runtime cases"
     );
 
@@ -423,7 +427,7 @@ fn generated_runtime_corpus_executes_expected_outputs_and_mutations() {
 }
 
 fn operator_manifest() -> OperatorManifest {
-    serde_json::from_str(OPERATOR_JSON).expect("operator.json parses")
+    serde_json::from_str(OPERATOR_ALL_JSON).expect("operator.all.json parses")
 }
 
 fn compiled_command_contracts() -> Vec<CompiledCommandContract> {
@@ -450,6 +454,11 @@ fn collect_compiled_contract(
     } else {
         format!("{prefix} {}", command.get_name())
     };
+    // `canon entity session` is the earlier spelling of `canon session`: the
+    // same parser, and no manifest rows of its own.
+    if name == "entity session" {
+        return;
+    }
     let mut long_flags = command
         .get_arguments()
         .filter_map(|argument| argument.get_long())
@@ -514,10 +523,10 @@ fn assert_help_corpus_coverage(
         .iter()
         .map(|case| case.command.as_str())
         .collect::<BTreeSet<_>>();
-    let public_leafs = public_leaf_commands_from(&Cli::command())
+    let public_leafs = all_leaf_commands_from(&Cli::command())
         .into_iter()
         .collect::<BTreeSet<_>>();
-    let public_leaf_flag_rows = public_leaf_long_flags_from(&Cli::command())
+    let public_leaf_flag_rows = all_leaf_long_flags_from(&Cli::command())
         .into_iter()
         .map(|row| row.command)
         .collect::<BTreeSet<_>>();

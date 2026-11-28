@@ -1686,7 +1686,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
             code: RefusalCode::EEntityArtifactContract,
             message: format!("Unable to serialize session closure set: {error}"),
             detail: json!({"writes_performed": false}),
-            next_command: Some("Rerun canon entity session commit".to_string()),
+            next_command: Some("Rerun canon session commit".to_string()),
         })?;
         (Some(value), Some(hash_bytes(&bytes)))
     };
@@ -1892,7 +1892,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
         code: RefusalCode::EEntityArtifactContract,
         message: format!("Unable to serialize session commit receipt: {error}"),
         detail: json!({"writes_performed": false}),
-        next_command: Some("Rerun canon entity session commit".to_string()),
+        next_command: Some("Rerun canon session commit".to_string()),
     })?;
     let mut upstream_artifacts = vec![EntityPublicationUpstreamRef {
         version: SESSION_OBSERVATIONS_STREAM_ID.to_string(),
@@ -1919,7 +1919,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
             code: RefusalCode::EEntityArtifactContract,
             message: format!("Unable to serialize session closure set: {error}"),
             detail: json!({"writes_performed": false}),
-            next_command: Some("Rerun canon entity session commit".to_string()),
+            next_command: Some("Rerun canon session commit".to_string()),
         })?;
         publication_files.push(EntityPublicationFileInput::new(
             "commit/closure-set.json",
@@ -1933,7 +1933,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
             code: RefusalCode::EEntityArtifactContract,
             message: format!("Unable to serialize evidence closure: {error}"),
             detail: json!({"outcome_ref": closure.outcome_ref, "writes_performed": false}),
-            next_command: Some("Rerun canon entity session commit".to_string()),
+            next_command: Some("Rerun canon session commit".to_string()),
         })?;
         publication_files.push(EntityPublicationFileInput::new(
             format!("commit/closures/{}.json", closure.closure_hash),
@@ -1990,7 +1990,7 @@ fn validate_commit_closure(closure: &SessionCommitClosure) -> Result<(), Refusal
         code: RefusalCode::EEntityArtifactContract,
         message: format!("Unable to serialize evidence closure: {error}"),
         detail: json!({"outcome_ref": closure.outcome_ref, "writes_performed": false}),
-        next_command: Some("Rerun canon entity session solve, then rerun commit".to_string()),
+        next_command: Some("Rerun canon session solve, then rerun commit".to_string()),
     })?;
     let actual_hash = hash_bytes(&bytes);
     if actual_hash != closure.closure_hash {
@@ -2003,7 +2003,7 @@ fn validate_commit_closure(closure: &SessionCommitClosure) -> Result<(), Refusal
                 "actual": actual_hash,
                 "writes_performed": false,
             }),
-            next_command: Some("Rerun canon entity session solve, then rerun commit".to_string()),
+            next_command: Some("Rerun canon session solve, then rerun commit".to_string()),
         });
     }
     if closure.manifest.get("outcome_ref").and_then(Value::as_str)
@@ -2013,7 +2013,7 @@ fn validate_commit_closure(closure: &SessionCommitClosure) -> Result<(), Refusal
             code: RefusalCode::EEntityArtifactContract,
             message: "Evidence closure outcome_ref does not match its manifest".to_string(),
             detail: json!({"outcome_ref": closure.outcome_ref, "writes_performed": false}),
-            next_command: Some("Rerun canon entity session solve, then rerun commit".to_string()),
+            next_command: Some("Rerun canon session solve, then rerun commit".to_string()),
         });
     }
     Ok(())
@@ -2283,7 +2283,7 @@ fn memory_refusal(message: String, writes_performed: bool) -> Refusal {
         message,
         detail: json!({"stream": "registry/_escrow", "writes_performed": writes_performed}),
         next_command: Some(
-            "Repair registry memory sidecars, then rerun canon entity session commit".to_string(),
+            "Repair registry memory sidecars, then rerun canon session commit".to_string(),
         ),
     }
 }
@@ -2698,7 +2698,7 @@ fn relation_refusal(message: String, writes_performed: bool) -> Refusal {
         message,
         detail: json!({"stream": "registry/relations.jsonl", "writes_performed": writes_performed}),
         next_command: Some(
-            "Repair registry relations.jsonl, then rerun canon entity session commit".to_string(),
+            "Repair registry relations.jsonl, then rerun canon session commit".to_string(),
         ),
     }
 }
@@ -2807,9 +2807,7 @@ fn stale_solve_refusal(field: &str, expected: &str, actual: Option<&str>) -> Ref
             "actual": actual,
             "writes_performed": false,
         }),
-        next_command: Some(
-            "Run canon entity session solve, then rerun canon entity session commit".to_string(),
-        ),
+        next_command: Some("Run canon session solve, then rerun canon session commit".to_string()),
     }
 }
 
@@ -2992,7 +2990,7 @@ fn compile_short_assertion(
                 "basis.scope",
             ));
         }
-        let subject = required_assertion_string(basis, "subject", line_number)?;
+        let subject = required_basis_string(basis, "subject", line_number)?;
         if subject != left_id && subject != right_id {
             return Err(AssertionRowError::new(
                 line_number,
@@ -3064,7 +3062,7 @@ fn compile_short_assertion(
             )
         }
         "distinct" => {
-            let authority = required_assertion_string(basis, "authority", line_number)?;
+            let authority = required_basis_string(basis, "authority", line_number)?;
             let authority_basis = match authority.as_str() {
                 "reviewed" => EvidenceAuthorityBasis::ReviewedConstraint,
                 "authoritative_incompatibility" => {
@@ -3087,7 +3085,7 @@ fn compile_short_assertion(
             )
         }
         "related" => {
-            let relation = required_assertion_string(basis, "relation", line_number)?;
+            let relation = required_basis_string(basis, "relation", line_number)?;
             if !matches!(
                 relation.as_str(),
                 "part_of"
@@ -3106,7 +3104,7 @@ fn compile_short_assertion(
                     "basis.relation",
                 ));
             }
-            let subject = required_assertion_string(basis, "subject", line_number)?;
+            let subject = required_basis_string(basis, "subject", line_number)?;
             if subject != left_id && subject != right_id {
                 return Err(AssertionRowError::new(
                     line_number,
@@ -3235,6 +3233,29 @@ fn required_assertion_string(
         ));
     }
     Ok(value.to_string())
+}
+
+/// A required string inside `basis`. The rejection code keeps the bare field
+/// name; the message and the `fix` path say `basis.<field>`, so the reader puts
+/// the field where it belongs rather than at the top level of the row.
+fn required_basis_string(
+    basis: &Map<String, Value>,
+    field: &str,
+    line_number: usize,
+) -> Result<String, AssertionRowError> {
+    required_assertion_string(basis, field, line_number).map_err(|mut error| {
+        let allowed = match field {
+            "authority" => " (reviewed or authoritative_incompatibility)",
+            _ => "",
+        };
+        error.message = if error.code.starts_with("non_scalar_value") {
+            format!("evidence field basis.{field} must be a string{allowed}")
+        } else {
+            format!("evidence field basis.{field} is required{allowed}")
+        };
+        error.fix = format!("basis.{field}");
+        error
+    })
 }
 
 fn assertion_object<'a>(
@@ -4110,7 +4131,7 @@ fn session_not_initialized_refusal(work_dir: &Path) -> Refusal {
             "writes_performed": false,
         }),
         next_command: Some(format!(
-            "Run canon entity session init --work-dir {} before ingest",
+            "Run canon session init --work-dir {} before ingest",
             work_dir.display()
         )),
     }
@@ -4122,7 +4143,7 @@ fn observation_artifact_refusal(message: &str) -> Refusal {
         message: message.to_string(),
         detail: json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
         next_command: Some(
-            "Repair or choose a new session, then rerun canon entity session ingest".to_string(),
+            "Repair or choose a new session, then rerun canon session ingest".to_string(),
         ),
     }
 }
@@ -4132,7 +4153,7 @@ fn observation_publication_refusal(message: &str) -> Refusal {
         code: RefusalCode::EEntityArtifactContract,
         message: format!("Unable to publish session observations: {message}"),
         detail: json!({"stream": SESSION_OBSERVATIONS_STREAM_ID, "writes_performed": false}),
-        next_command: Some("Rerun the same canon entity session ingest command".to_string()),
+        next_command: Some("Rerun the same canon session ingest command".to_string()),
     }
 }
 
@@ -4142,7 +4163,7 @@ fn evidence_artifact_refusal(message: &str) -> Refusal {
         message: message.to_string(),
         detail: json!({"stream": SESSION_EVIDENCE_STREAM_ID, "writes_performed": false}),
         next_command: Some(
-            "Repair or choose a new session, then rerun canon entity session assert".to_string(),
+            "Repair or choose a new session, then rerun canon session assert".to_string(),
         ),
     }
 }
@@ -4152,7 +4173,7 @@ fn evidence_publication_refusal(message: &str) -> Refusal {
         code: RefusalCode::EEntityArtifactContract,
         message: format!("Unable to publish session evidence: {message}"),
         detail: json!({"stream": SESSION_EVIDENCE_STREAM_ID, "writes_performed": false}),
-        next_command: Some("Rerun the same canon entity session assert command".to_string()),
+        next_command: Some("Rerun the same canon session assert command".to_string()),
     }
 }
 
@@ -4189,7 +4210,7 @@ fn session_retry_exhausted_refusal(
             "committed": error.committed,
         }),
         next_command: Some(format!(
-            "canon entity session {action} {} {} --emit json",
+            "canon session {action} {} {} --emit json",
             shell_quote(&work_dir.display().to_string()),
             shell_quote(&input.display().to_string()),
         )),
@@ -4228,7 +4249,7 @@ fn output(
     registry_path_updated: bool,
 ) -> SessionInitOutput {
     let next_command = format!(
-        "canon entity session ingest {} <OBSERVATIONS.jsonl|-> --emit json",
+        "canon session ingest {} <OBSERVATIONS.jsonl|-> --emit json",
         work_dir.display()
     );
     SessionInitOutput {
@@ -4326,7 +4347,7 @@ fn validate_existing_registry(registry: &Path) -> Result<(), Refusal> {
         message: format!("Registry '{}' is invalid", registry.display()),
         detail: json!({"registry": registry.display().to_string(), "lint": lint}),
         next_command: Some(format!(
-            "Fix the registry, then rerun canon entity session init --registry {}",
+            "Fix the registry, then rerun canon session init --registry {}",
             registry.display()
         )),
     })
@@ -4424,7 +4445,7 @@ fn session_id(goal: &str, entity_kind: &str, registry_id: &str) -> Result<String
         code: RefusalCode::EEntityArtifactContract,
         message: "Failed to serialize session identity".to_string(),
         detail: json!({"error": error.to_string(), "writes_performed": false}),
-        next_command: Some("Rerun canon entity session init".to_string()),
+        next_command: Some("Rerun canon session init".to_string()),
     })?;
     Ok(format!("session:blake3:{}", blake3::hash(&bytes).to_hex()))
 }
@@ -4438,7 +4459,7 @@ fn pretty_manifest_bytes(manifest: &SessionManifest) -> Result<Vec<u8>, Refusal>
         code: RefusalCode::EEntityArtifactContract,
         message: "Failed to serialize session manifest".to_string(),
         detail: json!({"error": error.to_string(), "writes_performed": false}),
-        next_command: Some("Rerun canon entity session init".to_string()),
+        next_command: Some("Rerun canon session init".to_string()),
     })?;
     bytes.push(b'\n');
     Ok(bytes)
@@ -4454,7 +4475,7 @@ fn validate_non_empty(path: &Path, field: &str, value: &str) -> Result<String, R
         message: format!("{field} must be non-empty and ASCII-trimmed"),
         detail: json!({"field": field, "value": value, "path": path.display().to_string(), "writes_performed": false}),
         next_command: Some(format!(
-            "Provide a valid {field}, then rerun canon entity session init"
+            "Provide a valid {field}, then rerun canon session init"
         )),
     })
 }
@@ -4468,9 +4489,7 @@ fn missing_registry_flag_refusal(registry: &Path, flag: &str, message: &str) -> 
             "flag": flag,
             "writes_performed": false,
         }),
-        next_command: Some(format!(
-            "Rerun canon entity session init with {flag} <VALUE>"
-        )),
+        next_command: Some(format!("Rerun canon session init with {flag} <VALUE>")),
     }
 }
 
@@ -4541,7 +4560,7 @@ fn publication_refusal(error: EntityPublicationError) -> Refusal {
             "committed": error.committed,
             "generation_id": error.generation_id,
         }),
-        next_command: Some("Rerun the same canon entity session init command".to_string()),
+        next_command: Some("Rerun the same canon session init command".to_string()),
     }
 }
 
@@ -4687,6 +4706,9 @@ mod tests {
         .expect_err("distinct without authority must be rejected");
         assert_eq!(error.line, 4);
         assert_eq!(error.code, "missing_field:authority");
+        assert_eq!(error.fix, "basis.authority");
+        assert!(error.message.contains("reviewed"));
+        assert!(error.message.contains("authoritative_incompatibility"));
     }
 
     #[test]

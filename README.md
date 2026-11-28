@@ -161,15 +161,15 @@ decides. This is the whole loop, run here on four observations from three
 files:
 
 ```bash
-canon entity session init --goal "dedupe sponsors" \
+canon session init --goal "dedupe sponsors" \
   --registry registries/sponsors --work-dir work/sponsors \
   --registry-id sponsors --prefix ORG --zero-pad 4
 
-canon entity session ingest work/sponsors observations.jsonl
-canon entity session assert work/sponsors evidence.jsonl
-canon entity session rules init --out rules.yaml
-canon entity session solve  work/sponsors --rules rules.yaml
-canon entity session commit work/sponsors --bump patch
+canon session ingest work/sponsors observations.jsonl
+canon session assert work/sponsors evidence.jsonl
+canon session rules init --out rules.yaml
+canon session solve  work/sponsors --rules rules.yaml
+canon session commit work/sponsors --bump patch
 ```
 
 **Observations** are sightings: one name in one source, with any keys it came
@@ -232,8 +232,10 @@ What else a session gives you:
   an existing ID attach new spellings to it instead of minting a duplicate.
 - **Memory of decisions.** Vetoes and items left for review are kept beside the
   registry, so a later session does not ask the same question again.
-- **Evidence canon derives itself.** `derive` runs canon's name and key operators
-  over the observations and appends what they find as evidence.
+- **Evidence canon derives itself.** `canon session derive <SESSION>` compares the
+  observations' names (case, punctuation, legal form, person-name order, stated
+  alternates such as "dba") and appends what it finds as evidence. A profile
+  and strategy file replace the built-in comparison when you need more.
 - **Places as well as names.** Parcel, address and footprint evidence types use
   the same solver.
 
@@ -252,17 +254,21 @@ and `rules validate`. The
 
 ## Commands
 
-The core of canon is the lookup and two command groups:
+`canon --help` and `canon --describe` list the lookup and 42 subcommands:
 
 | Group | Commands | What it is |
 |-------|---------:|------------|
 | `canon <INPUT> --registry <DIR> --column <COL>` | 1 | Exact lookup |
 | `canon registry ...` | 18 | Create, change, correct, check and export registries |
-| `canon entity session ...` | 16 | Evidence sessions |
+| `canon session ...` | 16 | Evidence sessions |
 | `canon doctor`, `capabilities`, `robot-docs` | 8 | Health and machine-readable self-description |
 
-The released binary also contains older and more specialised groups. They work
-and are tested, but they are not where new work should start.
+`canon entity session ...` is the earlier spelling of `canon session ...`. It
+still works and takes the same arguments.
+
+The binary also contains older and more specialised groups. They run when
+called and are tested, but `canon --help` and `canon --describe` no longer list
+them, and they are not where new work should start.
 
 | Group | Commands | Status |
 |-------|---------:|--------|
@@ -273,17 +279,18 @@ and are tested, but they are not where new work should start.
 | `canon package ...`, `canon project ...` | 12 | Package registries for distribution; project manifests and locks |
 | `canon temporal ...` | 2 | Compile dated assertions into a snapshot |
 
-That is 118 subcommands in the released binary, of which 42 are the core. Every
-command, flag, exit code and refusal code is in
+`canon <group> --help` prints the usage of a hidden group, and
+`canon capabilities --json --all` prints the contract with their rows included.
+Every command, flag, exit code and refusal code is in
 [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md). Shell recipes are in
 [docs/SCRIPTING_EXAMPLES.md](docs/SCRIPTING_EXAMPLES.md).
 
 ## For agents
 
 ```bash
-canon --describe            # the operator.v1 contract: every command, flag, exit code and refusal
+canon --describe            # the operator.v1 contract: the 42 core commands, their flags, exit codes and refusals
 canon doctor triage --json  # health, with next actions
-canon robot-docs guide      # short guide to the discovery commands
+canon robot-docs guide      # short guide: lookup, registries, sessions and the discovery commands
 ```
 
 Most commands take `--emit json` (or `--json`). Refusals are JSON with a `code`,

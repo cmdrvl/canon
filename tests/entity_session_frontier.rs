@@ -500,6 +500,92 @@ fn groups_counts_coverage_and_the_supply_and_resolve_loop() {
 }
 
 #[test]
+fn a_vetoed_pair_is_listed_once_and_not_offered_for_corroboration() {
+    let temp = TempDir::new().unwrap();
+    let (session, rules) = init(&temp, "vetoed");
+    let observations = write_jsonl(
+        &temp,
+        "vetoed-observations.jsonl",
+        &[
+            observation("a", "fundA", "Harbor Point Capital", json!({})),
+            observation("b", "fundB", "Harbor Point Capital Partners", json!({})),
+            observation("c", "fundA", "Lakeside Holdings", json!({})),
+            observation("d", "fundB", "Lakeside Holdings Group", json!({})),
+        ],
+    );
+    ingest(&session, &observations);
+    let support = write_jsonl(
+        &temp,
+        "vetoed-support.jsonl",
+        &[
+            evidence("name_equivalent", "a", "b", "fundA"),
+            evidence("name_equivalent", "c", "d", "fundA"),
+        ],
+    );
+    assert_evidence(&session, &support);
+
+    let before_solve = solve(&session, &rules);
+    assert_eq!(before_solve["summary"]["review"], 2);
+    let before = frontier(&session, &[]);
+    let before_items = before["work_items"].as_array().unwrap();
+    assert_eq!(before_items.len(), 2);
+    assert!(
+        before_items
+            .iter()
+            .all(|item| item["missing"] == "needs_second_evidence_type")
+    );
+
+    let veto = write_jsonl(
+        &temp,
+        "vetoed-distinct.jsonl",
+        &[json!({
+            "type": "distinct",
+            "left": "a",
+            "right": "b",
+            "basis": {"authority": "reviewed"},
+            "source": {"channel": "human", "id": "review:fixture"},
+            "asserted_by": "human:fixture"
+        })],
+    );
+    assert_evidence(&session, &veto);
+
+    let after_solve = solve(&session, &rules);
+    assert_eq!(
+        after_solve["summary"]["review"], 1,
+        "the vetoed pair is no longer a review pair"
+    );
+    assert_eq!(after_solve["summary"]["contradiction"], 1);
+    assert_eq!(after_solve["summary"]["suppressed_by_cannot_link"], 1);
+
+    let after = frontier(&session, &[]);
+    let after_items = after["work_items"].as_array().unwrap();
+    let on_vetoed_pair = after_items
+        .iter()
+        .filter(|item| strings(&item["surfaces"]).contains(&"Harbor Point Capital".to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(on_vetoed_pair.len(), 1, "the vetoed pair appears once");
+    assert_eq!(on_vetoed_pair[0]["missing"], "needs_human");
+    assert_eq!(
+        on_vetoed_pair[0]["cannot_link_vetoes"][0]["reason"],
+        "distinct"
+    );
+    assert!(
+        on_vetoed_pair[0]["needed_evidence_kinds"]
+            .as_array()
+            .is_none_or(|kinds| kinds.is_empty()),
+        "no further evidence is requested for a vetoed pair"
+    );
+    // The pair without a veto is still offered for corroboration.
+    let untouched = after_items
+        .iter()
+        .filter(|item| strings(&item["surfaces"]).contains(&"Lakeside Holdings".to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(untouched.len(), 1);
+    assert_eq!(untouched[0]["missing"], "needs_second_evidence_type");
+    assert_eq!(after_items.len(), 2);
+}
+
+#[test]
 fn overlapping_origins_count_as_one_and_independent_ones_do_not() {
     let temp = TempDir::new().unwrap();
     let (session, rules) = init(&temp, "origins");

@@ -1831,9 +1831,10 @@ fn exercise_preflight_and_calibration_leaves(
 
 fn operator_entity_leaf_names() -> BTreeSet<String> {
     // The binary under test advertises only the leaves it was built with (a
-    // core build omits the `workbench` leaves), and a full build emits
-    // operator.json byte for byte, so read the manifest from the binary.
-    let operator: Value = canon_json(&["capabilities", "--json"], 0).value;
+    // core build omits the `workbench` leaves), so read the manifest from the
+    // binary. `entity` is a hidden group: its rows are in the all-commands
+    // document, not in `canon --describe`.
+    let operator: Value = canon_json(&["capabilities", "--json", "--all"], 0).value;
     let mut leaves = BTreeSet::new();
     collect_operator_entity_leaves(&operator, &mut leaves);
     leaves
@@ -1846,11 +1847,18 @@ fn collect_operator_entity_leaves(value: &Value, leaves: &mut BTreeSet<String>) 
             // `usage` string. `aggregate` only means "has children": `entity
             // block` is aggregate and still directly invocable, so keying off
             // `aggregate` alone hid it from the advertised set.
+            // The contract lists the session commands as `session ...`. This
+            // journey runs them by the earlier spelling `entity session ...`
+            // (the same parser), so they are counted under that name and the
+            // journey must still exercise every one of them.
             if let Some(name) = object.get("name").and_then(Value::as_str)
-                && name.starts_with("entity ")
                 && object.get("usage").and_then(Value::as_str).is_some()
             {
-                leaves.insert(name.to_string());
+                if name.starts_with("entity ") {
+                    leaves.insert(name.to_string());
+                } else if name.starts_with("session ") {
+                    leaves.insert(format!("entity {name}"));
+                }
             }
             for child in object.values() {
                 collect_operator_entity_leaves(child, leaves);

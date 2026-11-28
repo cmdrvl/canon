@@ -80,7 +80,7 @@ canon doctor [--json]
 canon doctor capabilities [--json]
 canon doctor triage [--json]
 canon doctor robot-docs
-canon capabilities [--json]
+canon capabilities [--json [--all]]
 canon robot-docs guide
 canon doctor health [--json]          # deprecated alias of `canon doctor [--json]`
 canon doctor --robot-triage           # deprecated alias of `canon doctor triage --json`
@@ -166,22 +166,22 @@ canon strategy list --registry <REGISTRY> [--key-type schema|task] [--grade oper
 canon strategy explain --registry <REGISTRY> (--schema <SCHEMA.json>|--task <TASK>) --skill <SKILL.md>|--skill-hash <HASH> [--emit json|summary]
 canon strategy diff --old <OLD_REGISTRY> --new <NEW_REGISTRY> [--emit json|summary | --json]
 canon entity run <ROWS> [--profile <PROFILE>] --strategy <YAML> --registry <REGISTRY> [--work-dir <DIR>] [--cache-mode enabled|disabled] [--suite <DIR>] [--emit json|summary] [--no-witness]
-canon entity session init --goal <GOAL> (--registry <REGISTRY_DIR> | --registries <MAP_YAML>) --work-dir <DIR> [--entity-kind <KIND>] [--registry-id <ID>] [--prefix <PREFIX>] [--zero-pad <N>] [--emit json|summary]
-canon entity session ingest <SESSION> <OBSERVATIONS.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
-canon entity session assert <SESSION> <EVIDENCE.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
-canon entity session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>] [--emit json|summary]
-canon entity session rules init [--out <RULES.yaml>] [--emit json|summary]
-canon entity session rules validate <RULES.yaml> [--emit json|summary]
-canon entity session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]
-canon entity session status <SESSION> [--rules <RULES.yaml>] [--emit json|summary]
-canon entity session explain <SESSION> <OBS_ID|SURFACE|cluster:CLUSTER_ID> [--emit json|summary]
-canon entity session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--emit json|summary]
-canon entity session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--emit json|summary]
-canon entity session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]
-canon entity session next <SESSION> [--seed-entity <SURFACE_OR_ID>]
-canon entity session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]
-canon entity session derive <SESSION> --profile <PROFILE.yaml> --strategy <STRATEGY.yaml> [--no-registry-candidates] [--emit json|summary]
-canon entity session sample <SESSION> [--stratum tier_a|tier_b|tier_c|standalone|neighbourhood] [--count <N>] [--seed <SEED>] [--entity-type <TYPE>] [--blind] [--seed-entity <SURFACE_OR_ID>] [--score <LABELS.jsonl>] [--emit jsonl|json|summary]
+canon session init --goal <GOAL> (--registry <REGISTRY_DIR> | --registries <MAP_YAML>) --work-dir <DIR> [--entity-kind <KIND>] [--registry-id <ID>] [--prefix <PREFIX>] [--zero-pad <N>] [--emit json|summary]
+canon session ingest <SESSION> <OBSERVATIONS.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
+canon session assert <SESSION> <EVIDENCE.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
+canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>] [--emit json|summary]
+canon session rules init [--out <RULES.yaml>] [--emit json|summary]
+canon session rules validate <RULES.yaml> [--emit json|summary]
+canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]
+canon session status <SESSION> [--rules <RULES.yaml>] [--emit json|summary]
+canon session explain <SESSION> <OBS_ID|SURFACE|cluster:CLUSTER_ID> [--emit json|summary]
+canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--emit json|summary]
+canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--emit json|summary]
+canon session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]
+canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]
+canon session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]
+canon session derive <SESSION> [--profile <PROFILE.yaml>] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary]
+canon session sample <SESSION> [--stratum tier_a|tier_b|tier_c|standalone|neighbourhood] [--count <N>] [--seed <SEED>] [--entity-type <TYPE>] [--blind] [--seed-entity <SURFACE_OR_ID>] [--score <LABELS.jsonl>] [--emit jsonl|json|summary]
 canon entity link <REFERENCE> <TARGET> [--profile <PROFILE>] --strategy <YAML> --registry <REGISTRY> [--work-dir <DIR>] [--suite <DIR>] [--gold <GOLD.jsonl>] [--write-back] [--emit json|summary] [--cache-mode enabled|disabled] [--max-candidates <N>] [--max-rows <N>] [--max-bytes <N>] [--no-witness]
 canon entity calibrate sweep <RESULT|EVIDENCE> --gold <GOLD.jsonl> --strategy <STRATEGY.yaml> [--emit json|summary]
 canon entity calibrate em <EVIDENCE.jsonl> --strategy <STRATEGY.yaml> [--emit json|summary]
@@ -291,7 +291,7 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 - `dbt-seed` writes a deterministic CSV with `namespace`, `source_input`, `normalized_key`, `canonical_id`, `canonical_iri`, `canonical_type`, `alias_kind`, `rule_id`, `match_source`, registry provenance, source file, and entry order
 - `dbt-seed` can also write a companion dbt `schema.yml` and an anti-collapse singular test asserting one `(namespace, normalized_key)` does not map to multiple canonical IDs
 - `search-index` writes a self-describing SQLite artifact with `metadata`, `entities`, `aliases`, `external_keys`, `entity_context`, `scoring_tiers`, `field_weights`, `alias_kind_weights`, and FTS5-backed `aliases_fts`; `entity_context` is assembled from the same relation and cannot-link view as entity cards
-- `key-crosswalk` writes a deterministic CSV: one row per canonical ID that holds at least one key alias (rule ids `SESSION_KEY_<NAMESPACE>`, written by `entity session commit`), columns `canonical_id,canonical_type,primary_name` then one column per key namespace present, several values of one namespace joined with `;` in sorted order; a key value is never a primary name and an ID with no key has no row
+- `key-crosswalk` writes a deterministic CSV: one row per canonical ID that holds at least one key alias (rule ids `SESSION_KEY_<NAMESPACE>`, written by `session commit`), columns `canonical_id,canonical_type,primary_name` then one column per key namespace present, several values of one namespace joined with `;` in sorted order; a key value is never a primary name and an ID with no key has no row
 - `canonical_iri` is generated by prefixing bare canonical IDs with `--canonical-iri-prefix` (default `cmdrvl:`); IDs that already look like IRIs or URLs are preserved
 - `entity-card` writes one deterministic JSON document per canonical ID to `<out>/<id>.json`; `--id` restricts the documents and `--max-bytes` applies the documented drop order while preserving identity, registry, status, successor, primary name, authoritative keys, part-of, and founding evidence
 - the embedded normalization spec is generic (`canon_registry_search_key.v0`): ASCII uppercase, then remove every non-ASCII-alphanumeric character
@@ -312,11 +312,11 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 `canon registry identity --registry <DIR> [--ref <REF>] [--emit json|summary | --json]`
 - prints `canon_registry_identity.v0`: registry id and version, `package_digest`, and `content_hash`, the hash of the sorted `path / bytes / blake3` list over registry.json, every mapping file, `_anchors/*`, `_escrow/*`, `_build.json`, `relations.jsonl` and `corrections.jsonl`; the hash does not depend on the directory path or file order
 - `--ref '[<registry id>:]<canonical id>@<registry version>#<closure hash>'` (split at the first `@` and the last `#`) prints `canon_registry_ref_check.v0`: `id_status` `current`, `superseded` (only a `SUPERSEDED_ID_ALIAS` entry resolves it; `resolves_to` names the survivor) or `unknown`, `version_match`, and `closure_found` (an entry of that id carries the closure hash in its `session_authority`, or a `corrections.jsonl` line does); a malformed reference is refused with the expected form
-- `canon entity session commit ... --expect-base <content_hash>` (`kind=hash,kind=hash` per registry) refuses with `base_moved`, naming expected and actual, before any write when the directory's current `content_hash` differs; a solve already committed is an exact repeat and is not refused
+- `canon session commit ... --expect-base <content_hash>` (`kind=hash,kind=hash` per registry) refuses with `base_moved`, naming expected and actual, before any write when the directory's current `content_hash` differs; a solve already committed is an exact repeat and is not refused
 - the `canon.entity.session.commit.v1` receipt hands the driver what to publish, in each `registries[]` entry (a commit spans several registries, so the blocks are per registry): `base` and `new` (`{version, content_hash, package_digest}` before and after), `changed_files` (`{path, change, blake3_before, blake3_after}` for exactly the files whose bytes differ, sidecar-only changes included), `closures` (`{outcome_ref, closure_hash, ref}` for the entries this commit wrote, `ref` being the pinned reference above), `commit_closure_hash` over them, and `export_command`, the argv that builds `<version>/search.sqlite`; the stored receipt and the CLI output carry the same blocks; `nothing_to_commit` and `already_committed` report `base` equal to `new`, `changed_files: []` and `closures: []`
 - reads only; canon uploads, syncs and publishes nothing
 
-`canon entity session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--emit json|summary]` and `canon entity session next <SESSION> [--seed-entity <SURFACE_OR_ID>]`
+`canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--emit json|summary]` and `canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]`
 - `canon.entity.session.frontier.v1`, bound to `solve_hash`, refuses (`stale_solve`) when the solve is stale; reads only, offline
 - `coverage[{key_family, source, attempted, supported, conflicted, unresolved}]`, `unresolved_keys[{namespace, value, surfaces, sources}]`, `components[{group_id, missing, settles_with, items, surfaces, observation_count}]` grouped by `needs_authoritative_key`, `needs_second_evidence_type`, `needs_independent_origin` and `needs_human` (the first three are the solve's `missing` values), `terminal[{reason, count}]`, and `history_requests[{group_id, need: prior_observations, scope, before, settles_with}]`; order is by group id, no score or rank; no field names a command
 - `--seed-entity` restricts the frontier to the seed's neighbourhood and adds `seed{unresolved_keys, unresolved_spellings, unresolved_units, history_requests}`
@@ -324,11 +324,11 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 - `--shard INDEX/TOTAL` selects one deterministic shard of the frontier and `--limit` caps the items after sharding, so parallel workers can partition the same solve without coordination
 - `frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <S>` appends a time-limited lease for a disjoint batch to the session's frontier lease stream and emits `canon.entity.session.frontier.claims.v1` (`claim_id` is null when nothing is claimable); `frontier release <SESSION> --claim-id <ID>` ends a lease early (`released` is false for an unknown, released or expired claim); both write only the session work directory, bound to the current `solve_hash`
 
-`canon entity session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]`
+`canon session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]`
 - writes, for every outcome of the session's latest commit (or one `--outcome`), `DIR/<64 hex of closure_hash>/` holding `closure.json` (the stored manifest byte for byte, so its blake3 is the `closure_hash` on the registry entry, relation line or cannot-link record), `observations.jsonl` (each stored record with `source_handles`: artifact_id, receipt_digest, result_digest, catalog_key, columns and row_hash, `null` when the observation does not carry one), `evidence.jsonl` and `rules.yaml`; without `--outcome` also `DIR/commit.json`, the stored closure set whose blake3 is the receipt's `closure_set_hash`
 - outcome kinds are `minted_id`, `attached_alias`, `key_alias`, `relation` and `cannot_link`; relation lines and cannot-link records now carry `outcome_ref` and `closure_hash`
 - stdout lists each closure with its sensitivity `{level, values, unstated_inputs}`: `public` only when every input states `public` and none is unstated; no stated sensitivity is never public
-- deterministic (no clock, no session id in the closure directories); a session with no commit refuses and names `canon entity session commit`; canon does not seal, upload or index: `pack seal` runs on the directories
+- deterministic (no clock, no session id in the closure directories); a session with no commit refuses and names `canon session commit`; canon does not seal, upload or index: `pack seal` runs on the directories
 
 `canon registry export --format link-evidence (--registry <DIR>|--registries <MAP>) --from <A> --to <B> [--out <FILE>] [--emit json|summary | --json]`
 - answers "how are these two linked?" from the registry directory alone (no session directory is read); `A` and `B` are an exact surface, `key:<namespace>:<value>` or a canonical id
@@ -351,7 +351,7 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 - `{"op":"supersede","superseded","successor","succession":"merged_into","effective_date":"YYYY-MM-DD","inputs":[...]}` records succession (bd-rgjo): both ids stay, the old id keeps its own keys and names and every lookup of it answers its own id with `succession {superseded_by, chain, succession, effective_date}`; each listed spelling moves to the successor (or, when it is an alias of neither entity, as after `standalone.split_shared_names`, is written as a new alias of the successor carrying this correction's closure, placed in a file that already holds spellings, never a key file), so a shared name resolves to the active holder only; a name an earlier supersede placed on the superseded id (carrying the supersede correction mark) moves to the successor in the same correction without being listed, the superseded id's own original spellings staying unless listed; a cannot-link between the two ids is written to registry memory; refused without a human reviewer, evidence ids, a real calendar date or a listed succession kind, for an unknown id, an already superseded id, a cycle, or a spelling a third id holds; `registry lint` reports `succession_id_missing`, `succession_repeated` and `succession_cycle`; a dated succession is never inferred
 - nothing here is automatic: no registry file changes without a corrections line, whatever evidence a session holds; `corrections.jsonl` is append-only
 
-`canon entity session derive <SESSION> --profile <PROFILE.yaml> --strategy <STRATEGY.yaml> [--no-registry-candidates] [--emit json|summary]`
+`canon session derive <SESSION> [--profile <PROFILE.yaml>] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary]`
 - declared normalization steps `strip_footnote_marks` and `strip_security_tail` are terminal-only and table-driven: they record `footnote_marks` or `security_tail:<descriptor>`, retain a removed security tail as view metadata, and leave meaningful fragments such as `Fund III`, `Class A` without a complete instrument phrase, `Series 2021-1 Trust`, and unseparated `Warrants Capital Partners LLC` unchanged
 - Canon as one more evidence producer: the observations become a rows file inside the session (`derive-work/`; columns `obs_id`, `source_row_id`, `surface`, `entity_type`, each key namespace, each attribute, `context_<name>`), the existing prepare, index, block and evidence stages run on it with the caller's profile and strategy (no blocking or scoring is reimplemented), and every hit is appended through the assert path, `asserted_by` `canon:<namespace>:<operator_id>@<profile hash>`; same observations, profile and strategy add no new records
 - mapping: `exact_view` becomes `name_equivalent` (`basis.steps` lists the view's normalisation steps from the profile, with both normalised values); `preserve_legal_form` retains the recognized legal-form token and adds the applied `legal_form:<canonical>` step (for example `legal_form:inc`) to that basis; `preserve_legal_form_with_bare` is a separately declared step that maps a bare name to exactly one unprotected trailing form, records `legal_form:bare_equivalence`, and refuses an ambiguous bucket with multiple forms; `anchor_match` and `isin_cusip_arithmetic` become `same_key` (namespace in basis); `anchor_conflict`, `attribute_conflict` and `protected_token_conflict` become `distinct` (`authoritative_incompatibility`); `string_similarity`, `tfidf_cosine`, `two_token_reversal` and `token_overlap` become `name_similar`, `date_transposed_digits` becomes `value_similar`: stored and shown, never counted toward tier A or B

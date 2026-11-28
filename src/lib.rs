@@ -233,6 +233,7 @@ fn run_command(command: &CanonCommand) -> Result<u8, Box<dyn Error>> {
             RegistrySubcommand::Providers(providers) => run_registry_providers(providers),
             RegistrySubcommand::ProviderSchema(schema) => run_registry_provider_schema(schema),
         },
+        CanonCommand::Session(session) => run_session_command(session),
         CanonCommand::Entity(command) => run_entity_command(command),
         CanonCommand::Strategy(command) => run_strategy_command(command),
     }
@@ -952,52 +953,55 @@ fn append_strategy_mutation_witness(output_json: &str, no_witness: bool) {
     }
 }
 
+/// `canon session ...`, and `canon session ...`, its earlier spelling.
+fn run_session_command(session: &crate::cli::EntitySessionCommand) -> Result<u8, Box<dyn Error>> {
+    match &session.command {
+        EntitySessionSubcommand::Init(init) => run_entity_session_init_command(init),
+        EntitySessionSubcommand::Ingest(ingest) => run_entity_session_ingest_command(ingest),
+        EntitySessionSubcommand::Assert(assert) => run_entity_session_assert_command(assert),
+        EntitySessionSubcommand::Solve(solve) => run_entity_session_solve_command(solve),
+        EntitySessionSubcommand::Commit(commit) => run_entity_session_commit_command(commit),
+        EntitySessionSubcommand::Status(status) => run_entity_session_status_command(status),
+        EntitySessionSubcommand::Explain(explain) => run_entity_session_explain_command(explain),
+        EntitySessionSubcommand::Frontier(frontier) => match &frontier.command {
+            Some(EntitySessionFrontierSubcommand::Claim(claim)) => {
+                run_entity_session_frontier_claim_command(claim)
+            }
+            Some(EntitySessionFrontierSubcommand::Release(release)) => {
+                run_entity_session_frontier_release_command(release)
+            }
+            None => match frontier.session.as_deref() {
+                Some(session) => run_entity_session_frontier_command(
+                    session,
+                    frontier.seed_entity.clone(),
+                    frontier.shard,
+                    frontier.limit,
+                    matches!(frontier.emit, EntityEmitMode::Summary),
+                ),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "frontier requires a session work directory",
+                )
+                .into()),
+            },
+        },
+        EntitySessionSubcommand::Export(export) => run_entity_session_export_command(export),
+        EntitySessionSubcommand::Derive(derive) => run_entity_session_derive_command(derive),
+        EntitySessionSubcommand::Next(next) => run_entity_session_frontier_command(
+            &next.session,
+            next.seed_entity.clone(),
+            None,
+            None,
+            true,
+        ),
+        EntitySessionSubcommand::Sample(sample) => run_entity_session_sample_command(sample),
+        EntitySessionSubcommand::Rules(rules) => run_entity_session_rules_command(rules),
+    }
+}
+
 fn run_entity_command(command: &EntityCommand) -> Result<u8, Box<dyn Error>> {
     match &command.command {
-        EntitySubcommand::Session(session) => match &session.command {
-            EntitySessionSubcommand::Init(init) => run_entity_session_init_command(init),
-            EntitySessionSubcommand::Ingest(ingest) => run_entity_session_ingest_command(ingest),
-            EntitySessionSubcommand::Assert(assert) => run_entity_session_assert_command(assert),
-            EntitySessionSubcommand::Solve(solve) => run_entity_session_solve_command(solve),
-            EntitySessionSubcommand::Commit(commit) => run_entity_session_commit_command(commit),
-            EntitySessionSubcommand::Status(status) => run_entity_session_status_command(status),
-            EntitySessionSubcommand::Explain(explain) => {
-                run_entity_session_explain_command(explain)
-            }
-            EntitySessionSubcommand::Frontier(frontier) => match &frontier.command {
-                Some(EntitySessionFrontierSubcommand::Claim(claim)) => {
-                    run_entity_session_frontier_claim_command(claim)
-                }
-                Some(EntitySessionFrontierSubcommand::Release(release)) => {
-                    run_entity_session_frontier_release_command(release)
-                }
-                None => match frontier.session.as_deref() {
-                    Some(session) => run_entity_session_frontier_command(
-                        session,
-                        frontier.seed_entity.clone(),
-                        frontier.shard,
-                        frontier.limit,
-                        matches!(frontier.emit, EntityEmitMode::Summary),
-                    ),
-                    None => Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "frontier requires a session work directory",
-                    )
-                    .into()),
-                },
-            },
-            EntitySessionSubcommand::Export(export) => run_entity_session_export_command(export),
-            EntitySessionSubcommand::Derive(derive) => run_entity_session_derive_command(derive),
-            EntitySessionSubcommand::Next(next) => run_entity_session_frontier_command(
-                &next.session,
-                next.seed_entity.clone(),
-                None,
-                None,
-                true,
-            ),
-            EntitySessionSubcommand::Sample(sample) => run_entity_session_sample_command(sample),
-            EntitySessionSubcommand::Rules(rules) => run_entity_session_rules_command(rules),
-        },
+        EntitySubcommand::Session(session) => run_session_command(session),
         EntitySubcommand::Run(run) => run_entity_run_command(run),
         EntitySubcommand::Prepare(prepare) => run_entity_prepare_command(prepare),
         EntitySubcommand::Index(index) => run_entity_index_command(index),
@@ -3906,7 +3910,7 @@ fn run_entity_session_review_export_command(
                         "error": error.to_string(),
                         "writes_performed": false
                     }),
-                    Some("Run canon entity session solve, then rerun review export".to_string()),
+                    Some("Run canon session solve, then rerun review export".to_string()),
                 ),
                 matches!(export.emit, EntityReviewExportEmitMode::Json),
                 false,
@@ -8349,10 +8353,7 @@ fn read_entity_lifecycle_json_artifact(
                                 "logical_path": "solve/solve.json",
                                 "writes_performed": false
                             }),
-                            Some(
-                                "Run canon entity session solve, then rerun review export"
-                                    .to_string(),
-                            ),
+                            Some("Run canon session solve, then rerun review export".to_string()),
                         )
                     })?
                     .to_vec();
@@ -8379,7 +8380,7 @@ fn read_entity_lifecycle_json_artifact(
                         "error": error.to_string(),
                         "writes_performed": false
                     }),
-                    Some("Run canon entity session solve, then rerun review export".to_string()),
+                    Some("Run canon session solve, then rerun review export".to_string()),
                 ));
             }
         }

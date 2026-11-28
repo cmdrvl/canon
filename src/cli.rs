@@ -170,27 +170,39 @@ pub enum CanonCommand {
     /// Read-only health, capabilities, and robot-oriented diagnostics
     Doctor(DoctorArgs),
     /// Emit the machine-readable operator.v1 contract (`--json` is the same document as `--describe`)
-    Capabilities(DoctorJsonArgs),
+    Capabilities(CapabilitiesArgs),
     /// Agent-oriented usage notes
     #[command(name = "robot-docs")]
     RobotDocs(RobotDocsCli),
+    /// Registry maintenance and inspection commands
+    Registry(RegistryCommand),
+    /// Evidence sessions: ingest observations, assert evidence, solve, commit to a registry
+    Session(EntitySessionCommand),
+    // The groups below still run when called. They are left out of `--help`
+    // and of the public operator.v1 document; `operator.all.json` has their
+    // rows. `entity session` is the earlier spelling of `session` and takes
+    // the same arguments.
     /// Local package archive operations
+    #[command(hide = true)]
     Package(PackageCli),
     /// Project bootstrap, validation, and description commands
+    #[command(hide = true)]
     Project(ProjectCli),
     /// Bounded geospatial composition, evidence admission, and evaluation commands
     #[cfg(feature = "geo")]
+    #[command(hide = true)]
     Geo(GeoCli),
     /// Unresolved inbox triage, review export, and bounded entity planning
+    #[command(hide = true)]
     Inbox(InboxCli),
     /// Compile dated identity assertions into an exact-lookup snapshot
+    #[command(hide = true)]
     Temporal(crate::temporal::cli::TemporalCli),
-    /// Registry maintenance and inspection commands
-    Registry(RegistryCommand),
     /// Profiled entity workbench commands
-    #[command(name = "entity")]
+    #[command(name = "entity", hide = true)]
     Entity(EntityCommand),
     /// Frozen script strategy registry commands
+    #[command(hide = true)]
     Strategy(StrategyCommand),
 }
 
@@ -1188,6 +1200,18 @@ pub struct DoctorJsonArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct CapabilitiesArgs {
+    /// Emit JSON instead of concise text
+    #[arg(long)]
+    pub json: bool,
+
+    /// With --json, also list the hidden command groups (geo, entity, strategy,
+    /// inbox, package, project, temporal)
+    #[arg(long, requires = "json")]
+    pub all: bool,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct RobotDocsCli {
     #[command(subcommand)]
     pub command: RobotDocsSubcommand,
@@ -2148,13 +2172,15 @@ pub struct EntitySessionDeriveCli {
     /// Session work directory
     pub session: PathBuf,
 
-    /// Entity profile (YAML or package JSON) declaring the operators to run
+    /// Entity profile (YAML or package JSON) declaring the operators to run.
+    /// Omit it to run the built-in name profile
     #[arg(long)]
-    pub profile: String,
+    pub profile: Option<String>,
 
-    /// Entity strategy YAML (blocking and budget configuration)
+    /// Entity strategy YAML (blocking and budget configuration). Omit it to
+    /// run the built-in strategy
     #[arg(long)]
-    pub strategy: PathBuf,
+    pub strategy: Option<PathBuf>,
 
     /// Do not use the registry's aliases as candidates for the session's surfaces
     #[arg(long = "no-registry-candidates")]
@@ -3341,10 +3367,22 @@ pub struct EntityExplainCli {
     pub emit: EntityEmitMode,
 }
 
+const ROOT_AFTER_HELP: &str = "\
+Start here:
+  canon <INPUT> --registry <DIR> --column <COLUMN>   exact lookup of one column
+  canon registry --help                              build and maintain a registry
+  canon session --help                               resolve names and places with evidence
+  canon robot-docs guide                             agent guide
+
+Other command groups (geo, entity, strategy, inbox, package, project, temporal)
+still run when called and print their own --help. They are not listed here or in
+canon --describe.";
+
 #[derive(Parser, Debug)]
 #[command(name = "canon")]
 #[command(version = env!("CARGO_PKG_VERSION"))]
 #[command(about = "Resolve messy identifiers to canonical IDs using versioned registries")]
+#[command(after_help = ROOT_AFTER_HELP)]
 #[command(disable_version_flag = true)]
 #[command(subcommand_negates_reqs = true)]
 pub struct Cli {
@@ -3595,7 +3633,10 @@ mod tests {
         let cli = Cli::try_parse_from(["canon", "capabilities", "--json"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(CanonCommand::Capabilities(DoctorJsonArgs { json: true }))
+            Some(CanonCommand::Capabilities(CapabilitiesArgs {
+                json: true,
+                all: false
+            }))
         ));
 
         let cli = Cli::try_parse_from(["canon", "robot-docs", "guide"]).unwrap();
