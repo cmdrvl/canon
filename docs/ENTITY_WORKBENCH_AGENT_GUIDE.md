@@ -210,6 +210,27 @@ minting or attaching either side. Both sidecars are deterministic JSONL and
 are checked by the normal registry lint command; they are memory, not runtime
 fuzzy matching, and do not change exact lookup.
 
+### Role relations
+
+An observation whose `context` carries a `role` and the thing the role is held
+on (`deal_id`, `loan_id` and the like) yields a relation from the observed party
+to that object. Solve lists it under `relations`, and commit writes it to
+`relations.jsonl` beside the registry. A relation never merges two ids.
+
+The engine knows four roles: `sponsor`, `guarantor`, `borrower` and `trustee`
+(`sponsor_of` and so on). A domain adds its own in the rules file, each with the
+relation name it writes:
+
+```yaml
+roles:
+  servicer: servicer_of
+```
+
+A role that is neither built in nor declared yields no relation. A declared
+role cannot reuse a built-in role or relation name. Its facts are written under
+the vocabulary `canon.entity.session.declared_roles`, so a later session reads
+them as role relations without the rules that declared them.
+
 ### Keys in the registry
 
 Commit writes each accepted cluster's authoritative key values as exact aliases

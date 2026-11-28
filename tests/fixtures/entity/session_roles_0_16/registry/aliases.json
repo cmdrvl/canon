@@ -1,0 +1,40 @@
+[
+  {
+    "canonical_id": "ORG-001",
+    "canonical_type": "organisation",
+    "input": "Beta Capital",
+    "rule_id": "SESSION_TIER_A",
+    "session_authority": {
+      "closure_hash": "blake3:459e6e1fcad5f1d80bc680e0cb9ab7a757e83f43c760b82de3983d75eb2b0a05",
+      "cluster_id": "cluster:blake3:4ab1583fed0216add6f93897a373a3b3047090fb4e745be80e99d91d8a441a8d",
+      "evidence_ids": [],
+      "evidence_set_hash": "blake3:d53d18c23212ea7b6300594bb89bce60218f6eff2b9d628b8cc42d3e79bbd5ab",
+      "outcome_ref": "cmdrvl://canon/outcome/organisations/minted_id/e2934697de83cb4ce0cfe4fa9a8441c51a5235da9afd43d9def530a8074e4259",
+      "rules_hash": "blake3:692c80a3d04d8308fdf6cccd61a2c961d2cff1ef1b3cddb504a3a1277c5db3fd",
+      "sensitivity": "not_public",
+      "session_id": "session:blake3:c55538b3c0c73a613b90c661e72e9011ad287c84e6bc5d75509575bb307a1993",
+      "solve_hash": "blake3:2b7b2f27ff3937fdf1284bc031dc3d58803d487fcdb8f1621f2da1dd56113214",
+      "tier": "A",
+      "version": "canon.entity.session.authority.v1"
+    }
+  },
+  {
+    "canonical_id": "ORG-002",
+    "canonical_type": "organisation",
+    "input": "Alpha Servicing",
+    "rule_id": "SESSION_TIER_A",
+    "session_authority": {
+      "closure_hash": "blake3:4973db249f99e97f4dd811787ebc48e5693a8b7d110151d37475c79252b2dc19",
+      "cluster_id": "cluster:blake3:88a93fdecb5e7d65be9683c1c39ecba2f2857c1a2b7468fca89f2793d3c27910",
+      "evidence_ids": [],
+      "evidence_set_hash": "blake3:d53d18c23212ea7b6300594bb89bce60218f6eff2b9d628b8cc42d3e79bbd5ab",
+      "outcome_ref": "cmdrvl://canon/outcome/organisations/minted_id/ef80a80abc6498467f7c251b7a523e00cbf007d0352e050487297634a90efee2",
+      "rules_hash": "blake3:692c80a3d04d8308fdf6cccd61a2c961d2cff1ef1b3cddb504a3a1277c5db3fd",
+      "sensitivity": "not_public",
+      "session_id": "session:blake3:c55538b3c0c73a613b90c661e72e9011ad287c84e6bc5d75509575bb307a1993",
+      "solve_hash": "blake3:2b7b2f27ff3937fdf1284bc031dc3d58803d487fcdb8f1621f2da1dd56113214",
+      "tier": "A",
+      "version": "canon.entity.session.authority.v1"
+    }
+  }
+]

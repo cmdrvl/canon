@@ -583,3 +583,181 @@ fn relations_persist_suppress_without_merging_and_reject_uncommitted_endpoints()
         "relations touching an uncommitted surface stay session-only"
     );
 }
+
+const ROLES: &str = "roles:\n  servicer: servicer_of\n";
+
+/// A registry directory that canon 0.16.0 wrote (session init, ingest, solve
+/// and commit of `observations.jsonl` beside it), when `servicer_of` was a
+/// relation of the engine itself.
+const REGISTRY_FROM_0_16: &str = "tests/fixtures/entity/session_roles_0_16";
+
+fn copy_registry(source: &Path, target: &Path) {
+    copy_registry_without_relations(source, target);
+    fs::copy(
+        source.join("relations.jsonl"),
+        target.join("relations.jsonl"),
+    )
+    .expect("copy relations sidecar");
+}
+
+#[test]
+fn a_role_declared_in_the_rules_writes_its_relation_and_an_undeclared_one_does_not() {
+    let temp = TempDir::new().unwrap();
+    let plain_rules = temp.path().join("rules.yaml");
+    fs::write(&plain_rules, RULES).unwrap();
+    let role_rules = temp.path().join("rules-roles.yaml");
+    fs::write(&role_rules, format!("{RULES}{ROLES}")).unwrap();
+
+    let (registry, session) = init(&temp, "declared", None);
+    let observations = write_lines(
+        &temp,
+        "observations.jsonl",
+        &[
+            observation(
+                "s1",
+                "filing-1",
+                "Alpha Servicing",
+                "100",
+                Some("servicer"),
+                Some("deal-a"),
+                Some("2024-01-01"),
+            ),
+            observation(
+                "s2",
+                "filing-2",
+                "Beta Capital",
+                "200",
+                Some("sponsor"),
+                Some("deal-a"),
+                Some("2024-01-01"),
+            ),
+        ],
+    );
+    ingest(&session, &observations);
+
+    // Without the declaration the engine does not know the role: only the
+    // built-in sponsor relation is found.
+    let plain = solve(&session, &plain_rules);
+    assert_eq!(plain["summary"]["relations"], 1);
+    assert_eq!(plain["relations"][0]["relation"], "sponsor_of");
+
+    let declared = solve(&session, &role_rules);
+    assert_eq!(declared["summary"]["relations"], 2);
+    let relations = declared["relations"].as_array().unwrap();
+    let role = relations
+        .iter()
+        .find(|relation| relation["relation"] == "servicer_of")
+        .expect("the declared role relation");
+    assert_eq!(role["declared_role"], true);
+    assert_eq!(role["object_external_id"], "deal-a");
+    let built_in = relations
+        .iter()
+        .find(|relation| relation["relation"] == "sponsor_of")
+        .expect("the built-in role relation");
+    assert!(built_in.get("declared_role").is_none());
+
+    let committed = commit(&session, Some("0.1.0"));
+    assert_eq!(committed["outcome"], "committed");
+    assert_eq!(committed["relations_written"], 2);
+    let facts = relation_facts(&registry);
+    let fact = facts
+        .iter()
+        .find(|fact| fact["relation"]["value"] == "servicer_of")
+        .expect("the committed role relation");
+    assert_eq!(
+        fact["relation"]["vocabulary"],
+        "canon.entity.session.declared_roles"
+    );
+    assert_eq!(fact["object"]["identity_id"], "deal-a");
+    assert_eq!(fact["identity_implication"]["mode"], "none");
+    let sponsor = facts
+        .iter()
+        .find(|fact| fact["relation"]["value"] == "sponsor_of")
+        .expect("the committed built-in relation");
+    assert_eq!(
+        sponsor["relation"]["vocabulary"],
+        "canon.entity.session.relations"
+    );
+
+    // A later session on this registry needs no declaration to read the fact.
+    let later = init(&temp, "declared-later", Some(&registry)).1;
+    ingest(&later, &observations);
+    let later_solve = solve(&later, &plain_rules);
+    assert_eq!(later_solve["summary"]["resolved_existing"], 2);
+    assert_eq!(later_solve["summary"]["suppressed_by_relation"], 0);
+}
+
+#[test]
+fn a_rules_file_cannot_redeclare_a_built_in_role_or_relation() {
+    let temp = TempDir::new().unwrap();
+    for (label, roles, yaml_path) in [
+        ("role", "roles:\n  sponsor: backer_of\n", "roles.sponsor"),
+        (
+            "relation",
+            "roles:\n  servicer: part_of\n",
+            "roles.servicer",
+        ),
+        (
+            "name",
+            "roles:\n  servicer: Servicer-Of\n",
+            "roles.servicer",
+        ),
+    ] {
+        let rules = temp.path().join(format!("rules-{label}.yaml"));
+        fs::write(&rules, format!("{RULES}{roles}")).unwrap();
+        let refused = canon()
+            .args([
+                "session",
+                "rules",
+                "validate",
+                rules.to_str().unwrap(),
+                "--emit",
+                "json",
+            ])
+            .assert()
+            .code(2);
+        let refusal = json_stdout(&refused);
+        assert_eq!(
+            refusal["refusal"]["detail"]["yaml_path"], yaml_path,
+            "{label}: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn a_registry_written_by_0_16_with_the_role_built_in_still_solves_and_commits() {
+    let temp = TempDir::new().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(REGISTRY_FROM_0_16);
+    let plain_rules = temp.path().join("rules.yaml");
+    fs::write(&plain_rules, RULES).unwrap();
+    let role_rules = temp.path().join("rules-roles.yaml");
+    fs::write(&role_rules, format!("{RULES}{ROLES}")).unwrap();
+
+    let before = relation_facts(&fixture.join("registry"));
+    assert!(
+        before.iter().any(|fact| {
+            fact["relation"]["value"] == "servicer_of"
+                && fact["relation"]["vocabulary"] == "canon.entity.session.relations"
+        }),
+        "the fixture holds the relation as 0.16.0 wrote it"
+    );
+
+    for (label, rules, relations) in [("plain", &plain_rules, 1), ("declared", &role_rules, 2)] {
+        let registry = temp.path().join(format!("{label}-registry"));
+        copy_registry(&fixture.join("registry"), &registry);
+        let session = init(&temp, label, Some(&registry)).1;
+        ingest(&session, &fixture.join("observations.jsonl"));
+        let solved = solve(&session, rules);
+        assert_eq!(solved["summary"]["resolved_existing"], 2, "{label}");
+        assert_eq!(solved["summary"]["relations"], relations, "{label}");
+        let committed = commit(&session, None);
+        assert_eq!(committed["outcome"], "committed", "{label}");
+        let after = relation_facts(&registry);
+        for fact in &before {
+            assert!(
+                after.contains(fact),
+                "{label}: a fact 0.16.0 wrote is kept unchanged"
+            );
+        }
+    }
+}

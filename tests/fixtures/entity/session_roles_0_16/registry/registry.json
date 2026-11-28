@@ -1,0 +1,11 @@
+{
+  "default_id_scheme": {
+    "prefix": "ORG",
+    "zero_pad": 3
+  },
+  "description": "Self-authored organisations registry",
+  "entry_count": 4,
+  "id": "organisations",
+  "updated": "2026-11-28",
+  "version": "0.1.0"
+}

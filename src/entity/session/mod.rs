@@ -175,6 +175,9 @@ pub struct SessionSolveRelation {
     pub object_external_id: Option<String>,
     #[serde(default)]
     pub valid_time: TimeInterval,
+    /// True when `relation` is a role the session rules declared (`roles`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declared_role: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,7 +379,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
     let observations_snapshot =
         open_required_stream(&session, SESSION_OBSERVATIONS_STREAM_ID, "observations")?;
     let evidence_snapshot = open_optional_stream(&session, SESSION_EVIDENCE_STREAM_ID)?;
-    let role_relations = read_role_relations(&observations_snapshot)?;
+    let role_relations = read_role_relations(&observations_snapshot, &rules.role_relations)?;
     let observations = read_observations(&observations_snapshot)?;
     let evidence = match evidence_snapshot.as_ref() {
         Some(snapshot) => read_evidence(snapshot)?,
@@ -424,9 +427,10 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         role_incumbents.extend(registry_info.role_incumbents);
         registry_cannot_link_facts.extend(registry_info.cannot_link_facts);
         registry_pending_clusters.extend(registry_info.pending_clusters);
-        related_pairs.extend(read_related_registry_pairs(Path::new(
-            &registry_binding.path,
-        ))?);
+        related_pairs.extend(read_related_registry_pairs(
+            Path::new(&registry_binding.path),
+            &rules.role_relations,
+        )?);
     }
     let registry_metadata = aggregate_registry_metadata(&registry_metadata_parts);
     // An observation whose role-scoped entry names a different id than the
@@ -1180,6 +1184,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
                 ),
                 object_external_id: None,
                 valid_time: TimeInterval::default(),
+                declared_role: false,
             })
         })
         .collect::<Vec<_>>();
@@ -2455,6 +2460,7 @@ fn build_commit_plan(
             };
             Some(SessionCommitRelation {
                 subject,
+                declared_role: relation.declared_role,
                 relation: relation.relation.clone(),
                 object,
                 valid_time: relation.valid_time.clone(),
@@ -4384,6 +4390,7 @@ fn relation_subject_node(
 
 fn read_related_registry_pairs(
     registry_path: &Path,
+    declared_roles: &BTreeMap<String, String>,
 ) -> Result<BTreeSet<(String, String)>, Refusal> {
     let path = registry_path.join("relations.jsonl");
     let bytes = match fs::read(&path) {
@@ -4429,11 +4436,22 @@ fn read_related_registry_pairs(
                 "Repair relations.jsonl, then rerun canon session solve",
             )
         })?;
-        let relation_name = match &fact.relation {
-            RelationKindRef::Extension { value, .. } => value.as_str(),
+        let (relation_name, vocabulary) = match &fact.relation {
+            RelationKindRef::Extension {
+                value, vocabulary, ..
+            } => (value.as_str(), vocabulary.as_str()),
             RelationKindRef::Core { .. } => continue,
         };
-        if ROLE_RELATIONS.contains(&relation_name) {
+        // A role relation ties a party to a deal or loan, not two parties to
+        // each other. A declared role is known by its vocabulary; a fact an
+        // earlier release wrote under the engine vocabulary for a name that
+        // is now declared is known by the declaration.
+        if ROLE_RELATIONS.contains(&relation_name)
+            || vocabulary == crate::session::DECLARED_ROLE_VOCABULARY
+            || declared_roles
+                .values()
+                .any(|declared| declared == relation_name)
+        {
             continue;
         }
         pairs.insert(ordered_pair(
@@ -4470,6 +4488,7 @@ fn node_entity_type(node_key: &str) -> String {
 
 fn read_role_relations(
     snapshot: &EntityPublicationSnapshot,
+    declared_roles: &BTreeMap<String, String>,
 ) -> Result<Vec<SessionSolveRelation>, Refusal> {
     let mut relations = BTreeMap::<(String, String, String), SessionSolveRelation>::new();
     for logical_path in snapshot
@@ -4504,8 +4523,10 @@ fn read_role_relations(
                     "Repair the observation stream, then rerun canon session solve",
                 )
             })?;
-            let Some(role) = map_role(raw.context.get("role").or_else(|| raw.attrs.get("role")))
-            else {
+            let Some((role, declared_role)) = map_role(
+                raw.context.get("role").or_else(|| raw.attrs.get("role")),
+                declared_roles,
+            ) else {
                 continue;
             };
             let Some((object, object_type)) = role_object(&raw.context) else {
@@ -4527,6 +4548,7 @@ fn read_role_relations(
                     object_entity_type: object_type.to_string(),
                     object_external_id: Some(object.clone()),
                     valid_time: TimeInterval::default(),
+                    declared_role,
                 });
             if let Some(timestamp) = timestamp {
                 relation.valid_time.start_at = match relation.valid_time.start_at.take() {
@@ -4545,16 +4567,31 @@ fn read_role_relations(
     Ok(relations.into_values().collect())
 }
 
-fn map_role(value: Option<&Value>) -> Option<String> {
+/// The relation a role value writes and whether the session rules declared it
+/// (`roles`). The engine's own roles come first; a role neither knows yields
+/// no relation.
+fn map_role(
+    value: Option<&Value>,
+    declared_roles: &BTreeMap<String, String>,
+) -> Option<(String, bool)> {
     let role = value?.as_str()?.trim().to_ascii_lowercase();
-    let relation = match role.as_str() {
+    if let Some(relation) = built_in_role_relation(&role) {
+        return Some((relation.to_string(), false));
+    }
+    declared_roles
+        .get(&role)
+        .map(|relation| (relation.clone(), true))
+}
+
+/// The relation of a role the engine itself knows.
+pub(crate) fn built_in_role_relation(role: &str) -> Option<&'static str> {
+    Some(match role {
         "sponsor" => "sponsor_of",
         "guarantor" => "guarantor_of",
         "borrower" => "borrower_of",
         "trustee" => "trustee_of",
         _ => return None,
-    };
-    Some(relation.to_string())
+    })
 }
 
 fn role_object(context: &BTreeMap<String, Value>) -> Option<(String, &'static str)> {
@@ -4904,6 +4941,7 @@ mod tests {
                 ),
             ]),
             authoritative_keys: vec!["cik".to_string(), "lei".to_string()],
+            role_relations: BTreeMap::new(),
             commit_key_namespaces: Vec::new(),
             tier_a_types: TIER_A_TYPES
                 .iter()
@@ -5334,6 +5372,7 @@ mod tests {
             object_entity_type: object.to_string(),
             object_external_id: None,
             valid_time: crate::temporal::relation::TimeInterval::default(),
+            declared_role: false,
         }
     }
 

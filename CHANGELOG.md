@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Added:
+
+- Session rules can declare roles: `roles: {servicer: servicer_of}`. An
+  observation with that `context.role` yields the relation to its deal or loan,
+  as the four built-in roles do. This restores, by declaration, the
+  `servicer_of` relation that 0.17.0 removed from the engine. Facts are written
+  under the vocabulary `canon.entity.session.declared_roles`; a `servicer_of`
+  fact written by 0.16.0 is kept as it is and read as a role relation when the
+  rules declare it.
+
 ## 0.18.0 — 2026-11-28
 
 `canon --help` and `canon --describe` now show what canon is for: lookup,

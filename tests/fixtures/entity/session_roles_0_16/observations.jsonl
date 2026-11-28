@@ -1,0 +1,2 @@
+{"obs_id":"s1","entity_type":"organisation","surface":"Alpha Servicing","keys":{"cik":"100"},"source":{"channel":"fixture","id":"f1","lineage":"f1"},"context":{"role":"servicer","deal_id":"deal-a","as_of_date":"2024-01-01"}}
+{"obs_id":"s2","entity_type":"organisation","surface":"Beta Capital","keys":{"cik":"200"},"source":{"channel":"fixture","id":"f2","lineage":"f2"},"context":{"role":"sponsor","deal_id":"deal-a","as_of_date":"2024-01-01"}}

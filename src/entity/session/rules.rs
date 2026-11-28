@@ -78,6 +78,13 @@ pub struct SessionRules {
     pub split_shared_names: bool,
     pub max_cluster_surfaces: usize,
     pub incumbent_attach_steps: Vec<String>,
+    /// `roles`: role values a domain adds to the engine's own (`sponsor`,
+    /// `guarantor`, `borrower`, `trustee`), each with the relation it writes.
+    /// An observation whose `role` is a key here yields that relation to the
+    /// object its context names. Absent from the hash input when empty, so
+    /// rules without it keep their hash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_relations: BTreeMap<String, String>,
 }
 
 impl SessionRules {
@@ -211,6 +218,7 @@ fn parse_value(path: &Path, value: &Value) -> Result<(SessionRules, String), Ref
             "guards",
             "incumbent_attach",
             "commit",
+            "roles",
         ],
         path,
         "",
@@ -303,6 +311,7 @@ fn parse_value(path: &Path, value: &Value) -> Result<(SessionRules, String), Ref
     let max_cluster_surfaces = parse_guards(root, path)?;
     let incumbent_attach_steps = parse_incumbent_attach(root, path)?;
     let commit_key_namespaces = parse_commit(root, path, &key_rules)?;
+    let role_relations = parse_roles(root, path)?;
     let rules = SessionRules {
         version,
         key_rules,
@@ -318,6 +327,7 @@ fn parse_value(path: &Path, value: &Value) -> Result<(SessionRules, String), Ref
         split_shared_names,
         max_cluster_surfaces,
         incumbent_attach_steps,
+        role_relations,
     };
     let canonical = serde_json::to_vec(&rules).map_err(|error| {
         rules_refusal(
@@ -675,6 +685,76 @@ fn parse_commit(
     namespaces.sort();
     namespaces.dedup();
     Ok(namespaces)
+}
+
+/// `roles: {<role>: <relation>}`. A role is the value observations carry in
+/// `context.role` (compared lowercased); a relation is a lowercase snake_case
+/// name. The engine's own roles and relation names cannot be redeclared, so a
+/// rules file never changes what a built-in relation means.
+fn parse_roles(
+    root: &Map<String, Value>,
+    path: &Path,
+) -> Result<BTreeMap<String, String>, Refusal> {
+    let Some(value) = root.get("roles") else {
+        return Ok(BTreeMap::new());
+    };
+    let object = value.as_object().ok_or_else(|| {
+        rules_refusal(
+            path,
+            "roles",
+            "value must be a YAML mapping of role to relation name",
+            Some(value.clone()),
+            &["mapping"],
+        )
+    })?;
+    let is_name = |name: &str| {
+        name.starts_with(|first: char| first.is_ascii_lowercase())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let mut roles = BTreeMap::new();
+    for (role, relation) in object {
+        let yaml_path = format!("roles.{role}");
+        if !is_name(role) {
+            return Err(rules_refusal(
+                path,
+                &yaml_path,
+                "a role is lowercase letters, digits and underscores, starting with a letter",
+                Some(Value::String(role.clone())),
+                &[],
+            ));
+        }
+        if super::built_in_role_relation(role).is_some() {
+            return Err(rules_refusal(
+                path,
+                &yaml_path,
+                "this role is built in and cannot be redeclared",
+                Some(Value::String(role.clone())),
+                &[],
+            ));
+        }
+        let Some(relation) = relation.as_str().filter(|relation| is_name(relation)) else {
+            return Err(rules_refusal(
+                path,
+                &yaml_path,
+                "a relation name is lowercase letters, digits and underscores, starting with a letter",
+                Some(relation.clone()),
+                &[],
+            ));
+        };
+        if crate::session::SESSION_RELATIONS.contains(&relation) {
+            return Err(rules_refusal(
+                path,
+                &yaml_path,
+                "this relation name is built in; a declared role needs its own relation name",
+                Some(Value::String(relation.to_string())),
+                &[],
+            ));
+        }
+        roles.insert(role.clone(), relation.to_string());
+    }
+    Ok(roles)
 }
 
 fn reject_unknown_keys(

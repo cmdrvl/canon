@@ -245,7 +245,35 @@ pub struct SessionCommitRelation {
     pub evidence_ids: Vec<String>,
     /// The observation records of both endpoints, kept in the relation's closure.
     pub observations: Vec<Value>,
+    /// True when the relation is a role the session rules declared (`roles`),
+    /// not one of [`SESSION_RELATIONS`]. It is written under
+    /// [`DECLARED_ROLE_VOCABULARY`].
+    pub declared_role: bool,
 }
+
+/// The relation names the engine itself knows. Session rules may declare more
+/// role relations (`roles`), under names not in this list.
+pub const SESSION_RELATIONS: &[&str] = &[
+    "part_of",
+    "owned_by",
+    "managed_by",
+    "parent_of",
+    "sponsor_of",
+    "guarantor_of",
+    "borrower_of",
+    "trustee_of",
+    "successor_of",
+    "affiliate_of",
+    "co_borrower_of",
+    "trust_of",
+    "located_on",
+    "contains_unit",
+];
+
+/// The vocabulary of a relation fact whose name came from the `roles` section
+/// of the session rules. A reader can tell such a fact is a role relation
+/// without the rules that declared it.
+pub const DECLARED_ROLE_VOCABULARY: &str = "canon.entity.session.declared_roles";
 
 /// Registry sidecars that a session commit should merge with the current
 /// incumbent memory.  The sidecars are deliberately not part of the lookup
@@ -2495,34 +2523,27 @@ fn build_relation_fact(
             false,
         ));
     }
-    if ![
-        "part_of",
-        "owned_by",
-        "managed_by",
-        "parent_of",
-        "sponsor_of",
-        "guarantor_of",
-        "borrower_of",
-        "trustee_of",
-        "successor_of",
-        "affiliate_of",
-        "co_borrower_of",
-        "trust_of",
-        "located_on",
-        "contains_unit",
-    ]
-    .contains(&relation.relation.as_str())
-    {
+    let built_in = SESSION_RELATIONS.contains(&relation.relation.as_str());
+    // A declared role has its own name; it can never stand in for a built-in
+    // relation, and an unknown name with no declaration is refused.
+    if built_in == relation.declared_role {
         return Err(relation_refusal(
             format!("Unsupported session relation '{}'", relation.relation),
             false,
         ));
     }
-    let relation_package_digest = relation_package_digest()?;
-    let relation_kind = RelationKindRef::Extension {
-        package_digest: relation_package_digest,
-        vocabulary: "canon.entity.session.relations".to_string(),
-        value: relation.relation.clone(),
+    let relation_kind = if relation.declared_role {
+        RelationKindRef::Extension {
+            package_digest: declared_role_package_digest(&relation.relation)?,
+            vocabulary: DECLARED_ROLE_VOCABULARY.to_string(),
+            value: relation.relation.clone(),
+        }
+    } else {
+        RelationKindRef::Extension {
+            package_digest: relation_package_digest()?,
+            vocabulary: "canon.entity.session.relations".to_string(),
+            value: relation.relation.clone(),
+        }
     };
     let cycle_policy = if matches!(
         relation.relation.as_str(),
@@ -2686,6 +2707,19 @@ fn relation_package_digest() -> Result<String, Refusal> {
     let bytes = serde_json::to_vec(&classes).map_err(|error| {
         relation_refusal(
             format!("Unable to serialize relation vocabulary: {error}"),
+            false,
+        )
+    })?;
+    Ok(hash_bytes(&bytes))
+}
+
+/// The package digest of one declared role relation: the hash of its name and
+/// class, so the same declaration gives the same digest in every session.
+fn declared_role_package_digest(relation: &str) -> Result<String, Refusal> {
+    let classes = BTreeMap::from([(relation, "role")]);
+    let bytes = serde_json::to_vec(&classes).map_err(|error| {
+        relation_refusal(
+            format!("Unable to serialize declared role relation: {error}"),
             false,
         )
     })?;
@@ -4735,6 +4769,7 @@ mod tests {
             },
             evidence_ids: vec!["evidence-1".to_string()],
             observations: Vec::new(),
+            declared_role: false,
         };
         let fact = build_relation_fact(&relation, "session-1", &BTreeMap::new(), None)
             .expect("valid relation")
@@ -4776,9 +4811,34 @@ mod tests {
             valid_time: TimeInterval::default(),
             evidence_ids: Vec::new(),
             observations: Vec::new(),
+            declared_role: false,
         };
 
         assert!(build_relation_fact(&relation, "session-1", &BTreeMap::new(), None).is_err());
+
+        // The same unknown name, declared as a role by the rules, is written
+        // under the declared-role vocabulary.
+        let declared = SessionCommitRelation {
+            relation: "agent_of".to_string(),
+            declared_role: true,
+            ..relation.clone()
+        };
+        let fact = build_relation_fact(&declared, "session-1", &BTreeMap::new(), None)
+            .expect("a declared role is supported")
+            .expect("committed endpoints");
+        assert!(matches!(
+            &fact.relation,
+            RelationKindRef::Extension { vocabulary, value, .. }
+                if vocabulary == super::DECLARED_ROLE_VOCABULARY && value == "agent_of"
+        ));
+
+        // A declaration cannot take over a built-in relation name.
+        let shadow = SessionCommitRelation {
+            relation: "part_of".to_string(),
+            declared_role: true,
+            ..relation
+        };
+        assert!(build_relation_fact(&shadow, "session-1", &BTreeMap::new(), None).is_err());
     }
 }
 
