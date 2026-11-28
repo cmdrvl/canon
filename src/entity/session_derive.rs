@@ -20,6 +20,7 @@ use crate::{
         publication::open_current_stream_generation,
         run::{EntityRunRequest, run_entity_workbench, unwired_run_operators},
         score::ScoreLane,
+        session::party,
         session_closure_export::shard_lines,
         session_explain::{explain_refusal, read_manifest},
         session_names::{
@@ -65,6 +66,8 @@ normalized_views:
     operators: [person_name]
   structure:
     operators: [name_structure]
+  series:
+    operators: [fund_series]
 prepare:
   primary_surface_fields: [surface]
   canonical_surface_normalized_view: core
@@ -73,6 +76,7 @@ prepare:
     row_key: source_row_id
     person: surface
     structure: surface
+    series: surface
   surface_key_fields: [row_key]
   provenance_fields: [source_row_id, origin]
 blocking:
@@ -139,6 +143,27 @@ pub struct SessionDeriveRejection {
     pub message: String,
 }
 
+/// The view operator that turns the series-number veto on.
+pub const FUND_SERIES_OPERATOR: &str = "fund_series";
+
+/// What the series stage did, reported in the derive output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FundSeriesStats {
+    /// Surfaces that end in a series number.
+    pub names_with_series: usize,
+    /// `distinct` records written: pairs of one type with the same stem and
+    /// different series numbers.
+    pub distinct_records: usize,
+    /// Stems with more than [`FUND_SERIES_MAX_STEM_MEMBERS`] names, which are
+    /// not compared: a stem that common ("Loan 1" to "Loan 9000") is a row
+    /// label, not a fund family, and its pairs grow with the square.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stems_not_compared: Vec<String>,
+}
+
+/// The most names one stem may hold and still be compared pairwise.
+pub const FUND_SERIES_MAX_STEM_MEMBERS: usize = 200;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionDeriveOutput {
     pub version: String,
@@ -168,6 +193,11 @@ pub struct SessionDeriveOutput {
     /// Shared slots, when the profile declares `same_slot`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slots: Option<SlotStats>,
+    /// Series numbers (a profile view with the `fund_series` operator): names
+    /// that end in one, and the `distinct` records between two names that
+    /// differ only in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fund_series: Option<FundSeriesStats>,
     /// Exact buckets stored as surface ranges, which derive does not expand.
     pub exact_bucket_ranges_skipped: usize,
     /// Declared relation hints: a profile must list them, `entity run` emits one
@@ -1133,7 +1163,130 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
         for name_line in name_lines {
             push(name_line, &mut lines);
         }
+        // A trust and the person it names are related, never merged. The
+        // record is written only where solve can take it: two observations of
+        // one declared type, or a declared `trust` and a declared `person`.
+        // Solve refuses evidence between any other two types, and a refusal
+        // would stop the whole session.
+        let rule = "trust_of";
+        for relation in &stats.trust_relations {
+            let (trust, person) = (&relation.trust_obs_id, &relation.person_obs_id);
+            if trust.starts_with("registry:") || person.starts_with("registry:") {
+                continue;
+            }
+            let declared = |obs_id: &String| {
+                entity_types
+                    .get(obs_id)
+                    .map(|declared| declared.trim().to_ascii_lowercase())
+                    .unwrap_or_default()
+            };
+            let (trust_type, person_type) = (declared(trust), declared(person));
+            if trust_type != person_type && !party::relation_allows(rule, &trust_type, &person_type)
+            {
+                continue;
+            }
+            let (left, right) = if trust <= person {
+                (trust, person)
+            } else {
+                (person, trust)
+            };
+            push(
+                json!({
+                    "type": "related",
+                    "left": left,
+                    "right": right,
+                    "basis": {
+                        "relation": rule,
+                        "subject": trust,
+                        "rule": rule,
+                        "steps": relation.steps,
+                        "applies_to": "surface",
+                        "explanation": "the trust names this person",
+                    },
+                    "source": {"channel": "canon", "id": format!("derive:{rule}")},
+                    "asserted_by": format!("canon:{}:{rule}@{profile_hash}", document.profile),
+                }),
+                &mut lines,
+            );
+            stats.trust_relations_written += 1;
+        }
     }
+
+    // Two names of one type that differ only in a trailing series number are
+    // different vehicles: a hard veto, whatever else agrees.
+    let series_stats = document
+        .normalized_views
+        .values()
+        .any(|view| view.operators.iter().any(|op| op == FUND_SERIES_OPERATOR))
+        .then(|| {
+            let mut stats = FundSeriesStats::default();
+            let mut by_stem = BTreeMap::<(String, String), Vec<(&SurfaceInfo<'_>, party::FundSeries)>>::new();
+            for info in by_surface.values() {
+                if matches!(info.entity_type.as_str(), "person" | "trust") {
+                    continue;
+                }
+                let text = surface_text
+                    .get(&info.obs_id)
+                    .map_or(info.record.primary_surface.as_str(), String::as_str);
+                let Some(series) = party::fund_series(text) else {
+                    continue;
+                };
+                stats.names_with_series += 1;
+                by_stem
+                    .entry((info.entity_type.clone(), series.stem.clone()))
+                    .or_default()
+                    .push((info, series));
+            }
+            for ((entity_type, stem), members) in &by_stem {
+                if members.len() > FUND_SERIES_MAX_STEM_MEMBERS {
+                    stats
+                        .stems_not_compared
+                        .push(format!("{entity_type}:{stem}"));
+                    continue;
+                }
+                for (index, (left, left_series)) in members.iter().enumerate() {
+                    for (right, right_series) in &members[index + 1..] {
+                        if left_series.series == right_series.series
+                            || left.obs_id == right.obs_id
+                            || (left.is_registry() && right.is_registry())
+                        {
+                            continue;
+                        }
+                        let ((left, left_series), (right, right_series)) =
+                            if left.obs_id <= right.obs_id {
+                                ((left, left_series), (right, right_series))
+                            } else {
+                                ((right, right_series), (left, left_series))
+                            };
+                        let rule = party::FUND_SERIES_RULE;
+                        push(
+                            json!({
+                                "type": "distinct",
+                                "left": left.obs_id,
+                                "right": right.obs_id,
+                                "basis": {
+                                    "rule": rule,
+                                    "left_value": left_series.key(),
+                                    "right_value": right_series.key(),
+                                    "steps": ["legal_form", "series_number"],
+                                    "applies_to": "surface",
+                                    "explanation": format!(
+                                        "same name, series {} and {}",
+                                        left_series.token, right_series.token
+                                    ),
+                                    "authority": "authoritative_incompatibility",
+                                },
+                                "source": {"channel": "canon", "id": format!("derive:{rule}")},
+                                "asserted_by": format!("canon:{}:{rule}@{profile_hash}", document.profile),
+                            }),
+                            &mut lines,
+                        );
+                        stats.distinct_records += 1;
+                    }
+                }
+            }
+            stats
+        });
 
     let mut structure_stats = None;
     if let Some(view) = structure_view_names.iter().next() {
@@ -1384,6 +1537,7 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
         names: name_stats,
         structure: structure_stats,
         slots: slot_stats,
+        fund_series: series_stats,
         exact_bucket_ranges_skipped,
         relation_hints_not_executed,
         registry_candidates: registry_stats,

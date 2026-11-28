@@ -2031,6 +2031,12 @@ fn apply_configured_normalizers_with_metadata(
                 let structure = crate::namekit::structure::parse_name_structure(&normalized.value);
                 crate::namekit::structure::structure_key(&structure.primary).0
             }
+            // A name with a trailing series number as its stem and number, so
+            // `Fund III` and `Fund 3` share a value and `Fund II` does not; a
+            // name without one keeps its trimmed, case-folded spelling.
+            "fund_series" => crate::entity::session::party::fund_series(&normalized.value)
+                .map(|series| series.key())
+                .unwrap_or_else(|| normalized.value.trim().to_lowercase()),
             "placeholder_to_null" => {
                 if is_common_placeholder_value(&normalized.value) {
                     String::new()

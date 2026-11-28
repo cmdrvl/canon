@@ -743,7 +743,9 @@ fn parse_roles(
                 &[],
             ));
         };
-        if crate::session::SESSION_RELATIONS.contains(&relation) {
+        if crate::session::SESSION_RELATIONS.contains(&relation)
+            || super::party::is_party_relation(relation)
+        {
             return Err(rules_refusal(
                 path,
                 &yaml_path,

@@ -47,13 +47,21 @@ pub struct NameStageStats {
     /// Fragments rejected: never a node in evidence.
     pub fragments_rejected: Vec<FragmentRejection>,
     pub person_pairs_compared: usize,
-    /// Trusts that name a person present in the session (`trust_of`). Reported,
-    /// not written as evidence: session solve refuses evidence between two
-    /// entity types, and a trust and a person are different kinds.
+    /// Trusts that name a person present in the session (`trust_of`).
     pub trust_relations: Vec<TrustRelation>,
+    /// How many of them derive wrote as `related` evidence: those whose two
+    /// observations solve can relate, which is the same declared type or the
+    /// party grains `trust` and `person`. Any other pair of types stays
+    /// report-only, because solve refuses evidence between them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub trust_relations_written: usize,
     /// Generic name hits (exact view, similarity) between two people that the
     /// person comparison replaced.
     pub generic_hits_deferred: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// The views of the profile that declare the `person_name` operator.

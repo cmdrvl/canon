@@ -472,6 +472,9 @@ required-features = ["integration"]
 name = "entity_session_keys"
 required-features = ["integration"]
 [[test]]
+name = "entity_session_party"
+required-features = ["integration"]
+[[test]]
 name = "entity_session_place"
 required-features = ["integration"]
 [[test]]

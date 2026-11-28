@@ -47,6 +47,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod party;
 pub mod place;
 pub mod rules;
 mod status;
@@ -574,17 +575,19 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
             dangling_evidence_count += 1;
             continue;
         };
-        if left_target.entity_type != right_target.entity_type
-            && place::is_place_grain(&left_target.entity_type)
-            && place::is_place_grain(&right_target.entity_type)
-        {
-            // Two place grains never share a node, so nothing here can merge
-            // them. A hierarchy relation along an allowed (relation, subject
-            // grain, object grain) triple is the only evidence that crosses
-            // grains. A veto between different grains already agrees with the
-            // grains. Any other evidence claims one identity across two
-            // grains: it is contradicted, not applied, and not a refusal, so
-            // one misgrained row cannot block the rest of the session.
+        let place_grains = place::is_place_grain(&left_target.entity_type)
+            && place::is_place_grain(&right_target.entity_type);
+        let party_grains = party::is_party_grain(&left_target.entity_type)
+            && party::is_party_grain(&right_target.entity_type);
+        if left_target.entity_type != right_target.entity_type && (place_grains || party_grains) {
+            // Two place grains never share a node, and neither do two party
+            // grains, so nothing here can merge them. A relation along an
+            // allowed (relation, subject grain, object grain) triple is the
+            // only evidence that crosses grains. A veto between different
+            // grains already agrees with the grains. Any other evidence
+            // claims one identity across two grains: it is contradicted, not
+            // applied, and not a refusal, so one misgrained row cannot block
+            // the rest of the session.
             let crossing_type = evidence_type(&record);
             if crossing_type.is_empty() || DISTINCT_TYPES.contains(&crossing_type.as_str()) {
                 continue;
@@ -602,7 +605,12 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
                 } else {
                     (&right_target.entity_type, &left_target.entity_type)
                 };
-                place::hierarchy_allows(&relation_value(&record), subject_grain, object_grain)
+                let relation = relation_value(&record);
+                if place_grains {
+                    place::hierarchy_allows(&relation, subject_grain, object_grain)
+                } else {
+                    party::relation_allows(&relation, subject_grain, object_grain)
+                }
             };
             if !hierarchy {
                 grain_mismatches.push(SessionSolveContradiction {
@@ -2507,8 +2515,8 @@ fn relation_belongs_to_kind(
     let object_kind = relation.object_entity_type.as_str();
     let cross_grain = relation.object_external_id.is_none()
         && subject_kind != object_kind
-        && place::is_place_grain(subject_kind)
-        && place::is_place_grain(object_kind);
+        && ((place::is_place_grain(subject_kind) && place::is_place_grain(object_kind))
+            || (party::is_party_grain(subject_kind) && party::is_party_grain(object_kind)));
     if !cross_grain {
         return subject_kind == context.entity_kind;
     }

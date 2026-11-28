@@ -10,7 +10,7 @@ use crate::{
         EntityPublicationRequest, EntityPublicationSnapshot, EntityPublicationUpstreamRef,
         open_current_stream_generation, publish_stream_patch,
     },
-    entity::session::place,
+    entity::session::{party, place},
     keys::KeyNamespace,
     registry, registry_lint,
     temporal::relation::{
@@ -2524,9 +2524,12 @@ fn build_relation_fact(
         ));
     }
     let built_in = SESSION_RELATIONS.contains(&relation.relation.as_str());
+    // `trust_of` is in the engine's own list; the other party relations have
+    // their own vocabulary, so adding them leaves the engine digest alone.
+    let party_relation = !built_in && party::is_party_relation(&relation.relation);
     // A declared role has its own name; it can never stand in for a built-in
     // relation, and an unknown name with no declaration is refused.
-    if built_in == relation.declared_role {
+    if (built_in || party_relation) == relation.declared_role {
         return Err(relation_refusal(
             format!("Unsupported session relation '{}'", relation.relation),
             false,
@@ -2536,6 +2539,12 @@ fn build_relation_fact(
         RelationKindRef::Extension {
             package_digest: declared_role_package_digest(&relation.relation)?,
             vocabulary: DECLARED_ROLE_VOCABULARY.to_string(),
+            value: relation.relation.clone(),
+        }
+    } else if party_relation {
+        RelationKindRef::Extension {
+            package_digest: party_relation_package_digest()?,
+            vocabulary: party::PARTY_RELATION_VOCABULARY.to_string(),
             value: relation.relation.clone(),
         }
     } else {
@@ -2554,6 +2563,7 @@ fn build_relation_fact(
             | "successor_of"
             | "located_on"
             | "contains_unit"
+            | "subsidiary_of"
     ) {
         RelationCyclePolicy::Disallow
     } else {
@@ -2707,6 +2717,23 @@ fn relation_package_digest() -> Result<String, Refusal> {
     let bytes = serde_json::to_vec(&classes).map_err(|error| {
         relation_refusal(
             format!("Unable to serialize relation vocabulary: {error}"),
+            false,
+        )
+    })?;
+    Ok(hash_bytes(&bytes))
+}
+
+/// The package digest of the party relations written under
+/// [`party::PARTY_RELATION_VOCABULARY`].
+fn party_relation_package_digest() -> Result<String, Refusal> {
+    let classes = party::PARTY_RELATIONS
+        .iter()
+        .filter(|relation| !SESSION_RELATIONS.contains(relation))
+        .map(|relation| (*relation, "party"))
+        .collect::<BTreeMap<_, _>>();
+    let bytes = serde_json::to_vec(&classes).map_err(|error| {
+        relation_refusal(
+            format!("Unable to serialize party relation vocabulary: {error}"),
             false,
         )
     })?;
@@ -3130,7 +3157,8 @@ fn compile_short_assertion(
                     | "trust_of"
                     | "located_on"
                     | "contains_unit"
-            ) {
+            ) && !party::is_party_relation(&relation)
+            {
                 return Err(AssertionRowError::new(
                     line_number,
                     "invalid_relation",

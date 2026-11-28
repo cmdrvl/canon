@@ -11,6 +11,24 @@ Added:
   under the vocabulary `canon.entity.session.declared_roles`; a `servicer_of`
   fact written by 0.16.0 is kept as it is and read as a role relation when the
   rules declare it.
+- Party grains in sessions. `person`, `org`, `trust`, `fund` and `spe` never
+  share a cluster or an id. `related` evidence with `trust_of`, `sponsors`,
+  `guarantees`, `manages`, `controls` or `subsidiary_of` may cross two of them,
+  in the listed direction only. Any other evidence between two party grains is
+  a `grain_mismatch` contradiction. Before this, evidence between a person and
+  a trust refused the whole solve as `cross_entity_type_evidence`.
+- `session derive` writes a `trust_of` relation between a trust and the person
+  it names, when they are declared `trust` and `person` or share one type. It
+  was reported only.
+- `fund_series` view operator, on in the default derive profile. Two names of
+  one type that differ only in a trailing series number ("Fund II", "Fund III")
+  get a `distinct` record with `basis.rule: distinct_fund_series` and never
+  merge.
+
+Changed:
+
+- The default derive profile has a new view, so its profile hash changes.
+  Derived records carry that hash in `asserted_by`.
 
 ## 0.18.0 — 2026-11-28
 

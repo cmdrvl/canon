@@ -961,6 +961,7 @@ const SUPPORTED_NORMALIZE_OPS: &[&str] = &[
     "placeholder_to_null",
     "person_name",
     "name_structure",
+    "fund_series",
 ];
 
 const SUPPORTED_SUPPORT_OPS: &[&str] = &[

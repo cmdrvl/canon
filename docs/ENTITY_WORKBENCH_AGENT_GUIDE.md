@@ -600,9 +600,11 @@ prepare:
   Generic exact-view and similarity hits between two people are deferred to this
   comparison (`names.generic_hits_deferred`).
 - A trust that names a person in the session is listed in `names.trust_relations`
-  as `trust_of`. It is not written as evidence: solve refuses evidence between two
-  entity types, so a trust and a person are never merged, and the relation is
-  reported rather than stored.
+  as `trust_of`. Derive writes it as `related` evidence when solve can take it:
+  the two observations are declared `trust` and `person` (see "Parties" below),
+  or share one declared type. `names.trust_relations_written` counts those. For
+  any other pair of types the relation is reported only, because solve refuses
+  evidence between them. A trust and a person are never merged either way.
 - No nickname table, no phonetic matching, no gender or ethnicity inference, no
   merge on a family name plus an initial. Two people can share a full name: name
   equivalence is one evidence type and the rule table decides what it accepts.
@@ -1109,3 +1111,60 @@ so the earlier kind's newly minted id is known. Registry export cards and the
 search index read one registry's `relations.jsonl`. They show a cross-grain
 relation on whichever endpoint that registry holds and name the other endpoint
 by its committed id. The other endpoint's own registry export does not show it.
+
+## Parties: grains, relations and fund series
+
+People and firms follow the same pattern as places. Nothing here is a second
+solver.
+
+**Grains.** `person`, `org`, `trust`, `fund` and `spe` are party kinds. Give
+each its own entry in the `--registries` map. Two party grains never share a
+node, a cluster or an id: "John A. Smith" the person and "John A. Smith" the
+trust are two clusters, even with the same key. The grain names are exact: an
+`entity_type` of `organisation` or `company` is an ordinary kind, not a party
+grain.
+
+**Relations, never identity.** `related` evidence with one of these relations
+is the only evidence that crosses two party grains, and only from the listed
+subject to the listed object (`basis.subject` is the subject):
+
+| Relation | Subject -> object |
+|----------|-------------------|
+| `trust_of` | trust -> person, org |
+| `sponsors` | org, person -> spe, fund; fund -> spe |
+| `guarantees` | person -> spe, org, fund, trust; org -> spe, fund; fund -> spe |
+| `manages` | org, person -> fund, spe, trust |
+| `controls` | person -> org, spe, fund, trust; org -> spe, fund, trust; trust -> org, spe; fund -> spe, org |
+| `subsidiary_of` | spe -> org, fund, trust; fund -> org |
+
+Any other evidence between two party grains (a `name_equivalent` or `same_key`
+between a person and a trust, `manages` from a fund to an org) is not applied:
+solve reports a `grain_mismatch` contradiction naming the evidence, and commit
+writes nothing for it. Evidence between a party grain and any other kind is
+still the `cross_entity_type_evidence` refusal. The same relations are accepted
+between two observations of one type.
+
+Commit writes `trust_of` under the engine's relation vocabulary and the other
+five under `canon.entity.session.party_relations`. `subsidiary_of` may not form
+a cycle. A rules file cannot declare a role that reuses one of these names.
+
+**Fund series.** Declare a normalized view with the `fund_series` operator (the
+default derive profile has one) and derive reads a trailing series number off
+each name, after any legal form: a Roman numeral from I to CCCXCIX in its
+standard spelling, or one to four digits. "Apex Capital Fund II, LP" is stem
+`apex capital fund`, series 2. Two names of one declared type with the same
+stem and different series get a `distinct` record with `basis.rule`
+`distinct_fund_series` and `basis.authority` `authoritative_incompatibility`,
+so they never merge, whatever slot or name evidence agrees. "Fund III" and
+"Fund 3" are the same series and get nothing. A name with no series token
+claims nothing against one that has one. Observations declared `person` or
+`trust` are skipped. The output reports `fund_series.names_with_series` and
+`fund_series.distinct_records`. A stem shared by more than 200 names of one
+type ("Loan 1" to "Loan 9000") is a row label, not a fund family: it is not
+compared, and is listed in `fund_series.stems_not_compared` as `<type>:<stem>`.
+
+The stem is compared exactly after case and punctuation are dropped, so "Apex
+Capital Fund II" and "Apex Capital Partners Fund III" are not compared. The
+reading is positional: a name that ends in a number for another reason ("Pier
+39") is treated as a series, and only matters if another name of the same type
+has the same stem and a different number.
