@@ -27,6 +27,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -206,7 +207,9 @@ pub struct SessionCommitAlias {
 pub struct SessionCommitClosure {
     pub outcome_ref: String,
     pub closure_hash: String,
-    pub manifest: Value,
+    /// Shared: one closure is named by every alias of its cluster, by the
+    /// closure list and by the receipt, and holds the cluster's observations.
+    pub manifest: Arc<Value>,
 }
 
 #[derive(Debug, Clone)]

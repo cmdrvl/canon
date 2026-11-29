@@ -48,7 +48,7 @@ csv = "1"
 # `preserve-order` feature off: that one changes the key order of canon's own
 # JSON output. `zstd` is its only other default.
 cmdrvl-tabular = { git = "https://github.com/cmdrvl/tabular", rev = "57c3085627ff06ae56f14c96f191b53415eb848e", default-features = false, features = ["zstd"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 serde_yaml = "0.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -500,6 +500,9 @@ name = "entity_session_review"
 required-features = ["integration"]
 [[test]]
 name = "entity_session_rules"
+required-features = ["integration"]
+[[test]]
+name = "entity_session_scale"
 required-features = ["integration"]
 [[test]]
 name = "entity_session_shared_names"

@@ -6,6 +6,7 @@
 
 use crate::{entity::session::SessionSolveCluster, witness::hash_bytes};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub const SESSION_AUTHORITY_VERSION: &str = "canon.entity.session.authority.v1";
 pub const SESSION_CLOSURE_VERSION: &str = "canon.evidence_closure.v0";
@@ -19,7 +20,8 @@ pub const DEFAULT_SENSITIVITY: &str = "not_public";
 pub struct SessionClosure {
     pub outcome_ref: String,
     pub closure_hash: String,
-    pub manifest: Value,
+    /// Shared, so that copying a closure does not copy its observations.
+    pub manifest: Arc<Value>,
 }
 
 /// A registry-entry authority and its matching closure.
@@ -199,7 +201,7 @@ pub fn build_authority_material_for_subject_with_observations(
         closure: SessionClosure {
             outcome_ref,
             closure_hash,
-            manifest,
+            manifest: Arc::new(manifest),
         },
     })
 }
@@ -260,7 +262,7 @@ pub fn build_outcome_closure(input: OutcomeClosureInput<'_>) -> Result<SessionCl
     Ok(SessionClosure {
         outcome_ref,
         closure_hash: hash_bytes(&bytes),
-        manifest,
+        manifest: Arc::new(manifest),
     })
 }
 
