@@ -13,7 +13,7 @@ pub use export::{
     RegistryEntityCard, RegistryEntityCardCounterpart, RegistryEntityCardEvidence,
     RegistryEntityCardRegistry, RegistryEntityCardRequest, RegistryEntityCardTruncation,
     RegistryExportFormat, RegistryExportOutput, RegistryExportRequest, build_entity_card_views,
-    export_entity_cards, export_registry,
+    export_entity_cards, export_lookup_snapshot, export_registry,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};

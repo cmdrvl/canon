@@ -74,6 +74,29 @@ jobs:
       - name: Run scale tests
         run: cargo test --features integration,scale --test entity_scale_e2e --test entity_session_derive -- 500k fifty_thousand
 
+  # crates/canon-core builds canon's pure modules (src/keys, src/namekit,
+  # src/identity_scope.rs, src/portable) on their own, for the browser.
+  wasm:
+    name: canon-core (wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/canon-core
+      - name: Check formatting
+        run: cargo fmt --check --manifest-path crates/canon-core/Cargo.toml
+      - name: Check the wasm32 build
+        run: cargo check --locked --lib --target wasm32-unknown-unknown --manifest-path crates/canon-core/Cargo.toml
+      - name: Run clippy for wasm32
+        run: cargo clippy --locked --lib --target wasm32-unknown-unknown --manifest-path crates/canon-core/Cargo.toml -- -D warnings
+      - name: Run the shared modules' unit tests
+        run: cargo test --locked --manifest-path crates/canon-core/Cargo.toml
+
   # The default build is the core (lookup, registry, evidence sessions). The
   # jobs above and the release build use --all-features; this one keeps the
   # core profile green on its own.
@@ -155,7 +178,7 @@ jobs:
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [fmt, clippy, unit, test, scale, core, reachability, safety-matrix, build]
+    needs: [fmt, clippy, unit, test, scale, wasm, core, reachability, safety-matrix, build]
     if: always()
     steps:
       - name: Check all jobs succeeded
@@ -178,6 +201,10 @@ jobs:
           fi
           if [[ "${{ needs.scale.result }}" != "success" ]]; then
             echo "Scale test job failed"
+            exit 1
+          fi
+          if [[ "${{ needs.wasm.result }}" != "success" ]]; then
+            echo "canon-core wasm32 job failed"
             exit 1
           fi
           if [[ "${{ needs.core.result }}" != "success" ]]; then

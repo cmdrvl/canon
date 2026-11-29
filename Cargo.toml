@@ -27,7 +27,7 @@ required-features = ["geo"]
 default = []
 # Geo reads the multi-source link module, which is workbench code, so `geo`
 # turns `workbench` on. Without that, `--features geo` alone did not compile.
-geo = ["workbench", "dep:h3o", "dep:libc", "dep:sha2", "dep:base64"]
+geo = ["workbench", "dep:h3o", "dep:libc", "dep:base64"]
 workbench = []
 # Test layer only; changes no code. Every target in tests/ requires it, so plain
 # `cargo test` runs unit tests and doctests. `cargo test --features integration`
@@ -55,7 +55,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 blake3 = "1"
 parquet = { version = "=56.2.1", default-features = false, features = ["json", "snap"] }
 base64 = { version = "0.22", optional = true }
-sha2 = { version = "0.10", optional = true }
+# HMAC-SHA256 tokens in src/portable, and geo.
+sha2 = "0.10"
 petgraph = "0.6"
 ureq = { version = "2", features = ["json"] }
 rapidfuzz = "=0.5.0"
@@ -700,6 +701,9 @@ name = "package_mirror"
 required-features = ["integration"]
 [[test]]
 name = "package_trust"
+required-features = ["integration"]
+[[test]]
+name = "portable_parity"
 required-features = ["integration"]
 [[test]]
 name = "project_cli"

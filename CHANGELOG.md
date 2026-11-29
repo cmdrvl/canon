@@ -24,6 +24,15 @@ Added:
   one type that differ only in a trailing series number ("Fund II", "Fund III")
   get a `distinct` record with `basis.rule: distinct_fund_series` and never
   merge.
+- `canon::portable`, an in-memory library API with JSON text in and out and no
+  file, database, network or clock: `normalize_identifiers`,
+  `lookup_snapshot_json` and `emit_observation_sidecar`. `crates/canon-core`
+  builds the same source files for `wasm32-unknown-unknown`. Lookup under a
+  scope, JavaScript bindings and sidecar ingestion are not included.
+- `canon registry export --format lookup-snapshot` writes the lookup index as
+  one JSON document for `lookup_snapshot_json`.
+- CI runs the 500k and 50k tests in their own job; `cargo test --features
+  integration` no longer runs them (`--features integration,scale` does).
 
 Changed:
 

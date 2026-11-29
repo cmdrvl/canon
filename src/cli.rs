@@ -1327,6 +1327,9 @@ pub enum RegistryExportFormatCli {
     /// One deterministic JSON entity card per canonical ID, including relation and distinct context
     #[value(name = "entity-card")]
     EntityCard,
+    /// The lookup index as one JSON document, for in-memory lookup (the canon-core library)
+    #[value(name = "lookup-snapshot")]
+    LookupSnapshot,
     /// How two things are linked, answered from the registry alone: the chain of committed outcomes
     #[value(name = "link-evidence")]
     LinkEvidence,

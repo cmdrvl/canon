@@ -145,7 +145,7 @@ commands that write keep the version and the entry count in step.
 | Check before use | `lint`, `audit`, `diff`, `identity`, `check-id` |
 | Fill from a provider such as OpenFIGI | `build`, `providers`, `provider-schema` |
 | Allow a lookup scope such as role to be optional | `scope-policy` |
-| Hand to other systems | `export --format dbt-seed`, `search-index`, `key-crosswalk`, `entity-card` |
+| Hand to other systems | `export --format dbt-seed`, `search-index`, `key-crosswalk`, `entity-card`, `lookup-snapshot` |
 
 ```bash
 canon registry init --registry registries/people --registry-id people --prefix PPL --zero-pad 3
@@ -338,6 +338,54 @@ let artifact = exact_mapping_artifact(ExactMappingRequest::v1(
 
 assert!(artifact.exit_code <= 1);
 ```
+
+### In memory, and in a browser
+
+`canon::portable` is the part of canon that needs no file, database, network or
+clock. Each function takes JSON text and returns JSON text.
+
+| Function | What it does |
+|----------|--------------|
+| `normalize_identifiers` | Checks a CIK, LEI, CUSIP, ISIN or ticker and returns its canonical form, or the reason it was refused (`empty`, `placeholder`, `format`, `check_digit`). The namespace `name` returns the normalized name and its fingerprint. A failed check digit is never repaired. |
+| `lookup_snapshot_json` | Exact lookup against a registry snapshot held in memory. |
+| `emit_observation_sidecar` | A record of which keys a document carried and what they resolved to, keyed by the document's digest. The document is not included. |
+
+Write the snapshot once, then look values up anywhere:
+
+```bash
+canon registry export --format lookup-snapshot --registry registries/cusip-isin --out cusip-isin.snapshot.json
+```
+
+```rust
+let answer = canon::portable::lookup_snapshot_json(
+    r#"{"values": ["037833100", "459200101"]}"#,
+    &snapshot_json,
+)?;
+```
+
+The answer's `mappings`, `unresolved` and `summary` are the ones `canon
+--plain-json-values` prints for the same values; `tests/portable_parity.rs`
+compares the two on the lookup fixtures. The snapshot lookup and the CLI share
+the function that decides whether an index entry answers a value.
+
+A sidecar has three redaction modes. `plain` writes each key. `ordinal` writes a
+number per distinct key and links nothing across documents. `hmac` writes an
+HMAC-SHA256 token under a key you supply, so the same key gives the same token
+in every document and whoever holds the HMAC key can count and join without
+seeing a key. In `ordinal` and `hmac` no key value is written. The canonical ids
+of resolved keys are written in every mode, and an id that is itself an
+identifier (an ISIN as the id of a CUSIP) says what it says.
+
+`crates/canon-core` builds these same source files as a small crate with no C
+dependency, for `wasm32-unknown-unknown`:
+
+```bash
+cargo check --lib --target wasm32-unknown-unknown --manifest-path crates/canon-core/Cargo.toml
+```
+
+What is not there yet: lookup under a scope (a snapshot of a registry that
+requires one is refused as `scope_required`), JavaScript bindings, and a
+command that ingests sidecars.
 
 ## Limits
 

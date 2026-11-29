@@ -1,0 +1,27 @@
+# The part of canon that runs in a browser: identifier normalization, lookup
+# against an exported registry snapshot, and key-observation sidecars.
+#
+# This crate has no source of its own. src/lib.rs includes the pure modules of
+# the canon crate by path (src/keys, src/namekit, src/identity_scope.rs,
+# src/portable), so both crates compile the same files. It is its own package
+# with its own lock file, outside the canon package, so the release build of
+# canon is unchanged.
+#
+#   cargo check --lib --target wasm32-unknown-unknown --manifest-path crates/canon-core/Cargo.toml
+#
+# A dependency added here must be pure Rust: no C, no file system, no network.
+[package]
+name = "canon-core"
+version = "0.18.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rapidfuzz = "=0.5.0"

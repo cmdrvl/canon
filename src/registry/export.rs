@@ -654,6 +654,135 @@ pub fn export_entity_cards(
     })
 }
 
+/// Write the registry's lookup index as one JSON document
+/// (`canon.registry_lookup_snapshot.v1`), for `portable::lookup_snapshot_json`.
+/// Entries are in index order, which is the order lookup tries them in.
+pub fn export_lookup_snapshot(
+    registry_dir: &Path,
+    out: &Path,
+) -> Result<RegistryExportOutput, Refusal> {
+    use crate::portable::snapshot::{
+        RegistrySnapshot, SNAPSHOT_VERSION, SnapshotEntry, SnapshotRegistry,
+    };
+    let bad = |error: &dyn std::fmt::Display| {
+        Refusal::bad_registry(&registry_dir.display().to_string(), &error.to_string())
+    };
+    let registry = super::load_registry(registry_dir).map_err(|error| bad(&error))?;
+    let scope_required =
+        crate::lookup::registry_has_scoped_entries(&registry).map_err(|error| bad(&error))?;
+    let conn = Connection::open_with_flags(
+        &registry.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| bad(&error))?;
+    let mut statement = conn
+        .prepare(
+            "SELECT input, canonical_id, canonical_type, rule_id, namespace, scope
+             FROM entries
+             ORDER BY source_file ASC, entry_order ASC",
+        )
+        .map_err(|error| bad(&error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })
+        .map_err(|error| bad(&error))?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let (input, canonical_id, canonical_type, rule_id, namespace, scope) =
+            row.map_err(|error| bad(&error))?;
+        fn parse<T: serde::de::DeserializeOwned>(
+            input: &str,
+            field: &str,
+            text: Option<String>,
+        ) -> Result<Option<T>, Refusal> {
+            text.map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|error| {
+                    parse_refusal(
+                        "Registry index entry has an invalid scope or namespace",
+                        json!({"input": input, "field": field, "error": error.to_string()}),
+                        "Rebuild the registry index, then rerun the export",
+                    )
+                })
+        }
+        let namespace = parse(&input, "namespace", namespace)?;
+        let scope = parse(&input, "scope", scope)?;
+        entries.push(SnapshotEntry {
+            input,
+            canonical_id,
+            canonical_type,
+            rule_id,
+            namespace,
+            scope,
+        });
+    }
+    let successions = registry
+        .successions
+        .keys()
+        .filter_map(|id| {
+            let succession = super::succession_of(&registry.successions, id)?;
+            Some((id.clone(), serde_json::to_value(succession).ok()?))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let entity_count = entries
+        .iter()
+        .map(|entry| entry.canonical_id.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let entry_count = entries.len();
+    let snapshot = RegistrySnapshot {
+        version: SNAPSHOT_VERSION.to_string(),
+        registry: SnapshotRegistry {
+            id: registry.meta.id.clone(),
+            version: registry.meta.version.clone(),
+        },
+        scope_required,
+        entries,
+        successions,
+    };
+    let value = serde_json::to_value(&snapshot).map_err(|error| {
+        parse_refusal(
+            "Failed to serialize the lookup snapshot",
+            json!({"error": error.to_string()}),
+            "Repair the registry, then rerun the export",
+        )
+    })?;
+    let content_hash = hash_json_value(&value)?;
+    ensure_parent_dir(out)?;
+    fs::write(out, value.to_string()).map_err(|error| io_refusal(out, error))?;
+    Ok(RegistryExportOutput {
+        version: EXPORT_VERSION.to_string(),
+        format: "lookup-snapshot".to_string(),
+        registry: registry.meta,
+        output_path: out.display().to_string(),
+        content_hash,
+        normalization_spec: NORMALIZATION_SPEC_ID.to_string(),
+        filters: RegistryExportFilters {
+            namespace: None,
+            source_files: Vec::new(),
+            canonical_types: Vec::new(),
+            rule_id_prefixes: Vec::new(),
+        },
+        summary: RegistryExportSummary {
+            source_entry_count: entry_count,
+            filtered_entry_count: entry_count,
+            exported_alias_count: entry_count,
+            exported_entity_count: entity_count,
+            skipped_filter_count: 0,
+            skipped_shadowed_count: 0,
+        },
+        files: vec![out.display().to_string()],
+    })
+}
+
 #[derive(Debug, Clone)]
 struct CardSourceEntry {
     input: String,

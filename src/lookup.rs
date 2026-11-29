@@ -2,31 +2,15 @@
 use crate::SpecialReason;
 use crate::{
     InputValues, Mapping, Registry, ResolveResult, Summary, UnresolvedEntry,
-    identity_scope::{
-        CanonicalTypeRef, ExactLookupQualification, IdentifierNamespaceRef, IdentityScope,
-        QualifiedIdentityRef, qualify_exact_lookup,
-    },
+    identity_scope::IdentityScope,
+    portable::snapshot::{CandidateEntry, candidate_is_qualified},
 };
 use rusqlite::{Connection, OpenFlags, Row, params};
 
-const LEGACY_REGISTRY_CANONICAL_TYPE_DIGEST: &str =
-    "blake3:42881f8ac1a32c3b2e04c1f1ec0fbf50a4529549819163e8326f9ebd96435370";
-
-/// Optional descriptor carried by callers that need scoped exact lookup.
-#[derive(Debug, Clone, Default)]
-pub struct ExactLookupContext {
-    pub namespace: Option<IdentifierNamespaceRef>,
-    pub scope: Option<IdentityScope>,
-}
-
-#[derive(Debug)]
-struct CandidateEntry {
-    canonical_id: String,
-    canonical_type: String,
-    rule_id: String,
-    namespace: Option<IdentifierNamespaceRef>,
-    scope: IdentityScope,
-}
+/// Optional descriptor carried by callers that need scoped exact lookup. The
+/// rule that qualifies an index entry lives in `portable::snapshot`, where the
+/// in-memory snapshot lookup runs the same function.
+pub use crate::portable::snapshot::ExactLookupContext;
 
 /// Resolve input values against registry and return mapping results
 pub fn resolve_values(
@@ -271,7 +255,9 @@ fn first_qualified_candidate(
         .map_err(|e| LookupError::Database(format!("Query error for '{}': {}", input_value, e)))?
     {
         let candidate = CandidateEntry::from_row(row, input_value)?;
-        if candidate_is_qualified(input_value, &candidate, context)? {
+        if candidate_is_qualified(input_value, &candidate, context)
+            .map_err(LookupError::IdentityScope)?
+        {
             return Ok(Some(candidate));
         }
     }
@@ -318,71 +304,6 @@ fn parse_optional_json<T: serde::de::DeserializeOwned>(
             })
         })
         .transpose()
-}
-
-fn candidate_is_qualified(
-    input_value: &str,
-    candidate: &CandidateEntry,
-    context: &ExactLookupContext,
-) -> Result<bool, LookupError> {
-    let canonical_type = legacy_canonical_type_ref(&candidate.canonical_type);
-    let candidate_namespace = candidate
-        .namespace
-        .clone()
-        .unwrap_or_else(legacy_alias_namespace_ref);
-    let query_namespace =
-        query_namespace_for_context(context, &candidate_namespace, &candidate.scope);
-    let query = QualifiedIdentityRef {
-        version: String::new(),
-        identifier_value: input_value.to_string(),
-        canonical_type: canonical_type.clone(),
-        namespace: query_namespace,
-        scope: context.scope.clone().unwrap_or_default(),
-    };
-    let candidate = QualifiedIdentityRef {
-        version: String::new(),
-        identifier_value: input_value.to_string(),
-        canonical_type,
-        namespace: candidate_namespace,
-        scope: candidate.scope.clone(),
-    };
-
-    Ok(matches!(
-        qualify_exact_lookup(&query, &candidate).map_err(|error| {
-            LookupError::IdentityScope(format!(
-                "Exact lookup qualification failed for input '{input_value}': {error}"
-            ))
-        })?,
-        ExactLookupQualification::QualifiedMatch
-    ))
-}
-
-fn query_namespace_for_context(
-    context: &ExactLookupContext,
-    candidate_namespace: &IdentifierNamespaceRef,
-    candidate_scope: &IdentityScope,
-) -> IdentifierNamespaceRef {
-    if let Some(namespace) = &context.namespace {
-        return namespace.clone();
-    }
-    if context.scope.is_some() || candidate_scope.dimensions.is_empty() {
-        return candidate_namespace.clone();
-    }
-    legacy_alias_namespace_ref()
-}
-
-fn legacy_canonical_type_ref(canonical_type: &str) -> CanonicalTypeRef {
-    CanonicalTypeRef::Extension {
-        package_digest: LEGACY_REGISTRY_CANONICAL_TYPE_DIGEST.to_string(),
-        vocabulary: "registry_mapping_canonical_type".to_string(),
-        value: canonical_type.to_string(),
-    }
-}
-
-fn legacy_alias_namespace_ref() -> IdentifierNamespaceRef {
-    IdentifierNamespaceRef::Core {
-        class: crate::identity_scope::CoreIdentifierNamespaceClass::AliasSurface,
-    }
 }
 
 /// Lookup engine errors

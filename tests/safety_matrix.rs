@@ -472,7 +472,7 @@ fn ci_wires_focused_safety_matrix_on_linux_and_macos() {
     assert!(ci.contains("ubuntu-latest"));
     assert!(ci.contains("macos-latest"));
     assert!(ci.contains(
-        "needs: [fmt, clippy, unit, test, scale, core, reachability, safety-matrix, build]"
+        "needs: [fmt, clippy, unit, test, scale, wasm, core, reachability, safety-matrix, build]"
     ));
     assert!(ci.contains("./scripts/check-reachability.sh"));
 }

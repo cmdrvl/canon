@@ -25,6 +25,7 @@ pub mod namekit;
 pub mod operator;
 pub mod output;
 pub mod paths;
+pub mod portable;
 pub mod project;
 pub mod provider_sdk;
 pub mod providers {
@@ -5092,6 +5093,7 @@ fn run_registry_export(export: &RegistryExportCli) -> Result<u8, Box<dyn Error>>
             &export.format,
             RegistryExportFormatCli::SearchIndex
                 | RegistryExportFormatCli::EntityCard
+                | RegistryExportFormatCli::LookupSnapshot
                 | RegistryExportFormatCli::LinkEvidence
         )
     {
@@ -5109,6 +5111,7 @@ fn run_registry_export(export: &RegistryExportCli) -> Result<u8, Box<dyn Error>>
         }
         RegistryExportFormatCli::KeyCrosswalk => registry::RegistryExportFormat::KeyCrosswalk,
         RegistryExportFormatCli::EntityCard => return run_registry_entity_cards(export),
+        RegistryExportFormatCli::LookupSnapshot => return run_registry_lookup_snapshot(export),
         RegistryExportFormatCli::LinkEvidence => return run_registry_link_evidence(export),
     };
     let Some((registry_dir, out_path)) = export_paths_or_refuse(export)? else {
@@ -5168,6 +5171,7 @@ fn refuse_registry_export_parquet(export: &RegistryExportCli) -> Result<u8, Box<
         RegistryExportFormatCli::SearchIndex => "search-index",
         RegistryExportFormatCli::KeyCrosswalk => "key-crosswalk",
         RegistryExportFormatCli::EntityCard => "entity-card",
+        RegistryExportFormatCli::LookupSnapshot => "lookup-snapshot",
         RegistryExportFormatCli::LinkEvidence => "link-evidence",
     };
     let refusal = refusal::create_refusal(
@@ -5295,6 +5299,51 @@ fn run_registry_link_evidence(export: &RegistryExportCli) -> Result<u8, Box<dyn 
                 RegistryEmitMode::Json => println!("{}", serde_json::to_string(&output)?),
                 RegistryEmitMode::Summary => eprintln!("{}", serde_json::to_string(&output)?),
             }
+            Ok(2)
+        }
+    }
+}
+
+fn run_registry_lookup_snapshot(export: &RegistryExportCli) -> Result<u8, Box<dyn Error>> {
+    let emit = |output: &CanonOutput| -> Result<(), Box<dyn Error>> {
+        match export.emit {
+            RegistryEmitMode::Json => println!("{}", serde_json::to_string(output)?),
+            RegistryEmitMode::Summary => eprintln!("{}", serde_json::to_string(output)?),
+        }
+        Ok(())
+    };
+    if export.namespace.is_some()
+        || !export.source_files.is_empty()
+        || !export.canonical_types.is_empty()
+        || !export.rule_id_prefixes.is_empty()
+        || export.canonical_iri_prefix != "cmdrvl:"
+        || export.schema_out.is_some()
+        || export.anti_collapse_test_out.is_some()
+        || !export.ids.is_empty()
+        || export.max_bytes.is_some()
+    {
+        // A filtered snapshot would answer differently from the registry.
+        emit(&refusal::create_refusal(
+            RefusalCode::EParse,
+            "lookup-snapshot export accepts only --registry, --out and --emit".to_string(),
+            serde_json::json!({ "format": "lookup-snapshot", "writes_performed": false }),
+            Some("Remove the other options, then rerun --format lookup-snapshot".to_string()),
+        ))?;
+        return Ok(2);
+    }
+    let Some((registry_dir, out_path)) = export_paths_or_refuse(export)? else {
+        return Ok(2);
+    };
+    match registry::export_lookup_snapshot(&registry_dir, &out_path) {
+        Ok(output) => {
+            match export.emit {
+                RegistryEmitMode::Json => println!("{}", serde_json::to_string(&output)?),
+                RegistryEmitMode::Summary => println!("{}", output.render_summary()),
+            }
+            Ok(0)
+        }
+        Err(refusal) => {
+            emit(&refusal.to_canon_output())?;
             Ok(2)
         }
     }
