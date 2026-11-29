@@ -597,7 +597,7 @@
       "family": "registry",
       "clap_path": "registry export",
       "operator_name": "registry export",
-      "primary_contracts": ["canon_registry_export.v0", "canon_registry_link_evidence.v0"],
+      "primary_contracts": ["canon_registry_export.v0", "canon_registry_link_evidence.v0", "canon.registry_lookup_snapshot.v1"],
       "action": "preserve"
     },
     {
@@ -1557,6 +1557,10 @@
     { "id": "canon.registry.correction.authority.v1", "family": "registry", "action": "preserve" },
     { "id": "canon_registry_identity.v0", "family": "registry", "action": "preserve" },
     { "id": "canon_registry_link_evidence.v0", "family": "registry", "action": "preserve" },
+    { "id": "canon.registry_lookup_snapshot.v1", "family": "registry", "action": "preserve" },
+    { "id": "canon.portable.lookup.v1", "family": "core", "action": "preserve" },
+    { "id": "canon.portable.normalize.v1", "family": "core", "action": "preserve" },
+    { "id": "canon.key_observation_sidecar.v1", "family": "core", "action": "preserve" },
     { "id": "canon_registry_ref_check.v0", "family": "registry", "action": "preserve" },
     { "id": "canon_registry_next_id.v0", "family": "registry", "action": "preserve" },
     { "id": "canon.registry_index.v2", "family": "registry", "action": "preserve" },
