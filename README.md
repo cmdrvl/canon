@@ -154,6 +154,27 @@ canon registry mint --registry registries/people --canonical-type person \
 canon registry diff --old registries/people.v1 --new registries/people --emit summary
 ```
 
+### Existing and legacy registries
+
+No format migration is required for existing registries. Registries written by
+earlier releases (including `0.16.0` through `0.18.0`) open, lookup, solve and
+commit directly on `0.19.0`.
+
+Two points to keep in mind when reusing an older registry:
+
+- **Mixed-grain flat registries.** An older registry that stored several party
+  types (`person`, `trust`, `org`, `fund`, `spe`) in one flat registry continues
+  to work as a single registry. To use `0.19.0` per-grain boundaries and
+  directed cross-grain relations (`trust_of`, `sponsors`, `manages`, etc.),
+  bind separate per-kind registries in a `registries.yaml` map (`--registries`)
+  for new sessions or split the legacy entries by type into separate registries.
+- **Recommitting unchanged `0.16.0` relation facts (known issue).** If a
+  registry written by `0.16.0` holds `sponsor_of` or `servicer_of` facts in
+  `relations.jsonl`, recommitting unchanged observations under `0.19.0` can
+  write a duplicate relation row because the relation ID includes a digest of
+  the relation vocabulary (tracked in `bd-2fsp`). Fresh `0.19.0` registries are
+  not affected.
+
 ## Evidence sessions
 
 A session is a work directory bound to a registry. Agents append to it; canon
