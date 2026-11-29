@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.19.0 — 2026-11-29
 
 Added:
 
@@ -38,6 +38,13 @@ Changed:
 
 - The default derive profile has a new view, so its profile hash changes.
   Derived records carry that hash in `asserted_by`.
+
+Known issue:
+
+- Committing unchanged observations again under a newer canon can write a
+  relation fact a second time, because the fact's id includes a digest of the
+  relation vocabulary. A registry written by 0.16.0 is affected: its
+  `sponsor_of` facts, and `servicer_of` facts once the role is declared in rules.
 
 ## 0.18.0 — 2026-11-28
 
