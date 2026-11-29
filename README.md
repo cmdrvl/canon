@@ -384,6 +384,13 @@ Targets in `tests/` require the `integration` feature; run one with
 core, so `cargo test --features integration` must stay green without `geo` or
 `workbench`; CI runs both profiles.
 
+The 500k and 50k scale tests take minutes each and sit behind a `scale`
+feature, so `--features integration` skips them. CI runs them in their own job:
+
+```bash
+cargo test --features integration,scale --test entity_scale_e2e --test entity_session_derive -- 500k fifty_thousand
+```
+
 ---
 
 *`canon` is part of the open-source toolchain from the [CMD+RVL](https://cmdrvl.com) lineage and AI enablement practice. MIT-licensed. Contributions welcome from any practice or stack.*

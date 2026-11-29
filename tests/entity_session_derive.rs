@@ -842,6 +842,10 @@ fn day_two_no_registry_candidates_turns_it_off_and_the_spelling_is_not_attached(
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "scale"),
+    ignore = "scale layer: cargo test --features integration,scale --test entity_session_derive fifty_thousand"
+)]
 fn day_two_with_fifty_thousand_unrelated_aliases_emits_the_same_records_and_scores_no_registry_pair()
  {
     let baseline_world = first_session_committed();

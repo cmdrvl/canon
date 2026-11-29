@@ -298,6 +298,11 @@ needs a `[[test]]` entry in `Cargo.toml` (a unit test checks this). Targets for
 `geo` or `workbench` code need that feature too, for example
 `--features integration,geo`.
 
+The 500k and 50k scale tests are behind the `scale` feature and run in the CI
+job "Scale tests". `--features integration` and `--features integration,geo`
+skip them; `--all-features` includes them. Their command:
+`cargo test --features integration,scale --test entity_scale_e2e --test entity_session_derive -- 500k fifty_thousand`.
+
 The default build is the core (lookup, registry, evidence sessions), so
 `cargo clippy --all-targets --features integration -- -D warnings` and
 `cargo test --features integration` must stay green without `geo` or

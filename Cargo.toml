@@ -34,6 +34,11 @@ workbench = []
 # adds the CLI and pipeline tests for the core; `--all-features` runs everything.
 # A new file in tests/ needs a [[test]] entry below.
 integration = []
+# Test layer only; changes no code. The 500k and 50k scale tests need it, so
+# `cargo test --features integration` skips them. Their command is
+# `cargo test --features integration,scale --test entity_scale_e2e --test entity_session_derive -- 500k fifty_thousand`.
+# `--all-features` turns it on.
+scale = []
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -416,7 +421,7 @@ name = "entity_run_cmbs"
 required-features = ["integration"]
 [[test]]
 name = "entity_scale_e2e"
-required-features = ["integration"]
+required-features = ["integration", "scale"]
 [[test]]
 name = "entity_scaling_regression"
 required-features = ["integration"]
