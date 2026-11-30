@@ -286,6 +286,25 @@ fn resolving_again_then_recommitting_keeps_relation_fact_and_id_stable() {
         "re-commit must not append a duplicate edge"
     );
     assert_eq!(second_facts[0]["relation_id"], relation_id);
+
+    // New evidence for the same relation is a new fact: it is on record.
+    let more_evidence = write_lines(
+        &temp,
+        "stable-more-evidence.jsonl",
+        &[relation_evidence(
+            "stable-a",
+            "stable-b",
+            "part_of",
+            "stable-second-lineage",
+        )],
+    );
+    assert_evidence(&session, &more_evidence);
+    solve(&session, &rules);
+    let third_commit = commit(&session, None);
+    assert_eq!(third_commit["relations_written"], 1, "{third_commit}");
+    let third_facts = relation_facts(&registry);
+    assert_eq!(third_facts.len(), 2);
+    assert!(third_facts.contains(&second_facts[0]));
 }
 
 #[test]
@@ -750,14 +769,31 @@ fn a_registry_written_by_0_16_with_the_role_built_in_still_solves_and_commits() 
         let solved = solve(&session, rules);
         assert_eq!(solved["summary"]["resolved_existing"], 2, "{label}");
         assert_eq!(solved["summary"]["relations"], relations, "{label}");
-        let committed = commit(&session, None);
-        assert_eq!(committed["outcome"], "committed", "{label}");
-        let after = relation_facts(&registry);
-        for fact in &before {
-            assert!(
-                after.contains(fact),
-                "{label}: a fact 0.16.0 wrote is kept unchanged"
-            );
-        }
+        // `nothing_to_commit` exits 1.
+        let committed = json_stdout(
+            &canon()
+                .args([
+                    "entity",
+                    "session",
+                    "commit",
+                    session.to_str().unwrap(),
+                    "--bump",
+                    "patch",
+                ])
+                .assert()
+                .code(1),
+        );
+        // The registry already states every relation these rows state, however
+        // this release would label it: nothing is added and nothing rewritten.
+        assert_eq!(
+            relation_facts(&registry),
+            before,
+            "{label}: recommitting unchanged observations adds no relation fact"
+        );
+        assert_eq!(committed["relations_written"], 0, "{label}: {committed}");
+        assert_eq!(
+            committed["outcome"], "nothing_to_commit",
+            "{label}: {committed}"
+        );
     }
 }

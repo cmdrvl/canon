@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+Fixed:
+
+- Recommitting unchanged observations no longer duplicates relation facts that
+  an earlier release wrote. A session now treats a relation as already in the
+  registry when a session wrote the same subject, relation name, object, valid
+  time and evidence record ids, whatever vocabulary, package digest, locator or
+  closure that fact carries. New evidence records for a relation still add a
+  fact. Facts already duplicated in a registry are left as they are, and
+  `relation_id` is computed as before.
+
 Changed:
 
 - Evidence sessions use less memory and time on large sessions. On a synthetic

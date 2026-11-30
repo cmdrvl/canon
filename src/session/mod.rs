@@ -2416,6 +2416,12 @@ fn write_relation_sidecar(
         .iter()
         .map(|fact| fact.relation_id.clone())
         .collect::<std::collections::BTreeSet<_>>();
+    let mut held = std::collections::BTreeSet::new();
+    for fact in &existing {
+        if let Some(statement) = session_relation_statement(fact)? {
+            held.insert(statement);
+        }
+    }
     let mut new_facts = Vec::new();
     for (index, relation) in relations.iter().enumerate() {
         let Some(fact) = build_relation_fact(
@@ -2427,6 +2433,12 @@ fn write_relation_sidecar(
         else {
             continue;
         };
+        let fact = finalize_relation(fact).map_err(|error| {
+            relation_refusal(format!("Invalid session relation: {error}"), true)
+        })?;
+        if session_relation_statement(&fact)?.is_some_and(|statement| held.contains(&statement)) {
+            continue;
+        }
         new_facts.push(fact);
     }
     let facts = finalize_relations(existing.into_iter().chain(new_facts).collect::<Vec<_>>())
@@ -2471,6 +2483,44 @@ fn write_relation_sidecar(
         )
     })?;
     Ok(written)
+}
+
+/// What a relation fact written by a session says: who relates to whom, by
+/// which name, over what time and on which evidence records. `None` for a fact
+/// something else wrote.
+///
+/// A session asks this to decide whether the registry already holds a relation.
+/// `relation_id` cannot answer: it also covers how the fact was written (the
+/// vocabulary and its package digest, the locator, the closure), and those
+/// change between releases while the statement does not.
+fn session_relation_statement(fact: &DirectedRelationFact) -> Result<Option<Vec<u8>>, Refusal> {
+    if fact.provenance.source_system != "canon.entity.session" {
+        return Ok(None);
+    }
+    let RelationKindRef::Extension {
+        vocabulary, value, ..
+    } = &fact.relation
+    else {
+        return Ok(None);
+    };
+    if ![
+        "canon.entity.session.relations",
+        party::PARTY_RELATION_VOCABULARY,
+        DECLARED_ROLE_VOCABULARY,
+    ]
+    .contains(&vocabulary.as_str())
+    {
+        return Ok(None);
+    }
+    serde_json::to_vec(&(
+        &fact.subject,
+        value,
+        &fact.object,
+        &fact.valid_time,
+        &fact.provenance.fragment,
+    ))
+    .map(Some)
+    .map_err(|error| relation_refusal(format!("Unable to compare relations: {error}"), false))
 }
 
 fn parse_relation_lines(bytes: &[u8], path: &Path) -> Result<Vec<DirectedRelationFact>, Refusal> {
