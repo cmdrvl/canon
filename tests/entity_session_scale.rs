@@ -14,8 +14,9 @@
 //! cargo test --release --features integration --test entity_session_scale -- --ignored --nocapture
 //! ```
 //!
-//! A second test runs the same generator and flow at about one thirtieth of the
-//! size in the ordinary suite, so the flow cannot rot unnoticed.
+//! A second test runs the same generator and flow on 5,000 observations in the
+//! ordinary suite, so the flow cannot rot unnoticed, and holds `solve.json` to
+//! the bytes 0.19.0 wrote.
 
 use canon::entity::{
     publication::open_current_stream_generation, session::SESSION_SOLVE_STREAM_ID,
@@ -53,9 +54,9 @@ const REFERENCE: Shape = Shape {
 };
 
 const SMALL: Shape = Shape {
-    observations: 4_527,
-    surfaces: 300,
-    evidence_records: 9_000,
+    observations: 5_000,
+    surfaces: 333,
+    evidence_records: 10_000,
     ingest_shards: 5,
     assert_files: 2,
 };
@@ -341,12 +342,12 @@ fn assert_resolved(shape: Shape, report: &Report) {
 fn a_small_synthetic_session_resolves_every_entity() {
     let report = run_session(SMALL);
     assert_resolved(SMALL, &report);
-    // Recorded at 0.19.0 before the bd-vdcw.33 performance work, and equal
-    // across two runs in different directories. A change here means solve
-    // output changed.
+    // Recorded on the released 0.19.0 binary, before the bd-vdcw.33
+    // performance work, and equal across two runs in different directories. A
+    // change here means solve output changed.
     assert_eq!(
         report.solve_hash,
-        "0239d330120e63c97315388ef3123db57fd9989c435a5f15cd1be169940c1d33"
+        "0ad27837a9ce96b93a38bedf48224caf03cdf2be1c6d796e7408b1093c77907e"
     );
 }
 
