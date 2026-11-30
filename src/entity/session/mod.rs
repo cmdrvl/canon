@@ -382,15 +382,21 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
     let evidence_snapshot = open_optional_stream(&session, SESSION_EVIDENCE_STREAM_ID)?;
     let role_relations = read_role_relations(&observations_snapshot, &rules.role_relations)?;
     let observations = read_observations(&observations_snapshot)?;
-    let evidence = match evidence_snapshot.as_ref() {
-        Some(snapshot) => read_evidence(snapshot)?,
-        None => Vec::new(),
+    // Each stream's raw shards are released once parsed; only its generation is
+    // needed afterwards.
+    let observations_generation = observations_snapshot.generation_id.clone();
+    drop(observations_snapshot);
+    let (evidence, evidence_generation) = match evidence_snapshot {
+        Some(snapshot) => (read_evidence(&snapshot)?, Some(snapshot.generation_id)),
+        None => (Vec::new(), None),
     };
     // A role-scoped asserted_alias never becomes an edge: it would merge the
     // unit into the firm. It is kept apart and written scoped at commit.
-    let (scoped_alias_records, evidence): (Vec<_>, Vec<_>) = evidence
-        .into_iter()
-        .partition(|record| scoped_alias_role(record).is_some());
+    // Moved out in place: a partition would copy every record into a new list.
+    let mut evidence = evidence;
+    let scoped_alias_records = evidence
+        .extract_if(.., |record| scoped_alias_role(record).is_some())
+        .collect::<Vec<_>>();
     if manifest.registries.is_empty() {
         return Err(solve_refusal(
             "The session manifest has no registry binding",
@@ -1256,10 +1262,8 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
     let artifact = SessionSolveArtifact {
         version: SESSION_SOLVE_VERSION.to_string(),
         inputs: SessionSolveInputs {
-            observations_generation: observations_snapshot.generation_id.clone(),
-            evidence_generation: evidence_snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.generation_id.clone()),
+            observations_generation: observations_generation.clone(),
+            evidence_generation: evidence_generation.clone(),
             rules_hash,
             registry: registry_metadata,
         },
@@ -1277,6 +1281,10 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         units,
         shared_names,
     };
+    // The artifact is complete: release the working graph before serializing and
+    // publishing it.
+    drop((edge_facts, tiered_edges, graph, nodes, observations_by_id));
+    drop((unit_evidence, scoped_alias_records));
     let bytes = serde_json::to_vec(&artifact).map_err(|error| {
         solve_refusal(
             format!("Failed to serialize session solve artifact: {error}"),
@@ -1286,12 +1294,12 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
     })?;
     let mut upstream_artifacts = vec![EntityPublicationUpstreamRef {
         version: SESSION_OBSERVATIONS_STREAM_ID.to_string(),
-        content_hash: observations_snapshot.generation_id.clone(),
+        content_hash: observations_generation,
     }];
-    if let Some(snapshot) = evidence_snapshot.as_ref() {
+    if let Some(generation_id) = evidence_generation {
         upstream_artifacts.push(EntityPublicationUpstreamRef {
             version: SESSION_EVIDENCE_STREAM_ID.to_string(),
-            content_hash: snapshot.generation_id.clone(),
+            content_hash: generation_id,
         });
     }
     let request = EntityPublicationRequest {
@@ -1394,12 +1402,19 @@ pub fn commit(
             evidence_generation.as_deref().unwrap_or("<none>"),
         ));
     }
-    let evidence_records = evidence_snapshot
-        .as_ref()
-        .map(read_evidence)
-        .transpose()?
-        .unwrap_or_default();
+    // Commit reads evidence only to write registry memory, so it keeps only the
+    // records that can become memory and releases the shards.
+    let memory_evidence = match evidence_snapshot {
+        Some(snapshot) => read_evidence_as(&snapshot, |record| {
+            is_memory_evidence(&record).then_some(record)
+        })?
+        .into_iter()
+        .flatten()
+        .collect(),
+        None => Vec::new(),
+    };
     let observation_values = read_observation_values(&observations_snapshot)?;
+    drop(observations_snapshot);
     let mut current_metadata_parts = Vec::new();
     let mut current_registries = BTreeMap::new();
     for binding in &manifest.registries {
@@ -1596,7 +1611,7 @@ pub fn commit(
         }
         let memory = build_registry_memory_write(
             &artifact,
-            &evidence_records,
+            &memory_evidence,
             &observation_values,
             &binding.kind,
             Path::new(&binding.path),
@@ -1730,6 +1745,13 @@ fn cluster_entity_kind(
     }
 }
 
+/// Whether an evidence record can become registry memory: a veto that names the
+/// authority behind it.
+fn is_memory_evidence(record: &crate::entity::evidence_ir::EvidenceRecord) -> bool {
+    DISTINCT_TYPES.contains(&record.operator.operator_id.as_str())
+        && record.authority_basis.is_some()
+}
+
 fn build_registry_memory_write(
     artifact: &SessionSolveArtifact,
     evidence: &[crate::entity::evidence_ir::EvidenceRecord],
@@ -1745,9 +1767,7 @@ fn build_registry_memory_write(
     let mut closures = Vec::new();
 
     for record in evidence {
-        if !DISTINCT_TYPES.contains(&record.operator.operator_id.as_str())
-            || record.authority_basis.is_none()
-        {
+        if !is_memory_evidence(record) {
             continue;
         }
         let crate::entity::evidence_ir::EvidenceTarget::Pair { left_id, right_id } = &record.target
@@ -2854,7 +2874,18 @@ fn observation_origins(
 fn read_evidence(
     snapshot: &EntityPublicationSnapshot,
 ) -> Result<Vec<crate::entity::evidence_ir::EvidenceRecord>, Refusal> {
-    let mut records = BTreeMap::new();
+    read_evidence_as(snapshot, |record| record)
+}
+
+/// Read, validate and deduplicate the session's evidence, keeping for each
+/// record only what `keep` returns. One value per evidence id, in id order.
+fn read_evidence_as<T>(
+    snapshot: &EntityPublicationSnapshot,
+    keep: impl Fn(crate::entity::evidence_ir::EvidenceRecord) -> T,
+) -> Result<Vec<T>, Refusal> {
+    // The digest of each record's canonical bytes settles whether two records
+    // with one id are the same, without keeping the bytes.
+    let mut records = BTreeMap::<String, (blake3::Hash, T)>::new();
     for logical_path in snapshot
         .logical_paths()
         .filter(|path| path.starts_with("evidence/") && path.ends_with(".jsonl"))
@@ -2909,25 +2940,19 @@ fn read_evidence(
                     "Repair the evidence stream, then rerun canon session solve",
                 )
             })?;
-            if let Some(previous) = records.insert(id.clone(), (record, bytes.clone())) {
-                let previous_bytes = serde_json::to_vec(&previous.0).map_err(|error| {
-                    solve_refusal(
-                        format!("Evidence id {id} cannot be compared: {error}"),
-                        json!({"stream": SESSION_EVIDENCE_STREAM_ID, "writes_performed": false}),
-                        "Repair the evidence stream, then rerun canon session solve",
-                    )
-                })?;
-                if previous_bytes != bytes {
-                    return Err(solve_refusal(
-                        format!("Evidence id {id} occurs with conflicting bytes"),
-                        json!({"stream": SESSION_EVIDENCE_STREAM_ID, "evidence_id": id, "writes_performed": false}),
-                        "Repair the evidence stream, then rerun canon session solve",
-                    ));
-                }
+            let digest = blake3::hash(&bytes);
+            if let Some((previous, _)) = records.insert(id.clone(), (digest, keep(record)))
+                && previous != digest
+            {
+                return Err(solve_refusal(
+                    format!("Evidence id {id} occurs with conflicting bytes"),
+                    json!({"stream": SESSION_EVIDENCE_STREAM_ID, "evidence_id": id, "writes_performed": false}),
+                    "Repair the evidence stream, then rerun canon session solve",
+                ));
             }
         }
     }
-    Ok(records.into_values().map(|(record, _)| record).collect())
+    Ok(records.into_values().map(|(_, kept)| kept).collect())
 }
 
 struct RegistryInfo {

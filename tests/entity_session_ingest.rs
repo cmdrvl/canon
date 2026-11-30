@@ -174,6 +174,37 @@ fn session_ingest_unions_files_and_stdin_and_exact_repeat_is_idempotent() {
     assert_eq!(repeat_snapshot.generation_id, snapshot.generation_id);
 }
 
+/// Ingest compares a new row's canonical bytes with the stored line itself, so
+/// a stored row must stay equal to the same row written any other way.
+#[test]
+fn a_stored_row_matches_the_same_row_written_differently_and_nothing_else() {
+    let temp = TempDir::new().expect("temp root");
+    let session = init_session(&temp);
+    let input = temp.path().join("rows.jsonl");
+    let written = r#"{"obs_id":"obs-é","entity_type":"organisation","surface":"Société \"A\"/B","attrs":{"ratio":0.1000000000000000055,"tiny":1e-7,"big":12345678901234567890,"role":"borrower\tlead"},"source":{"channel":"file","file":"rows.jsonl"}}"#;
+    fs::write(&input, format!("{written}\n")).expect("rows");
+    let first = json_stdout(&ingest_file(&session, &input).success());
+    assert_eq!(first["accepted"], 1, "{first}");
+
+    // Same values: other key order, spacing, escapes and number spellings.
+    let rewritten = r#"{ "source": {"file":"rows.jsonl","channel":"file"}, "attrs": {"role":"borrower\u0009lead","big":12345678901234567890,"tiny":0.0000001,"ratio":0.1}, "surface":"Société \"A\"\/B", "entity_type":"organisation", "obs_id":"obs-é" }"#;
+    fs::write(&input, format!("{rewritten}\n")).expect("rewritten rows");
+    let repeat = json_stdout(&ingest_file(&session, &input).success());
+    assert_eq!(repeat["accepted"], 0, "{repeat}");
+    assert_eq!(repeat["already_present"], 1, "{repeat}");
+    assert_eq!(repeat["generation_id"], first["generation_id"]);
+
+    fs::write(
+        &input,
+        format!("{}\n", written.replace("\"tiny\":1e-7", "\"tiny\":2e-7")),
+    )
+    .expect("changed rows");
+    // A rejected row makes ingest exit non-zero.
+    let changed = json_stdout(&ingest_file(&session, &input).failure());
+    assert_eq!(changed["accepted"], 0, "{changed}");
+    assert_eq!(changed["rejected"][0]["code"], "obs_id_conflict");
+}
+
 #[test]
 fn session_ingest_rejects_three_planted_rows_and_writes_the_other_997() {
     let temp = TempDir::new().expect("temp root");

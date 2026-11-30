@@ -8,7 +8,7 @@
 
 use super::{
     SESSION_SOLVE_STREAM_ID, SessionSolveArtifact, absolute_session_path, evidence_type,
-    parse_rules, read_evidence, read_observations, registry_snapshot_hash, solve_refusal,
+    parse_rules, read_evidence_as, read_observations, registry_snapshot_hash, solve_refusal,
 };
 use crate::{
     Refusal,
@@ -267,13 +267,15 @@ pub fn session_status(request: SessionStatusRequest) -> Result<SessionStatusOutp
             .count()
     });
     let unreceipted = count_unreceipted_observations(observations_head.as_ref())?;
-    let evidence_records = match evidence_head.as_ref() {
-        Some(snapshot) => read_evidence(snapshot)?,
+    // Status counts evidence by type, so it keeps only each record's type.
+    let evidence_types = match evidence_head.as_ref() {
+        Some(snapshot) => read_evidence_as(snapshot, |record| evidence_type(&record))?,
         None => Vec::new(),
     };
+    let evidence_total = evidence_types.len();
     let mut evidence_by_type = BTreeMap::new();
-    for record in &evidence_records {
-        *evidence_by_type.entry(evidence_type(record)).or_insert(0) += 1;
+    for kind in evidence_types {
+        *evidence_by_type.entry(kind).or_insert(0) += 1;
     }
 
     let registry_path = Path::new(&binding.path);
@@ -401,7 +403,7 @@ pub fn session_status(request: SessionStatusRequest) -> Result<SessionStatusOutp
             observation_shards,
             unreceipted,
             evidence: StatusEvidence {
-                total: evidence_records.len(),
+                total: evidence_total,
                 by_type: evidence_by_type,
             },
         },

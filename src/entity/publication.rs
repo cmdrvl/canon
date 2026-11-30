@@ -544,6 +544,27 @@ pub fn open_current_stream_generation(
     work_dir: &Path,
     stream_id: &str,
 ) -> Result<EntityPublicationSnapshot, EntityPublicationError> {
+    let head = walk_stream_lineage(work_dir, stream_id)?;
+    load_generation_files(work_dir, head)
+}
+
+/// The id of a stream's current generation. Walks the lineage by manifest and
+/// reads no published file, so it does not check that the head's files are
+/// intact: a caller that uses the files opens the generation.
+pub fn current_stream_generation_id(
+    work_dir: &Path,
+    stream_id: &str,
+) -> Result<String, EntityPublicationError> {
+    Ok(walk_stream_lineage(work_dir, stream_id)?.generation_id)
+}
+
+/// Follow a stream's lineage claims from the root to the head, checking each
+/// manifest and its link to the one before. Files of earlier generations are
+/// not read: those the head still carries are checked when the head is loaded.
+fn walk_stream_lineage(
+    work_dir: &Path,
+    stream_id: &str,
+) -> Result<EntityPublicationManifest, EntityPublicationError> {
     validate_publication_token(stream_id, "stream_id")?;
     let root_claim_path = lineage_claim_path(work_dir, stream_id, None)?;
     if !root_claim_path.is_dir() {
@@ -566,8 +587,8 @@ pub fn open_current_stream_generation(
             Some(root_generation_id),
         ));
     }
-    let mut current = open_committed_generation(work_dir, &root_generation_id)?;
-    validate_stream_snapshot_link(stream_id, None, &current)?;
+    let mut current = load_committed_manifest(work_dir, &root_generation_id)?;
+    validate_stream_manifest_link(stream_id, None, &current)?;
 
     let mut seen = BTreeSet::new();
     seen.insert(current.generation_id.clone());
@@ -590,8 +611,8 @@ pub fn open_current_stream_generation(
                 Some(child_generation_id),
             ));
         }
-        let child = open_committed_generation(work_dir, &child_generation_id)?;
-        validate_stream_snapshot_link(stream_id, Some(&current.generation_id), &child)?;
+        let child = load_committed_manifest(work_dir, &child_generation_id)?;
+        validate_stream_manifest_link(stream_id, Some(&current.generation_id), &child)?;
         current = child;
     }
 }
@@ -600,6 +621,16 @@ pub fn open_committed_generation(
     work_dir: &Path,
     generation_id: &str,
 ) -> Result<EntityPublicationSnapshot, EntityPublicationError> {
+    let manifest = load_committed_manifest(work_dir, generation_id)?;
+    load_generation_files(work_dir, manifest)
+}
+
+/// A committed generation's manifest, with its own hash and its file records
+/// checked. No published file is read.
+fn load_committed_manifest(
+    work_dir: &Path,
+    generation_id: &str,
+) -> Result<EntityPublicationManifest, EntityPublicationError> {
     validate_hash(generation_id)?;
     let marker_path = commit_marker_path(work_dir, generation_id);
     if !marker_path.is_dir() {
@@ -637,11 +668,10 @@ pub fn open_committed_generation(
     }
 
     let mut seen = BTreeSet::new();
-    let mut files = BTreeMap::new();
     for record in &manifest.files {
         validate_manifest_file_record(record)?;
         validate_logical_path(&record.logical_path)?;
-        if !seen.insert(record.logical_path.clone()) {
+        if !seen.insert(record.logical_path.as_str()) {
             return Err(EntityPublicationError::new(
                 EntityPublicationErrorKind::CorruptGeneration,
                 format!(
@@ -653,6 +683,18 @@ pub fn open_committed_generation(
                 Some(generation_id.to_string()),
             ));
         }
+    }
+    Ok(manifest)
+}
+
+/// Read and check every file a manifest names.
+fn load_generation_files(
+    work_dir: &Path,
+    manifest: EntityPublicationManifest,
+) -> Result<EntityPublicationSnapshot, EntityPublicationError> {
+    let generation_id = manifest.generation_id.clone();
+    let mut files = BTreeMap::new();
+    for record in &manifest.files {
         let bytes = read_object(work_dir, &record.content_hash)?;
         let actual_hash = hash_bytes(&bytes);
         if actual_hash != record.content_hash {
@@ -683,7 +725,7 @@ pub fn open_committed_generation(
     }
 
     Ok(EntityPublicationSnapshot {
-        generation_id: generation_id.to_string(),
+        generation_id,
         manifest,
         files,
     })
@@ -700,33 +742,33 @@ pub fn publication_commit_marker_path(work_dir: &Path, generation_id: &str) -> P
     commit_marker_path(work_dir, generation_id)
 }
 
-fn validate_stream_snapshot_link(
+fn validate_stream_manifest_link(
     stream_id: &str,
     expected_parent: Option<&str>,
-    snapshot: &EntityPublicationSnapshot,
+    manifest: &EntityPublicationManifest,
 ) -> Result<(), EntityPublicationError> {
-    if snapshot.manifest.stream_id != stream_id {
+    if manifest.stream_id != stream_id {
         return Err(EntityPublicationError::new(
             EntityPublicationErrorKind::CorruptGeneration,
             format!(
                 "publication stream {stream_id} lineage points to generation {} in stream {}",
-                snapshot.generation_id, snapshot.manifest.stream_id
+                manifest.generation_id, manifest.stream_id
             ),
             false,
             Some(true),
-            Some(snapshot.generation_id.clone()),
+            Some(manifest.generation_id.clone()),
         ));
     }
-    if snapshot.manifest.supersedes_generation_id.as_deref() != expected_parent {
+    if manifest.supersedes_generation_id.as_deref() != expected_parent {
         return Err(EntityPublicationError::new(
             EntityPublicationErrorKind::CorruptGeneration,
             format!(
                 "publication stream {stream_id} generation {} has invalid supersession",
-                snapshot.generation_id
+                manifest.generation_id
             ),
             false,
             Some(true),
-            Some(snapshot.generation_id.clone()),
+            Some(manifest.generation_id.clone()),
         ));
     }
     Ok(())
@@ -1368,8 +1410,10 @@ fn validate_stream_receipt_lineage(
     if receipt.committed != Some(true) {
         return Ok(receipt);
     }
-    let snapshot = open_committed_generation(work_dir, &receipt.generation_id)?;
-    let current = open_current_stream_generation(work_dir, &snapshot.manifest.stream_id)?;
+    // The publication checked this generation's files when it committed it, so
+    // only manifests are needed to place it in the lineage.
+    let committed = load_committed_manifest(work_dir, &receipt.generation_id)?;
+    let current = walk_stream_lineage(work_dir, &committed.stream_id)?;
     // Another writer may already have built on this generation. That write
     // succeeded too: reporting a conflict would make the caller apply it again.
     let head = current.generation_id.clone();
@@ -1379,17 +1423,16 @@ fn validate_stream_receipt_lineage(
             return Ok(receipt);
         }
         ancestor = generation
-            .manifest
             .supersedes_generation_id
             .as_deref()
-            .map(|parent| open_committed_generation(work_dir, parent))
+            .map(|parent| load_committed_manifest(work_dir, parent))
             .transpose()?;
     }
     Err(EntityPublicationError::new(
         EntityPublicationErrorKind::ForkedGeneration,
         format!(
             "publication stream {} current head is {head} after committing {}",
-            snapshot.manifest.stream_id, receipt.generation_id
+            committed.stream_id, receipt.generation_id
         ),
         receipt.writes_performed,
         Some(true),
@@ -1807,7 +1850,15 @@ fn validate_manifest_file_record(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many objects this thread has read, for the tests that bound it.
+    static OBJECT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_object(work_dir: &Path, content_hash: &str) -> Result<Vec<u8>, EntityPublicationError> {
+    #[cfg(test)]
+    OBJECT_READS.with(|reads| reads.set(reads.get() + 1));
     validate_hash(content_hash)?;
     let path = object_path(work_dir, content_hash)?.absolute;
     let mut file = File::open(path.as_path()).map_err(|err| {
@@ -2077,6 +2128,52 @@ mod tests {
             )],
             omit_logical_paths: Vec::new(),
         }
+    }
+
+    /// Object reads made by `action` on this thread.
+    fn reads_during<T>(action: impl FnOnce() -> T) -> (usize, T) {
+        let before = OBJECT_READS.with(std::cell::Cell::get);
+        let result = action();
+        (OBJECT_READS.with(std::cell::Cell::get) - before, result)
+    }
+
+    #[test]
+    fn opening_a_stream_reads_each_manifest_once_and_only_the_head_files() {
+        const PATCHES: usize = 8;
+        let temp = tempfile::tempdir().unwrap();
+        let mut head = None;
+        for index in 0..PATCHES {
+            let receipt =
+                publish_stream_patch(temp.path(), append(&index.to_string(), head.as_deref()))
+                    .unwrap();
+            head = Some(receipt.generation_id);
+        }
+
+        // One manifest per generation, then the head's files. Reading every
+        // generation's files would make this 8 + 36.
+        let (reads, current) =
+            reads_during(|| open_current_stream_generation(temp.path(), "race").unwrap());
+        assert_eq!(current.logical_paths().count(), PATCHES);
+        assert_eq!(reads, PATCHES + PATCHES);
+
+        // Asking only for the head id reads no file at all.
+        let (reads, id) =
+            reads_during(|| current_stream_generation_id(temp.path(), "race").unwrap());
+        assert_eq!(Some(id), head);
+        assert_eq!(reads, PATCHES);
+    }
+
+    #[test]
+    fn a_damaged_file_of_the_head_is_still_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = publish_stream_patch(temp.path(), append("first", None)).unwrap();
+        publish_stream_patch(temp.path(), append("second", Some(&first.generation_id))).unwrap();
+
+        // carried forward from the first generation into the head
+        let object = publication_object_path(temp.path(), &hash_bytes(b"first")).unwrap();
+        std::fs::write(object, b"damaged").unwrap();
+        let error = open_current_stream_generation(temp.path(), "race").unwrap_err();
+        assert_eq!(error.kind, EntityPublicationErrorKind::HashMismatch);
     }
 
     #[test]

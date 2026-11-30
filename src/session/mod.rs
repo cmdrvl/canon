@@ -8,7 +8,7 @@ use crate::{
     entity::publication::{
         EntityPublicationError, EntityPublicationErrorKind, EntityPublicationFileInput,
         EntityPublicationRequest, EntityPublicationSnapshot, EntityPublicationUpstreamRef,
-        open_current_stream_generation, publish_stream_patch,
+        current_stream_generation_id, open_current_stream_generation, publish_stream_patch,
     },
     entity::session::{party, place},
     keys::KeyNamespace,
@@ -1044,7 +1044,7 @@ where
         };
         let known_rows = existing.rows;
         let existing_shard = existing.shard;
-        let mut accepted_rows = BTreeMap::new();
+        let mut accepted_rows = BTreeMap::<String, Vec<u8>>::new();
         let mut already_present = 0;
         let mut rejected = Vec::new();
         let mut key_warnings = Vec::new();
@@ -1092,11 +1092,13 @@ where
                 return Ok(());
             }
 
-            if let Some(existing) = known_rows
-                .get(&row.obs_id)
-                .or(accepted_rows.get(&row.obs_id))
-            {
-                if existing == &row.bytes {
+            let existing = known_rows.get(&row.obs_id).copied().or_else(|| {
+                accepted_rows
+                    .get(&row.obs_id)
+                    .map(|bytes| record_digest(bytes))
+            });
+            if let Some(existing) = existing {
+                if existing == record_digest(&row.bytes) {
                     already_present += 1;
                 } else {
                     rejected.push(SessionIngestRejection {
@@ -1227,7 +1229,7 @@ where
         };
         let known_records = existing.records;
         let existing_shard = existing.shard;
-        let mut accepted_records = BTreeMap::new();
+        let mut accepted_records = BTreeMap::<String, Vec<u8>>::new();
         let mut already_present = 0;
         let mut rejected = Vec::new();
 
@@ -1247,11 +1249,13 @@ where
                 }
             };
 
-            if let Some(existing) = known_records
-                .get(&record.evidence_id)
-                .or(accepted_records.get(&record.evidence_id))
-            {
-                if existing == &record.bytes {
+            let existing = known_records.get(&record.evidence_id).copied().or_else(|| {
+                accepted_records
+                    .get(&record.evidence_id)
+                    .map(|bytes| record_digest(bytes))
+            });
+            if let Some(existing) = existing {
+                if existing == record_digest(&record.bytes) {
                     already_present += 1;
                 } else {
                     rejected.push(SessionAssertRejection {
@@ -2842,8 +2846,8 @@ fn current_generation_id_for_stream(
     work_dir: &Path,
     stream_id: &str,
 ) -> Result<Option<String>, Refusal> {
-    match open_current_stream_generation(work_dir, stream_id) {
-        Ok(snapshot) => Ok(Some(snapshot.generation_id)),
+    match current_stream_generation_id(work_dir, stream_id) {
+        Ok(generation_id) => Ok(Some(generation_id)),
         Err(error) if error.kind == EntityPublicationErrorKind::UncommittedGeneration => Ok(None),
         Err(error) => Err(publication_refusal(error)),
     }
@@ -2882,15 +2886,23 @@ struct CanonicalObservation {
     key_warnings: Vec<SessionKeyWarning>,
 }
 
+/// The identity of a record's canonical bytes. Conflict checks compare these,
+/// so a session's earlier records are not all held in memory.
+fn record_digest(bytes: &[u8]) -> blake3::Hash {
+    blake3::hash(bytes)
+}
+
 #[derive(Debug, Default)]
 struct ExistingObservations {
-    rows: BTreeMap<String, Vec<u8>>,
+    /// obs_id to the digest of its row.
+    rows: BTreeMap<String, blake3::Hash>,
     shard: Option<String>,
 }
 
 #[derive(Debug, Default)]
 struct ExistingEvidence {
-    records: BTreeMap<String, Vec<u8>>,
+    /// evidence_id to the digest of its record.
+    records: BTreeMap<String, blake3::Hash>,
     shard: Option<String>,
 }
 
@@ -3917,6 +3929,12 @@ fn validate_scalar_object(
     Ok(())
 }
 
+/// The one field ingest reads from a stored observation row.
+#[derive(Deserialize)]
+struct StoredObservationId {
+    obs_id: Option<serde_json::Value>,
+}
+
 fn existing_observations(
     snapshot: &crate::entity::publication::EntityPublicationSnapshot,
 ) -> Result<ExistingObservations, Refusal> {
@@ -3936,24 +3954,24 @@ fn existing_observations(
             observation_artifact_refusal(&format!("observation shard is not UTF-8: {error}"))
         })?;
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let value = serde_json::from_str::<serde_json::Value>(line).map_err(|error| {
+            // Ingest stores each row as its canonical bytes, in a shard the
+            // publication verifies by hash, so the stored line is hashed as it
+            // is. Only its obs_id is read: this runs over every earlier row on
+            // every ingest.
+            let row = serde_json::from_str::<StoredObservationId>(line).map_err(|error| {
                 observation_artifact_refusal(&format!(
                     "observation shard contains invalid JSON: {error}"
                 ))
             })?;
-            let obs_id = value
-                .get("obs_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| observation_artifact_refusal("observation shard row lacks obs_id"))?
-                .to_string();
-            let row_bytes = serde_json::to_vec(&value).map_err(|error| {
-                observation_artifact_refusal(&format!(
-                    "failed to canonicalize observation shard row: {error}"
-                ))
-            })?;
+            let Some(serde_json::Value::String(obs_id)) = row.obs_id else {
+                return Err(observation_artifact_refusal(
+                    "observation shard row lacks obs_id",
+                ));
+            };
+            let digest = record_digest(line.as_bytes());
             if rows
-                .insert(obs_id.clone(), row_bytes.clone())
-                .is_some_and(|previous| previous != row_bytes)
+                .insert(obs_id.clone(), digest)
+                .is_some_and(|previous| previous != digest)
             {
                 return Err(observation_artifact_refusal(&format!(
                     "observation shard contains conflicting rows for obs_id {obs_id}"
@@ -3999,9 +4017,10 @@ fn existing_evidence(
                     "failed to canonicalize evidence shard record: {error}"
                 ))
             })?;
+            let digest = record_digest(&row_bytes);
             if records
-                .insert(evidence_id.clone(), row_bytes.clone())
-                .is_some_and(|previous| previous != row_bytes)
+                .insert(evidence_id.clone(), digest)
+                .is_some_and(|previous| previous != digest)
             {
                 return Err(evidence_artifact_refusal(&format!(
                     "evidence shard contains conflicting records for evidence_id {evidence_id}"

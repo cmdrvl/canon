@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Changed:
+
+- Evidence sessions use less memory and time on large sessions. On a synthetic
+  session of 150,883 observations, 300,000 evidence records and 50 ingest
+  shards, peak memory fell from 3,493 MB to under 1,850 MB, and the 50th ingest
+  from 2.5 s to 0.6 s. `solve.json` is unchanged on the fixed test input.
+- Opening a session stream reads each earlier generation's manifest and only the
+  head's files. As a result, damage to a file that a later generation replaced
+  or dropped is no longer reported when the head is opened. Every file the head
+  uses is still read and verified.
+
 ## 0.19.0 — 2026-11-29
 
 Added:

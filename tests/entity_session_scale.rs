@@ -17,6 +17,9 @@
 //! A second test runs the same generator and flow at about one thirtieth of the
 //! size in the ordinary suite, so the flow cannot rot unnoticed.
 
+use canon::entity::{
+    publication::open_current_stream_generation, session::SESSION_SOLVE_STREAM_ID,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -201,6 +204,8 @@ struct Report {
     table: Vec<Measured>,
     ingest_seconds: Vec<f64>,
     solve: Value,
+    /// BLAKE3 of the published `solve/solve.json` bytes.
+    solve_hash: String,
     commit: Value,
 }
 
@@ -294,6 +299,15 @@ fn run_session(shape: Shape) -> Report {
         &["session", "solve", p(&session), "--rules", p(&rules)],
     ));
     let solve = serde_json::from_slice(&table[table.len() - 1].stdout).expect("solve JSON");
+    let solve_snapshot =
+        open_current_stream_generation(&session, SESSION_SOLVE_STREAM_ID).expect("solve stream");
+    let solve_hash = blake3::hash(
+        solve_snapshot
+            .read_logical_file("solve/solve.json")
+            .expect("solve artifact"),
+    )
+    .to_hex()
+    .to_string();
     table.push(measure("status", &["session", "status", p(&session)]));
     table.push(measure(
         "commit",
@@ -305,6 +319,7 @@ fn run_session(shape: Shape) -> Report {
         table,
         ingest_seconds,
         solve,
+        solve_hash,
         commit,
     }
 }
@@ -326,6 +341,13 @@ fn assert_resolved(shape: Shape, report: &Report) {
 fn a_small_synthetic_session_resolves_every_entity() {
     let report = run_session(SMALL);
     assert_resolved(SMALL, &report);
+    // Recorded at 0.19.0 before the bd-vdcw.33 performance work, and equal
+    // across two runs in different directories. A change here means solve
+    // output changed.
+    assert_eq!(
+        report.solve_hash,
+        "0239d330120e63c97315388ef3123db57fd9989c435a5f15cd1be169940c1d33"
+    );
 }
 
 #[test]
