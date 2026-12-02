@@ -427,6 +427,9 @@ in your registries and your session rules.
 files; canon gives it a stable key to align on.
 [`shape`](https://github.com/cmdrvl/shape) checks that two files are
 structurally comparable before either runs.
+[`coverage`](https://github.com/cmdrvl/coverage) measures population coverage
+and statistical adequacy on canonical keys, turning canon's `unresolved` and
+`ambiguous` statuses into an explicit coverage interval.
 
 ## Further reading
 
