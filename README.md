@@ -16,7 +16,7 @@ brew install cmdrvl/tap/canon
 
 </div>
 
-> **Try `canon` offline in your browser:** Walk through the interactive 4-step demo and copy-ready Claude Artifact prompt at **[cmdrvl.com/tools/canon/](https://cmdrvl.com/tools/canon/)** (zero uploads, works offline) · Browse all 15 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**.
+> **Try `canon` offline in your browser:** Walk through the interactive 4-step demo and copy-ready Claude Artifact prompt at **[cmdrvl.com/tools/canon/](https://cmdrvl.com/tools/canon/)** (zero uploads, works offline) · Browse all 17 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**.
 
 ---
 
@@ -476,8 +476,10 @@ cargo test --features integration,scale --test entity_scale_e2e --test entity_se
 - **`profile`** ([demo](https://cmdrvl.com/tools/profile/) · [GitHub](https://github.com/cmdrvl/profile)) — freeze header-row and column scopes into an immutable SHA-256 config
 - **`pack`** ([demo](https://cmdrvl.com/tools/pack/) · [GitHub](https://github.com/cmdrvl/pack)) — seal locks, reports, and profiles into an offline-verifiable evidence pack
 
-Browse all 15 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**, embed browser verification with **[`@cmdrvl/web`](https://github.com/cmdrvl/web)**, or inspect the full open-source suite at **[github.com/cmdrvl](https://github.com/cmdrvl)**.
+**Pairing with hosted data & MCPs:** `canon` resolves identifiers locally against versioned registries. When workflows also need external entity, geography, or counterparty lookups, pair it with [**EDGAR MCP**](https://cmdrvl.com/tools/edgar/) (keyed issuer/CIK resolution), [**GEO MCP**](https://cmdrvl.com/tools/geo/) (keyed U.S. address-to-Census-tract resolution), or [**Vigil MCP**](https://cmdrvl.com/tools/vigil/) / the [**$1 Vigil KYC API**](https://cmdrvl.com/tools/vigil-kyc/) (counterparty sanctions, export-control, and debarment screening).
+
+Browse all 17 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**, embed browser verification with **[`@cmdrvl/web`](https://github.com/cmdrvl/web)**, or inspect the full open-source suite at **[github.com/cmdrvl](https://github.com/cmdrvl)**.
 
 ---
 
-*`canon` is part of the open-source toolchain from the [CMD+RVL](https://cmdrvl.com) lineage and AI enablement practice. MIT-licensed. Contributions welcome from any practice or stack.*
+*`canon` is part of the open-source toolchain from [CMD+RVL](https://cmdrvl.com) ([CLI demos](https://cmdrvl.com/tools/) · [MCP servers](https://cmdrvl.com/mcp-servers/) · [workshops & engagements](https://cmdrvl.com/packages/)). MIT-licensed. Contributions welcome from any practice or stack.*
