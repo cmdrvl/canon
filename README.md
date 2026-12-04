@@ -16,6 +16,8 @@ brew install cmdrvl/tap/canon
 
 </div>
 
+> **Try `canon` offline in your browser:** Walk through the interactive 4-step demo and copy-ready Claude Artifact prompt at **[cmdrvl.com/tools/canon/](https://cmdrvl.com/tools/canon/)** (zero uploads, works offline) · Browse all 15 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**.
+
 ---
 
 The same company appears as a CIK in one file, a legal name in another and a
@@ -423,9 +425,9 @@ in your registries and your session rules.
 
 ## Related tools
 
-[`rvl`](https://github.com/cmdrvl/rvl) explains numeric changes between two
+[`rvl`](https://github.com/cmdrvl/rvl) ([interactive demo](https://cmdrvl.com/tools/rvl/)) explains numeric changes between two
 files; canon gives it a stable key to align on.
-[`shape`](https://github.com/cmdrvl/shape) checks that two files are
+[`shape`](https://github.com/cmdrvl/shape) ([interactive demo](https://cmdrvl.com/tools/shape/)) checks that two files are
 structurally comparable before either runs.
 [`coverage`](https://github.com/cmdrvl/coverage) measures population coverage
 and statistical adequacy on canonical keys, turning canon's `unresolved` and
@@ -462,6 +464,19 @@ feature, so `--features integration` skips them. CI runs them in their own job:
 ```bash
 cargo test --features integration,scale --test entity_scale_e2e --test entity_session_derive -- 500k fifty_thousand
 ```
+
+---
+
+## Part of the CMD+RVL Open-Source Suite
+
+- **Interactive offline demo & Claude Artifact prompt: [cmdrvl.com/tools/canon/](https://cmdrvl.com/tools/canon/)**
+- **`shape`** ([demo](https://cmdrvl.com/tools/shape/) · [GitHub](https://github.com/cmdrvl/shape)) — check schema, key, granularity, and type comparability before diffing
+- **`rvl`** ([demo](https://cmdrvl.com/tools/rvl/) · [GitHub](https://github.com/cmdrvl/rvl)) — rank the smallest set of numeric cells explaining >=95% of change
+- **`decoding`** ([demo](https://cmdrvl.com/tools/decoding/) · [GitHub](https://github.com/cmdrvl/decoding)) — settle conflicting multi-source claims with source-ancestry deduplication
+- **`profile`** ([demo](https://cmdrvl.com/tools/profile/) · [GitHub](https://github.com/cmdrvl/profile)) — freeze header-row and column scopes into an immutable SHA-256 config
+- **`pack`** ([demo](https://cmdrvl.com/tools/pack/) · [GitHub](https://github.com/cmdrvl/pack)) — seal locks, reports, and profiles into an offline-verifiable evidence pack
+
+Browse all 15 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**, embed browser verification with **[`@cmdrvl/web`](https://github.com/cmdrvl/web)**, or inspect the full open-source suite at **[github.com/cmdrvl](https://github.com/cmdrvl)**.
 
 ---
 
