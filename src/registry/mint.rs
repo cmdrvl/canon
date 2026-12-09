@@ -617,6 +617,7 @@ pub(crate) struct RegistryTypedWriteRequest {
     pub no_lint: bool,
     pub expected_version: Option<String>,
     pub agent_ids: Option<RegistryTypedAgentIds>,
+    pub grain: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1179,11 +1180,12 @@ pub(crate) fn commit_typed_entries(
     if all_aliases.is_empty() {
         return Ok(output);
     }
-    let registry_bytes = add_entry::build_registry_bytes(
+    let registry_bytes = add_entry::build_registry_bytes_with_grain(
         &request.registry,
         &registry_path,
         &output.registry.version_after,
         output.registry.entry_count_after,
+        request.grain.as_deref(),
     )?;
     match commit_planned_writes(
         &request.registry,
@@ -1300,6 +1302,7 @@ pub fn mint_batch(request: RegistryMintBatchRequest) -> Result<RegistryMintBatch
         no_lint: request.no_lint,
         expected_version: None,
         agent_ids: None,
+        grain: None,
     })?;
     let scheme = typed.scheme.ok_or_else(|| {
         add_entry::bad_registry_refusal(

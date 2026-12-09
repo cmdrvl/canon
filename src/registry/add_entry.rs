@@ -270,6 +270,7 @@ pub fn plan_add_entry_with_scope(
         &registry_source_bytes,
         &version_after,
         entry_count_after,
+        None,
     )?;
     let alias_entry = RegistryAliasWriteEntry {
         alias_file: alias_path
@@ -695,8 +696,24 @@ pub(super) fn build_registry_bytes(
     version_after: &str,
     entry_count_after: usize,
 ) -> Result<Vec<u8>, Refusal> {
+    build_registry_bytes_with_grain(
+        registry,
+        registry_path,
+        version_after,
+        entry_count_after,
+        None,
+    )
+}
+
+pub(super) fn build_registry_bytes_with_grain(
+    registry: &Path,
+    registry_path: &Path,
+    version_after: &str,
+    entry_count_after: usize,
+    grain: Option<&str>,
+) -> Result<Vec<u8>, Refusal> {
     let bytes = fs::read(registry_path).map_err(|error| io_refusal(registry_path, error))?;
-    build_registry_bytes_from_source(registry, &bytes, version_after, entry_count_after)
+    build_registry_bytes_from_source(registry, &bytes, version_after, entry_count_after, grain)
 }
 
 fn build_registry_bytes_from_source(
@@ -704,6 +721,7 @@ fn build_registry_bytes_from_source(
     source_bytes: &[u8],
     version_after: &str,
     entry_count_after: usize,
+    grain: Option<&str>,
 ) -> Result<Vec<u8>, Refusal> {
     let mut value: Value = serde_json::from_slice(source_bytes).map_err(|error| {
         Refusal::bad_registry(
@@ -726,6 +744,9 @@ fn build_registry_bytes_from_source(
         Value::Number(serde_json::Number::from(entry_count_after)),
     );
     stamp_updated(object);
+    if let Some(grain) = grain {
+        object.insert("grain".to_owned(), Value::String(grain.to_owned()));
+    }
     to_pretty_bytes(&value, registry)
 }
 
@@ -1222,6 +1243,7 @@ pub fn add_entries(
         no_lint: request.no_lint,
         expected_version: Some(registry_json.version),
         agent_ids: None,
+        grain: None,
     })?;
     let attached = typed
         .minted

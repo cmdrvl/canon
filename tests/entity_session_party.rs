@@ -345,6 +345,67 @@ fn derive_relates_a_trust_to_the_person_it_names_and_they_keep_separate_ids() {
     let facts = fixture.relation_facts();
     let fact = find_fact(&facts, &trust, "trust_of", &person);
     assert_eq!(fact["identity_implication"]["mode"], "none");
+
+    let trust_registry = fixture.root.join("trust");
+    let metadata: Value =
+        serde_json::from_slice(&fs::read(trust_registry.join("registry.json")).unwrap()).unwrap();
+    assert_eq!(metadata["grain"], "trust");
+    run(
+        &["registry", "lint", p(&trust_registry), "--emit", "json"],
+        0,
+    );
+
+    let reopen = |name: &str, map: &Path, exit| {
+        stdout_json(&run(
+            &[
+                "session",
+                "init",
+                "--goal",
+                "party identity",
+                "--work-dir",
+                p(&fixture.root.join(name)),
+                "--registries",
+                p(map),
+                "--emit",
+                "json",
+            ],
+            exit,
+        ))
+    };
+    let original_map = fixture.root.join("registries.yaml");
+    let round_two = reopen("round-two", &original_map, 0);
+    assert!(
+        round_two.get("unresolved_external_relations").is_none(),
+        "{round_two}"
+    );
+
+    let map_text = fs::read_to_string(original_map).unwrap();
+    let absent_person = fixture.write(
+        "missing-person.yaml",
+        &[map_text.replace(
+            p(&fixture.root.join("person")),
+            p(&fixture.root.join("empty-person")),
+        )],
+    );
+    let refusal = reopen("round-two-missing", &absent_person, 2);
+    assert_eq!(refusal["refusal"]["code"], "E_BAD_REGISTRY", "{refusal}");
+    assert!(
+        refusal.to_string().contains("relation_endpoint_unknown"),
+        "{refusal}"
+    );
+
+    let (before, rest) = map_text.split_once("  person:\n").unwrap();
+    let (_, after) = rest.split_once("  spe:\n").unwrap();
+    let external_map = fixture.write(
+        "external-person.yaml",
+        &[format!("{before}  spe:\n{after}")],
+    );
+    let external = reopen("round-two-external", &external_map, 0);
+    assert_eq!(
+        external["unresolved_external_relations"][0]["code"],
+        "relation_endpoint_unresolved_external",
+        "{external}"
+    );
 }
 
 #[test]

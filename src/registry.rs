@@ -1,5 +1,5 @@
 use crate::{
-    Registry, RegistryDiffChangeType, RegistryDiffChangedEntry, RegistryDiffEntry,
+    Refusal, Registry, RegistryDiffChangeType, RegistryDiffChangedEntry, RegistryDiffEntry,
     RegistryDiffOutput, RegistryDiffRemovedEntry, RegistryDiffSummary, RegistryDiffValue,
     RegistryDiffVersion, RegistryMeta,
     identity_scope::{
@@ -311,6 +311,44 @@ pub(crate) fn acquire_registry_mutation_guard(
     )
 }
 
+pub(crate) fn record_session_grain(
+    registry_dir: &Path,
+    grain: &str,
+    expected_version: &str,
+) -> Result<(), Refusal> {
+    let bad_registry =
+        |message: &str| Refusal::bad_registry(&registry_dir.display().to_string(), message);
+    let _guard = acquire_registry_mutation_guard(registry_dir)
+        .map_err(|error| bad_registry(&error.to_string()))?;
+    let path = registry_dir.join("registry.json");
+    let bytes = fs::read(&path).map_err(|error| bad_registry(&error.to_string()))?;
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| bad_registry(&error.to_string()))?;
+    let object = metadata
+        .as_object_mut()
+        .ok_or_else(|| bad_registry("registry.json must be a JSON object"))?;
+    if object.get("version").and_then(serde_json::Value::as_str) != Some(expected_version) {
+        return Err(bad_registry(
+            "Registry version changed during session commit",
+        ));
+    }
+    if let Some(existing) = object.get("grain").and_then(serde_json::Value::as_str) {
+        return if crate::registry_lint::normalize_grain(existing) == grain {
+            Ok(())
+        } else {
+            Err(bad_registry("Registry grain changed during session commit"))
+        };
+    }
+    object.insert(
+        "grain".to_owned(),
+        serde_json::Value::String(grain.to_owned()),
+    );
+    let mut bytes =
+        serde_json::to_vec_pretty(&metadata).map_err(|error| bad_registry(&error.to_string()))?;
+    bytes.push(b'\n');
+    add_entry::write_atomic(&path, &bytes).map_err(|error| bad_registry(&error.to_string()))
+}
+
 pub fn load_registry(registry_dir: &Path) -> Result<Registry, Box<dyn Error>> {
     let (registry_json, registry_meta, mapping_files) = load_registry_definition(registry_dir)?;
     let source_digest = compute_registry_source_digest(registry_dir)?;
@@ -439,6 +477,17 @@ pub fn diff_registries(
         removed,
         changed,
     })
+}
+
+pub(crate) fn registry_member_ids(
+    registry_dir: &Path,
+) -> Result<std::collections::BTreeSet<String>, Box<dyn Error>> {
+    let (_, _, mapping_files) = load_registry_definition(registry_dir)?;
+    Ok(mapping_files
+        .into_iter()
+        .flat_map(|file| file.entries)
+        .map(|entry| entry.canonical_id)
+        .collect())
 }
 
 fn load_registry_snapshot(registry_dir: &Path) -> Result<RegistrySnapshot, Box<dyn Error>> {

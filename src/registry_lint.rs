@@ -15,7 +15,9 @@ use crate::{
         StrategyAttestationGrade, StrategyEntryKey, StrategyEntryStatus, StrategyRegistryEntry,
         StrategySchemaShape,
     },
-    temporal::relation::{DirectedRelationFact, RelationEntityTypeRef, finalize_relation},
+    temporal::relation::{
+        CoreEntityTypeClass, DirectedRelationFact, RelationEntityTypeRef, finalize_relation,
+    },
 };
 use rusqlite::{Connection, Error as SqliteError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -57,6 +59,8 @@ pub struct RegistryLintRegistry {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lookup_snapshot_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,6 +141,7 @@ struct RawRegistryJson {
     id: Option<String>,
     version: Option<String>,
     entry_count: Option<usize>,
+    grain: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -228,6 +233,14 @@ pub fn lint(
     registry_dir: &Path,
     requested_profile: RegistryLintProfile,
 ) -> Result<RegistryLintOutput, Refusal> {
+    lint_with_siblings(registry_dir, requested_profile, None)
+}
+
+pub(crate) fn lint_with_siblings(
+    registry_dir: &Path,
+    requested_profile: RegistryLintProfile,
+    siblings: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> Result<RegistryLintOutput, Refusal> {
     if !registry_dir.is_dir() {
         return Err(Refusal::bad_registry(
             &registry_dir.display().to_string(),
@@ -241,11 +254,21 @@ pub fn lint(
     context.findings.extend(registry_findings);
 
     match profile {
-        RegistryLintProfile::Standard => lint_standard(&mut context),
+        RegistryLintProfile::Standard => lint_standard(&mut context, siblings),
         RegistryLintProfile::Org => lint_org(&mut context),
         RegistryLintProfile::Strategy => lint_strategy(&mut context),
         RegistryLintProfile::Package => lint_package(&mut context),
         RegistryLintProfile::Auto => unreachable!("auto is resolved before lint dispatch"),
+    }
+    if let Some(finding) = context
+        .findings
+        .iter()
+        .find(|finding| finding.code == "relation_registry_grain_unknown")
+    {
+        return Err(Refusal::bad_registry(
+            &registry_dir.display().to_string(),
+            &finding.message,
+        ));
     }
 
     context.findings.sort_by(|left, right| {
@@ -326,6 +349,7 @@ fn read_registry_metadata(registry_dir: &Path) -> (RegistryLintRegistry, Vec<Reg
                     id: None,
                     version: None,
                     entry_count: None,
+                    grain: None,
                     lookup_snapshot_hash: None,
                     escrow_snapshot_hash: None,
                 },
@@ -352,6 +376,7 @@ fn read_registry_metadata(registry_dir: &Path) -> (RegistryLintRegistry, Vec<Reg
                     id: None,
                     version: None,
                     entry_count: None,
+                    grain: None,
                     lookup_snapshot_hash: None,
                     escrow_snapshot_hash: None,
                 },
@@ -404,6 +429,7 @@ fn read_registry_metadata(registry_dir: &Path) -> (RegistryLintRegistry, Vec<Reg
             id: raw.id.map(|id| id.trim().to_string()),
             version: raw.version.map(|version| version.trim().to_string()),
             entry_count: raw.entry_count,
+            grain: raw.grain,
             lookup_snapshot_hash: None,
             escrow_snapshot_hash: None,
         },
@@ -426,7 +452,7 @@ fn resolve_profile(registry_dir: &Path, requested: RegistryLintProfile) -> Regis
     }
 }
 
-fn lint_standard(context: &mut LintContext) {
+fn lint_standard(context: &mut LintContext, siblings: Option<&BTreeMap<String, BTreeSet<String>>>) {
     let registry_dir = context.registry_dir.clone();
     let mapping_files = discover_top_level_json_files(&registry_dir, true, context);
     let records = load_mapping_records(context, &mapping_files, "standard mapping");
@@ -434,7 +460,7 @@ fn lint_standard(context: &mut LintContext) {
     check_duplicate_inputs(context, &records);
     check_scope_collisions(context, &records);
     check_index_status(context, &mapping_files);
-    lint_relation_sidecar(context, &records);
+    lint_relation_sidecar(context, &records, siblings);
     lint_corrections(context, &records);
     lint_successions(context, &records);
 }
@@ -575,7 +601,37 @@ fn lint_successions(context: &mut LintContext, records: &[MappingRecord]) {
     }
 }
 
-fn lint_relation_sidecar(context: &mut LintContext, records: &[MappingRecord]) {
+pub(crate) fn normalize_grain(grain: &str) -> String {
+    match grain.trim().to_ascii_lowercase().as_str() {
+        "org" | "organisation" | "firm" => "organization".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn relation_grain(entity: &RelationEntityTypeRef) -> String {
+    use CoreEntityTypeClass as Class;
+    match entity {
+        RelationEntityTypeRef::Core { class } => match class {
+            Class::Account => "account",
+            Class::Asset => "asset",
+            Class::Document => "document",
+            Class::Event => "event",
+            Class::Instrument => "instrument",
+            Class::Location => "location",
+            Class::Organization => "organization",
+            Class::Person => "person",
+            Class::Process => "process",
+        }
+        .to_owned(),
+        RelationEntityTypeRef::Extension { value, .. } => normalize_grain(value),
+    }
+}
+
+fn lint_relation_sidecar(
+    context: &mut LintContext,
+    records: &[MappingRecord],
+    siblings: Option<&BTreeMap<String, BTreeSet<String>>>,
+) {
     let path = context.registry_dir.join("relations.jsonl");
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -614,6 +670,34 @@ fn lint_relation_sidecar(context: &mut LintContext, records: &[MappingRecord]) {
             return;
         }
     };
+    if text.trim().is_empty() {
+        return;
+    }
+    let grain = context
+        .registry
+        .grain
+        .as_deref()
+        .map(normalize_grain)
+        .or_else(|| {
+            let first = records.first()?.canonical_type.trim();
+            (!first.is_empty()
+                && records
+                    .iter()
+                    .all(|entry| entry.canonical_type.trim() == first))
+            .then(|| normalize_grain(first))
+        });
+    let Some(grain) = grain.filter(|grain| !grain.is_empty()) else {
+        context.finding(
+            RegistryLintSeverity::Error,
+            "relations",
+            "relation_registry_grain_unknown",
+            "A registry with relations needs an explicit grain or a single non-empty legacy canonical_type",
+            FindingLocation::path(&path),
+            Value::Null,
+            "Set registry.json grain, then rerun canon registry lint",
+        );
+        return;
+    };
     let local_ids = records
         .iter()
         .map(|record| record.canonical_id.as_str())
@@ -641,20 +725,40 @@ fn lint_relation_sidecar(context: &mut LintContext, records: &[MappingRecord]) {
             }
         };
         for (endpoint_name, endpoint) in [("subject", &fact.subject), ("object", &fact.object)] {
-            let local_endpoint =
-                matches!(&endpoint.entity_type, RelationEntityTypeRef::Core { .. });
-            if local_endpoint && !local_ids.contains(endpoint.identity_id.as_str()) {
+            let target_grain = relation_grain(&endpoint.entity_type);
+            let detail = json!({
+                "endpoint": endpoint_name, "identity_id": endpoint.identity_id, "target_grain": target_grain
+            });
+            let local = target_grain == grain;
+            let known = if local {
+                Some(local_ids.contains(endpoint.identity_id.as_str()))
+            } else {
+                siblings
+                    .and_then(|siblings| siblings.get(&target_grain))
+                    .map(|ids| ids.contains(&endpoint.identity_id))
+            };
+            if known == Some(false) {
                 context.finding(
                     RegistryLintSeverity::Error,
                     "relations",
                     "relation_endpoint_unknown",
                     format!(
-                        "Registry relation {endpoint_name} references unknown local ID '{}'",
-                        endpoint.identity_id
+                        "Registry relation {endpoint_name} references unknown {target_grain} ID '{}'",
+                        endpoint.identity_id,
                     ),
                     FindingLocation::line(&path, line + 1),
-                    json!({"endpoint": endpoint_name, "identity_id": endpoint.identity_id}),
-                    "Commit the endpoint first, or use an extension entity type for external objects",
+                    detail,
+                    "Commit the endpoint to the registry for its grain",
+                );
+            } else if known.is_none() {
+                context.finding(
+                    RegistryLintSeverity::Info,
+                    "relations",
+                    "relation_endpoint_unresolved_external",
+                    format!("Registry relation {endpoint_name} refers to an external {target_grain} registry"),
+                    FindingLocation::line(&path, line + 1),
+                    detail,
+                    "Declare the target registry in the session registry map to validate the endpoint",
                 );
             }
         }

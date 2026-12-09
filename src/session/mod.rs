@@ -23,7 +23,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -109,6 +109,8 @@ pub struct SessionInitOutput {
     pub generation_id: String,
     pub registry_initialized: bool,
     pub registry_path_updated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_external_relations: Vec<Value>,
     pub next_command: String,
 }
 
@@ -806,6 +808,27 @@ pub fn init_registries(
         ),
     })?;
 
+    let mut sibling_ids = BTreeMap::new();
+    for (kind, config) in &map.kinds {
+        let path = absolute_path(&config.registry)?;
+        let ids = if path_exists(&path.join("registry.json")) {
+            registry::registry_member_ids(&path).map_err(|error| {
+                Refusal::bad_registry(&path.display().to_string(), &error.to_string())
+            })?
+        } else {
+            BTreeSet::new()
+        };
+        if sibling_ids
+            .insert(registry_lint::normalize_grain(kind), ids)
+            .is_some()
+        {
+            return Err(Refusal::bad_registry(
+                &map_path.display().to_string(),
+                "Multiple registries declare the same normalized grain",
+            ));
+        }
+    }
+    let mut unresolved_external_relations = Vec::new();
     let mut bindings = Vec::with_capacity(map.kinds.len());
     let mut registry_initialized = false;
     for (kind, config) in &map.kinds {
@@ -821,7 +844,21 @@ pub fn init_registries(
                     &actual_id,
                 ));
             }
-            validate_existing_registry(&registry_path)?;
+            let lint = checked_registry_lint(&registry_path, Some(&sibling_ids))?;
+            if let Some(grain) = &lint.registry.grain
+                && registry_lint::normalize_grain(grain) != registry_lint::normalize_grain(kind)
+            {
+                return Err(Refusal::bad_registry(
+                    &registry_path.display().to_string(),
+                    &format!("Registry grain '{grain}' differs from the mapped kind '{kind}'"),
+                ));
+            }
+            unresolved_external_relations.extend(
+                lint.findings
+                    .iter()
+                    .filter(|finding| finding.code == "relation_endpoint_unresolved_external")
+                    .map(|finding| json!(finding)),
+            );
             false
         } else {
             initialize_mapped_registry(&registry_path, config)?;
@@ -886,14 +923,16 @@ pub fn init_registries(
             ));
         }
         if current == &manifest {
-            return Ok(output(
+            let mut result = output(
                 "already_initialised",
                 manifest,
                 &work_dir,
                 current_generation_id(&work_dir)?,
                 false,
                 false,
-            ));
+            );
+            result.unresolved_external_relations = unresolved_external_relations;
+            return Ok(result);
         }
     }
     let registry_path_updated = current
@@ -928,14 +967,16 @@ pub fn init_registries(
     } else {
         "initialised"
     };
-    Ok(output(
+    let mut result = output(
         status,
         manifest,
         &work_dir,
         receipt.generation_id,
         registry_initialized,
         registry_path_updated,
-    ))
+    );
+    result.unresolved_external_relations = unresolved_external_relations;
+    Ok(result)
 }
 
 fn initialize_mapped_registry(
@@ -966,6 +1007,7 @@ fn initialize_mapped_registry(
     let mut registry_json = json!({
         "description": format!("Session {} registry", config.kind),
         "entry_count": 0,
+        "grain": registry_lint::normalize_grain(&config.kind),
         "id": config.registry_id,
         "updated": chrono::Utc::now().format("%Y-%m-%d").to_string(),
         "version": "0.0.0",
@@ -1571,6 +1613,10 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
                 no_lint: false,
                 expected_version: Some(request.registry.version.clone()),
                 agent_ids,
+                grain: binding
+                    .canonical_type
+                    .as_ref()
+                    .map(|_| registry_lint::normalize_grain(&binding.kind)),
             },
         )?)
     };
@@ -1832,6 +1878,13 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
         .map(|memory| write_registry_memory(registry_path, memory))
         .transpose()?
         .unwrap_or_default();
+    if written_groups.is_empty() && binding.canonical_type.is_some() {
+        registry::record_session_grain(
+            registry_path,
+            &registry_lint::normalize_grain(&binding.kind),
+            &current_registry.version_after,
+        )?;
+    }
     let new_identity = registry::registry_identity(registry_path)?;
     let mut closure_refs = Vec::new();
     for entry in &request.entries {
@@ -4396,6 +4449,7 @@ fn output(
         generation_id,
         registry_initialized,
         registry_path_updated,
+        unresolved_external_relations: Vec::new(),
         next_command,
     }
 }
@@ -4472,9 +4526,20 @@ fn validate_existing_session(
 }
 
 fn validate_existing_registry(registry: &Path) -> Result<(), Refusal> {
-    let lint = registry_lint::lint(registry, registry_lint::RegistryLintProfile::Standard)?;
+    checked_registry_lint(registry, None).map(|_| ())
+}
+
+fn checked_registry_lint(
+    registry: &Path,
+    siblings: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> Result<registry_lint::RegistryLintOutput, Refusal> {
+    let lint = registry_lint::lint_with_siblings(
+        registry,
+        registry_lint::RegistryLintProfile::Standard,
+        siblings,
+    )?;
     if lint.summary.errors == 0 {
-        return Ok(());
+        return Ok(lint);
     }
     Err(Refusal {
         code: RefusalCode::EBadRegistry,
