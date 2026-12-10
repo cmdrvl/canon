@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       macos_arm_runner:
-        description: "Hosted runner for the Apple Silicon release build"
+        description: "Hosted runner for the Apple Silicon release build (Intel cross-compiles)"
         type: choice
         default: macos-15
-        options: [macos-15, macos-26]
+        options: [macos-15, macos-26, macos-15-intel]
   push:
     branches: ["main"]
     paths: ["Cargo.toml"]
@@ -122,9 +122,12 @@ jobs:
         shell: bash
         run: |
           binary=target/aarch64-apple-darwin/release/canon
+          lipo "$binary" -verify_arch arm64
           minos=$(otool -l "$binary" | awk '$1 == "minos" { print $2 }')
           test "$minos" = "$MACOSX_DEPLOYMENT_TARGET"
-          "$binary" --version
+          if [ "$RUNNER_ARCH" = ARM64 ]; then
+            "$binary" --version
+          fi
 
       - name: Strip binary (linux)
         if: matrix.strip == 'linux'
