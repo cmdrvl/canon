@@ -230,6 +230,7 @@ fn run_command(command: &CanonCommand) -> Result<u8, Box<dyn Error>> {
             RegistrySubcommand::Diff(diff) => run_registry_diff(diff),
             RegistrySubcommand::Audit(audit) => run_registry_audit(audit),
             RegistrySubcommand::Build(build) => run_registry_build(build),
+            RegistrySubcommand::Search(search) => run_registry_search(search),
             RegistrySubcommand::Lint(lint) => run_registry_lint(lint),
             RegistrySubcommand::Providers(providers) => run_registry_providers(providers),
             RegistrySubcommand::ProviderSchema(schema) => run_registry_provider_schema(schema),
@@ -5477,6 +5478,50 @@ fn run_registry_build(build: &RegistryBuildCli) -> Result<u8, Box<dyn Error>> {
     }
 }
 
+#[allow(clippy::result_large_err)]
+fn run_registry_search(search: &cli::RegistrySearchCli) -> Result<u8, Box<dyn Error>> {
+    let result = (|| {
+        if search.provider_config.iter().any(|option| {
+            option
+                .split_once('=')
+                .is_none_or(|(key, _)| key.trim().is_empty())
+        }) {
+            return Err(refusal::create_refusal(
+                RefusalCode::EParse,
+                "Invalid --provider-config option. Expected KEY=VALUE".into(),
+                serde_json::json!({}),
+                Some("canon registry provider-schema openfigi-search".to_string()),
+            ));
+        }
+        let config = parse_provider_config(&search.provider_config)?;
+        let options = registry::SearchOptions::new(&config, search.rate_limit_ms, search.replay)
+            .map_err(|error| {
+                refusal::create_refusal(
+                    RefusalCode::EParse,
+                    error.to_string(),
+                    serde_json::json!({}),
+                    Some("canon registry provider-schema openfigi-search".to_string()),
+                )
+            })?;
+        let values = input::parse_input(&search.seed, &search.seed_column, None, None)
+            .map_err(create_input_refusal)?;
+        let mut queries = values.values.into_keys().collect::<Vec<_>>();
+        queries.sort();
+        registry::search_openfigi(&queries, &options, &search.cache, search.replay)
+            .map_err(|error| create_io_refusal(std::io::Error::other(error.to_string())))
+    })();
+    match result {
+        Ok(output) => {
+            println!("{}", serde_json::to_string(&output)?);
+            Ok(0)
+        }
+        Err(refusal) => {
+            println!("{}", serde_json::to_string(&refusal)?);
+            Ok(2)
+        }
+    }
+}
+
 fn run_registry_lint(lint: &RegistryLintCli) -> Result<u8, Box<dyn Error>> {
     let profile = match lint.profile {
         RegistryLintProfile::Standard => registry_lint::RegistryLintProfile::Standard,
@@ -5528,7 +5573,7 @@ fn run_registry_providers(providers: &RegistryProvidersCli) -> Result<u8, Box<dy
             println!("{}", serde_json::to_string(&report)?);
         }
         RegistryEmitMode::Summary => {
-            println!("registry build providers ({}):", catalog.len());
+            println!("registry providers ({}):", catalog.len());
             for entry in &catalog {
                 println!("  {} — {}", entry.id, entry.description);
                 println!("    seed columns: {}", entry.seed_columns.join(", "));
@@ -5566,7 +5611,7 @@ fn run_registry_provider_schema(schema: &RegistryProviderSchemaCli) -> Result<u8
                 .collect::<Vec<_>>();
             let output = refusal::create_refusal(
                 RefusalCode::EParse,
-                format!("Unknown registry build provider '{}'", schema.provider),
+                format!("Unknown registry provider '{}'", schema.provider),
                 serde_json::json!({
                     "provider": schema.provider,
                     "available_providers": available,

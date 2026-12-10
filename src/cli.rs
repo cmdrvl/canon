@@ -1302,9 +1302,11 @@ pub enum RegistrySubcommand {
     Audit(RegistryAuditCli),
     /// Materialize a registry from a provider and seed corpus
     Build(RegistryBuildCli),
+    /// Collect or replay OpenFIGI search candidates from a seed column
+    Search(RegistrySearchCli),
     /// Check registry health before production use
     Lint(RegistryLintCli),
-    /// List registry build providers available for materialization
+    /// List registry providers available for materialization or candidate search
     Providers(RegistryProvidersCli),
     /// Merge two canonical IDs as a reviewed registry version; the retired ID resolves to the survivor
     Correct(RegistryCorrectCli),
@@ -2449,6 +2451,33 @@ pub struct RegistryBuildCli {
     /// Accepted so `--json` works on every registry command; the output is always JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RegistrySearchCli {
+    /// Seed CSV or JSONL file containing search queries
+    #[arg(long)]
+    pub seed: PathBuf,
+
+    /// Column containing OpenFIGI query text
+    #[arg(long)]
+    pub seed_column: String,
+
+    /// Directory holding request receipts and verified response bytes
+    #[arg(long)]
+    pub cache: PathBuf,
+
+    /// Require cached responses and use no network
+    #[arg(long)]
+    pub replay: bool,
+
+    /// Override the delay between provider requests in milliseconds
+    #[arg(long)]
+    pub rate_limit_ms: Option<u64>,
+
+    /// OpenFIGI option such as currency=USD or max_pages=10
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub provider_config: Vec<String>,
 }
 
 #[derive(Debug, Clone, ValueEnum, Default)]

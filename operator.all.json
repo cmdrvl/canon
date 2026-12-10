@@ -1,7 +1,7 @@
 {
   "schema_version": "operator.v1",
   "name": "canon",
-  "tool_version": "0.20.1",
+  "tool_version": "0.21.0",
   "contract_version": "1.0.0",
   "description": "Exact identifier lookup, versioned registries and evidence sessions",
   "repository": "https://github.com/cmdrvl/canon",
@@ -39,6 +39,7 @@
       "canon geo run --plan <PLAN.json> --work-dir <DIR> [--input <NODE_ID:BINDING_ID=PATH>...] [--satisfy <REQUEST_ID=RECEIPT.json>...]",
       "canon geo replan-from-acquisition --base-plan <PLAN.json> --base-inventory <INVENTORY.json> --question <QUESTION.json> --capabilities <CAPABILITIES.json> --profile <PROFILE.json> --budget <BUDGET.json> --satisfy <REQUEST_ID=RECEIPT.json> --local-artifact <LOCAL_ARTIFACT_ID=PATH>... [--result <DIGEST_ID=PATH>...] --advancement-out <ADVANCEMENT.json>",
       "canon registry build --source <SOURCE> --seed <SEED> --seed-column <COL> --output <DIR> --version <VER> [--incremental] [--max-rows <N>] [--max-bytes <N>] [--batch-size <N>] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>] [--json]",
+      "canon registry search --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]",
       "canon registry init --registry <DIR> --registry-id <ID> --prefix <PREFIX> [--zero-pad <N>] [--description <TEXT>] [--emit json|summary | --json]",
       "canon registry export --format dbt-seed|search-index|key-crosswalk|entity-card|lookup-snapshot|link-evidence (--registry <DIR>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]",
       "canon registry next-id [PREFIX] --registry <DIR> [--zero-pad <N>] [--emit plain|json | --json]",
@@ -6010,7 +6011,7 @@
     {
       "name": "registry providers",
       "usage": "canon registry providers [--emit json|summary | --json]",
-      "description": "List registry build providers available for materialization; matches the top-level providers catalog in this manifest",
+      "description": "List providers available for registry materialization or candidate search; matches the top-level providers catalog in this manifest",
       "output_mode": "mixed",
       "output_schema": "canon_registry_providers.v0",
       "exit_codes": {
@@ -6078,7 +6079,7 @@
     {
       "name": "registry provider-schema",
       "usage": "canon registry provider-schema <PROVIDER> [--emit json|summary | --json]",
-      "description": "Show the --provider-config option schema for one registry build provider (keys, types, enum values, secret flags, env fallbacks, defaults, mutual exclusions, examples). Deterministic and offline; does not contact the provider",
+      "description": "Show the --provider-config option schema for one registry provider, including openfigi-search. Deterministic and offline",
       "output_mode": "mixed",
       "output_schema": "canon_registry_provider_schema.v0",
       "exit_codes": {
@@ -6097,7 +6098,7 @@
           "type": "string",
           "required": true,
           "position": 0,
-          "description": "Provider id to describe, such as openfigi or mock"
+          "description": "Provider id to describe, such as openfigi, openfigi-search, or mock"
         },
         {
           "name": "emit",
@@ -6149,6 +6150,55 @@
         "next_command": "canon registry build --source <SOURCE> --seed <SEED> --seed-column <COL> --output <DIR> --version <VER>",
         "refusal_exit_code": 2
       }
+    },
+    {
+      "name": "registry search",
+      "usage": "canon registry search --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]",
+      "description": "Collect OpenFIGI instrument candidate pages and SHA-256 receipts, or replay cached responses offline. Does not write registry mappings or assign FIGIs",
+      "output_mode": "json",
+      "output_schema": "canon.openfigi.search_candidates.v1",
+      "exit_codes": {
+        "0": {"meaning": "Candidate sets emitted, including explicit incomplete pagination", "domain": "positive"},
+        "2": {"meaning": "REFUSAL / invalid input, missing or invalid replay receipt, or provider failure", "domain": "error"}
+      },
+      "options": [
+        {"name": "seed", "flag": "--seed", "type": "path", "required": true, "description": "CSV or JSONL seed containing search query text"},
+        {"name": "seed_column", "flag": "--seed-column", "type": "string", "required": true, "description": "Column containing the search query"},
+        {"name": "cache", "flag": "--cache", "type": "path", "required": true, "description": "Directory holding request receipts and digest-addressed response bytes"},
+        {"name": "replay", "flag": "--replay", "type": "boolean", "default": false, "description": "Require cached response receipts and do not contact the provider"},
+        {"name": "rate_limit_ms", "flag": "--rate-limit-ms", "type": "integer", "description": "Override the live delay between requests in milliseconds"},
+        {"name": "provider_config", "flag": "--provider-config", "type": "string", "description": "Repeatable OpenFIGI search option. Discover keys with canon registry provider-schema openfigi-search"}
+      ],
+      "status": "implemented",
+      "read_only": false,
+      "safety": {
+        "owned_temp_fixtures_only": true,
+        "notes": "Live capture writes explicitly scoped cache files; replay is offline and read-only",
+        "mutation_class": "CacheOnly",
+        "network_class": "ExplicitExternalProvider",
+        "concurrency_class": "CacheRaceSafe",
+        "platform_classes": ["PortablePathUtf8", "SameFilesystemAtomicReplace", "SameFilesystemAtomicNoClobber"],
+        "declaration_command": "registry search"
+      },
+      "side_effects": {
+        "reads_stdin": true,
+        "reads_input_files": true,
+        "reads_registry_files": false,
+        "reads_strategy_files": false,
+        "loads_sqlite": false,
+        "appends_witness_ledger": false,
+        "creates_witness_directory": false,
+        "writes_migration_logs": false,
+        "writes_deprecation_notices": false,
+        "writes_registry_files": false,
+        "writes_mapping_sidecars": false,
+        "writes_work_dir": true,
+        "writes_project_files": false,
+        "writes_output_files": true,
+        "uses_network": true
+      },
+      "next_command": "canon registry provider-schema openfigi-search",
+      "recovery": {"next_command": "canon registry provider-schema openfigi-search", "refusal_exit_code": 2}
     },
     {
       "name": "registry diff",
@@ -10683,6 +10733,12 @@
         "isin",
         "sedol"
       ]
+    },
+    {
+      "id": "openfigi-search",
+      "name": "OpenFIGI Search",
+      "description": "Collect and replay instrument candidates with canon registry search; produces no mappings",
+      "seed_columns": ["query"]
     }
   ],
   "exit_codes": {

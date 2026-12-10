@@ -7,6 +7,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod search;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryMaterializedEntry {
     pub input: String,
@@ -170,21 +172,22 @@ pub fn available_sources() -> Vec<&'static str> {
 pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
     available_sources()
         .into_iter()
-        .filter_map(provider_for_source)
-        .map(|provider| {
-            let schema = provider.schema();
-            ProviderCatalogEntry {
-                id: schema.id,
-                name: schema.name,
-                description: schema.description,
-                seed_columns: schema.seed_columns,
-            }
+        .chain(["openfigi-search"])
+        .filter_map(provider_schema)
+        .map(|schema| ProviderCatalogEntry {
+            id: schema.id,
+            name: schema.name,
+            description: schema.description,
+            seed_columns: schema.seed_columns,
         })
         .collect()
 }
 
 /// The full option schema for one provider id, or `None` if unknown.
 pub fn provider_schema(source: &str) -> Option<ProviderSchema> {
+    if source == "openfigi-search" {
+        return Some(search::schema());
+    }
     provider_for_source(source).map(|provider| provider.schema())
 }
 
@@ -968,17 +971,38 @@ fn execute_openfigi_request(
     jobs: &[OpenFigiMappingJob<'_>],
     rate_limit: Option<RateLimit>,
 ) -> Result<(Vec<OpenFigiResponseItem>, usize), Box<dyn Error>> {
-    let agent = ureq::AgentBuilder::new()
+    let (response, calls) = send_openfigi_request(
+        &openfigi_agent_builder().build(),
+        base_url,
+        auth_header_value,
+        &serde_json::to_value(jobs)?,
+        rate_limit,
+    )
+    .map_err(|error| -> Box<dyn Error> {
+        if let ureq::Error::Status(status, response) = *error {
+            let body = response.into_string().unwrap_or_default();
+            return format!("OpenFIGI request failed with status {status}: {body}").into();
+        }
+        error
+    })?;
+    Ok((response.into_json()?, calls))
+}
+
+fn openfigi_agent_builder() -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(30))
         .timeout_write(Duration::from_secs(30))
-        .build();
-    let body = serde_json::to_value(jobs)?;
-    let mut api_calls = 0usize;
+}
 
-    for attempt in 0..3 {
-        api_calls += 1;
-
+fn send_openfigi_request(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth_header_value: Option<&str>,
+    body: &serde_json::Value,
+    rate_limit: Option<RateLimit>,
+) -> Result<(ureq::Response, usize), Box<ureq::Error>> {
+    let send = || -> Result<ureq::Response, Box<ureq::Error>> {
         let mut request = agent
             .post(base_url)
             .set("Content-Type", "application/json")
@@ -986,40 +1010,28 @@ fn execute_openfigi_request(
         if let Some(auth_header_value) = auth_header_value {
             request = request.set("X-OPENFIGI-APIKEY", auth_header_value);
         }
+        request.send_json(body).map_err(Box::new)
+    };
 
-        match request.send_json(body.clone()) {
-            Ok(response) => {
-                let payload = response.into_json::<Vec<OpenFigiResponseItem>>()?;
-                return Ok((payload, api_calls));
+    for attempt in 0..2 {
+        match send() {
+            Ok(response) => return Ok((response, attempt + 1)),
+            Err(error) => {
+                let delay = match error.as_ref() {
+                    ureq::Error::Status(status, response)
+                        if OPENFIGI_RETRY_STATUSES.contains(status) =>
+                    {
+                        openfigi_retry_delay_ms(response, attempt, rate_limit)
+                    }
+                    ureq::Error::Transport(_) => rate_limit.map_or(250, |limit| limit.delay_ms),
+                    _ => return Err(error),
+                };
+                thread::sleep(Duration::from_millis(delay));
             }
-            Err(ureq::Error::Status(status, response))
-                if OPENFIGI_RETRY_STATUSES.contains(&status) && attempt < 2 =>
-            {
-                thread::sleep(Duration::from_millis(openfigi_retry_delay_ms(
-                    &response, attempt, rate_limit,
-                )));
-            }
-            Err(ureq::Error::Status(status, response)) => {
-                let response_body = response.into_string().unwrap_or_default();
-                return Err(format!(
-                    "OpenFIGI request failed with status {}: {}",
-                    status, response_body
-                )
-                .into());
-            }
-            Err(error) if attempt < 2 => {
-                thread::sleep(Duration::from_millis(
-                    rate_limit.map(|limit| limit.delay_ms).unwrap_or(250),
-                ));
-                if attempt == 2 {
-                    return Err(error.into());
-                }
-            }
-            Err(error) => return Err(error.into()),
         }
     }
 
-    Err("OpenFIGI request retries exhausted".into())
+    send().map(|response| (response, 3))
 }
 
 fn openfigi_retry_delay_ms(

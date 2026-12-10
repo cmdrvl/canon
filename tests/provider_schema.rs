@@ -6,8 +6,8 @@
 //! api.openfigi.com: the schema/catalog surfaces are deterministic and offline.
 
 use assert_cmd::Command;
-use serde_json::Value;
-use std::collections::BTreeSet;
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, fs, thread, time::Duration};
 
 /// The compiled operator manifest, the same bytes `canon --describe` emits.
 const OPERATOR_JSON: &str = include_str!("../operator.json");
@@ -35,6 +35,148 @@ fn registry_providers_lists_implemented_providers() {
         .collect();
     assert!(ids.contains(&"mock"));
     assert!(ids.contains(&"openfigi"));
+    assert!(ids.contains(&"openfigi-search"));
+}
+
+#[test]
+fn search_schema_lists_filters_and_capture_options() {
+    let (code, schema) = run_json(&["registry", "provider-schema", "openfigi-search"]);
+    assert_eq!(code, 0);
+    assert_eq!(schema["id"], "openfigi-search");
+    assert!(schema.get("id_types").is_none());
+    let options = schema["options"].as_array().unwrap();
+    for key in [
+        "marketSecDes",
+        "currency",
+        "securityType",
+        "securityType2",
+        "coupon",
+        "maturity",
+        "stateCode",
+    ] {
+        assert!(options.iter().any(|option| option["key"] == key), "{key}");
+    }
+    let page_limit = options
+        .iter()
+        .find(|option| option["key"] == "max_pages")
+        .unwrap();
+    assert_eq!(page_limit["default"], "10");
+}
+
+#[test]
+fn openfigi_search_captures_pages_replays_and_marks_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = dir.path().join("seed.csv");
+    fs::write(&seed, "name\nOCP CLO 2024-37\nOCP CLO 2024-37\n").unwrap();
+    let first = r#"{"data":[{"figi":"BBG01OPEN001","securityType":"CF","securityType2":"LL"}],"next":"opaque-page-two"}"#;
+    let second = r#"{"data":[{"figi":"BBG01OPEN002","securityType":"CF","securityType2":"LL"}]}"#;
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("base_url=http://{}/v3/search", server.server_addr());
+    let served = thread::spawn(move || {
+        let steps = [
+            (None, 429, ""),
+            (None, 200, first),
+            (Some("opaque-page-two"), 200, second),
+            (None, 200, first),
+        ];
+        for (cursor, status, body) in steps {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.method(), &tiny_http::Method::Post);
+            assert_eq!(request.url(), "/v3/search");
+            let auth = request
+                .headers()
+                .iter()
+                .find(|header| header.field.equiv("X-OPENFIGI-APIKEY"))
+                .unwrap();
+            assert_eq!(auth.value.as_str(), "twin-only-credential");
+            let mut buffer = String::new();
+            request.as_reader().read_to_string(&mut buffer).unwrap();
+            let actual: Value = serde_json::from_str(&buffer).unwrap();
+            let mut expected =
+                json!({"query":"OCP CLO 2024-37","marketSecDes":"Mtge","currency":"USD"});
+            if let Some(cursor) = cursor {
+                expected["start"] = json!(cursor);
+            }
+            assert_eq!(actual, expected);
+            request
+                .respond(
+                    tiny_http::Response::from_string(body)
+                        .with_status_code(tiny_http::StatusCode(status))
+                        .with_header(tiny_http::Header::from_bytes("Retry-After", "0").unwrap()),
+                )
+                .unwrap();
+        }
+    });
+    let run = |root: &std::path::Path, pages: &str, replay: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_canon"));
+        command
+            .args(["registry", "search", "--seed"])
+            .arg(&seed)
+            .args(["--seed-column", "name", "--cache"])
+            .arg(root)
+            .args([
+                "--rate-limit-ms",
+                "1",
+                "--provider-config",
+                &endpoint,
+                "--provider-config",
+                "marketSecDes=Mtge",
+                "--provider-config",
+                "currency=USD",
+                "--provider-config",
+                pages,
+            ]);
+        if replay {
+            command.arg("--replay").env_remove("OPENFIGI_API_KEY");
+        } else {
+            command.env("OPENFIGI_API_KEY", "twin-only-credential");
+        }
+        command.output().unwrap()
+    };
+    let cache = dir.path().join("complete");
+    let capture = run(&cache, "max_pages=2", false);
+    assert!(capture.status.success(), "{capture:?}");
+    let output: Value = serde_json::from_slice(&capture.stdout).unwrap();
+    assert_eq!(output["candidate_sets"].as_array().unwrap().len(), 1);
+    let set = &output["candidate_sets"][0];
+    assert_eq!(set["status"], "complete");
+    assert_eq!(set["truncated"], false);
+    assert_eq!(set["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(set["candidates"][1]["record"]["figi"], "BBG01OPEN002");
+    let digest = canon::distribution::cache::sha256_digest(first.as_bytes());
+    assert_eq!(set["page_receipts"][0]["response_sha256"], digest);
+    assert_eq!(set["page_receipts"][1]["start"], "opaque-page-two");
+    let raw_path = cache.join("oci/blobs/sha256").join(&digest[7..]);
+    assert_eq!(fs::read(&raw_path).unwrap(), first.as_bytes());
+    let receipt = fs::read_to_string(cache.join("openfigi-search").join(format!(
+        "{}.json",
+        &set["request_sha256"].as_str().unwrap()[7..]
+    )))
+    .unwrap();
+    assert!(!receipt.contains("twin-only-credential"));
+    let limited = run(&cache, "max_pages=1", false);
+    assert!(limited.status.success(), "{limited:?}");
+    let limited: Value = serde_json::from_slice(&limited.stdout).unwrap();
+    let limited = &limited["candidate_sets"][0];
+    assert_eq!(limited["status"], "incomplete_pagination");
+    assert_eq!(limited["truncated"], true);
+    assert_eq!(limited["candidates"].as_array().unwrap().len(), 1);
+    served.join().unwrap();
+    let replay = run(&cache, "max_pages=2", true);
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(replay.stdout, capture.stdout);
+
+    fs::write(raw_path, b"corrupt response").unwrap();
+    let corrupt = run(&cache, "max_pages=2", true);
+    assert_eq!(corrupt.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&corrupt.stdout).contains("digest"));
+    let missing = run(&dir.path().join("missing"), "max_pages=2", true);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("No OpenFIGI search receipt"));
+    assert!(!dir.path().join("missing").exists());
 }
 
 #[test]

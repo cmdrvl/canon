@@ -265,6 +265,22 @@ pub const COMMAND_SAFETY_DECLARATIONS: &[CommandSafetyDeclaration] = &[
         notes: "provider schema is generated locally and must not contact providers",
     },
     CommandSafetyDeclaration {
+        command: "registry search",
+        operator_contract_name: Some("registry search"),
+        usage: "canon registry search --seed <SEED> --seed-column <COL> --cache <DIR>",
+        read_only: false,
+        mutation: MutationClass::CacheOnly,
+        network: NetworkClass::ExplicitExternalProvider,
+        concurrency: ConcurrencyClass::CacheRaceSafe,
+        platforms: &[
+            PlatformClass::PortablePathUtf8,
+            PlatformClass::SameFilesystemAtomicReplace,
+            PlatformClass::SameFilesystemAtomicNoClobber,
+        ],
+        owned_temp_fixtures_only: true,
+        notes: "live capture writes only the declared cache; replay has no network or writes",
+    },
+    CommandSafetyDeclaration {
         command: "registry export",
         operator_contract_name: Some("registry export"),
         usage: "canon registry export --format dbt-seed --registry <DIR> --out <PATH>",
