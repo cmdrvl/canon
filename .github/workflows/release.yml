@@ -2,6 +2,12 @@ name: Release Build Matrix
 
 on:
   workflow_dispatch:
+    inputs:
+      macos_arm_runner:
+        description: "Hosted runner for the Apple Silicon release build"
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
   push:
     branches: ["main"]
     paths: ["Cargo.toml"]
@@ -43,7 +49,7 @@ jobs:
             strip: macos
             use_cross: false
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: ${{ inputs.macos_arm_runner || 'macos-15' }}
             archive_ext: tar.gz
             bin: canon
             strip: macos
@@ -103,9 +109,22 @@ jobs:
         if: matrix.use_cross
         run: cross build --release --locked --all-features --target ${{ matrix.target }}
 
+      - name: Set Apple Silicon deployment target
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+
       - name: Build (cargo)
         if: matrix.use_cross == false
         run: cargo build --release --locked --all-features --target ${{ matrix.target }}
+
+      - name: Check Apple Silicon deployment target
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          binary=target/aarch64-apple-darwin/release/canon
+          minos=$(otool -l "$binary" | awk '$1 == "minos" { print $2 }')
+          test "$minos" = "$MACOSX_DEPLOYMENT_TARGET"
+          "$binary" --version
 
       - name: Strip binary (linux)
         if: matrix.strip == 'linux'
