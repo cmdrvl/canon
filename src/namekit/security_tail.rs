@@ -11,6 +11,12 @@ pub const NAMEKIT_SECURITY_TAIL_VERSION: &str = "canon_namekit_security_tail.v0"
 
 const FOOTNOTE_MARKS: &[char] = &['#', '^', '~', '*', '†', '‡', '§'];
 const SUPERSCRIPT_DIGITS: &[char] = &['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+const SUPERSCRIPT_LETTERS: &[char] = &[
+    'ᵃ', 'ᵇ', 'ᶜ', 'ᵈ', 'ᵉ', 'ᶠ', 'ᵍ', 'ʰ', 'ⁱ', 'ʲ', 'ᵏ', 'ˡ', 'ᵐ', 'ⁿ', 'ᵒ', 'ᵖ', 'ʳ', 'ˢ', 'ᵗ',
+    'ᵘ', 'ᵛ', 'ʷ', 'ˣ', 'ʸ', 'ᶻ',
+];
+/// ASCII parentheses and the superscript pair U+207D/U+207E.
+const PARENTHESES: &[(char, char)] = &[('(', ')'), ('⁽', '⁾')];
 
 /// The result of one listed, lossy name transform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -33,7 +39,7 @@ impl StripNormalization {
 }
 
 /// Remove terminal source footnote marks, including numeric/lowercase letter
-/// markers in parentheses and Unicode superscript digits.
+/// markers in ASCII or superscript parentheses and Unicode superscript digits.
 pub fn strip_footnote_marks(input: &str) -> StripNormalization {
     let mut end = input.len();
     let mut changed = false;
@@ -58,16 +64,10 @@ pub fn strip_footnote_marks(input: &str) -> StripNormalization {
             continue;
         }
 
-        if input[..end].ends_with(')') {
-            let Some(open) = input[..end].rfind('(') else {
-                break;
-            };
-            let content = &input[open + 1..end - 1];
-            if is_parenthesized_footnote(content) {
-                end = open;
-                changed = true;
-                continue;
-            }
+        if let Some(open) = parenthesized_footnote_start(&input[..end]) {
+            end = open;
+            changed = true;
+            continue;
         }
         break;
     }
@@ -83,6 +83,15 @@ pub fn strip_footnote_marks(input: &str) -> StripNormalization {
     }
 }
 
+/// Byte offset of a terminal parenthesized footnote marker, if `input` ends in one.
+fn parenthesized_footnote_start(input: &str) -> Option<usize> {
+    PARENTHESES.iter().find_map(|&(open, close)| {
+        let body = input.strip_suffix(close)?;
+        let start = body.rfind(open)?;
+        is_parenthesized_footnote(&body[start + open.len_utf8()..]).then_some(start)
+    })
+}
+
 fn is_parenthesized_footnote(content: &str) -> bool {
     let trimmed = content.trim();
     !trimmed.is_empty()
@@ -91,6 +100,8 @@ fn is_parenthesized_footnote(content: &str) -> bool {
                 || character.is_ascii_lowercase()
                 || character.is_ascii_whitespace()
                 || matches!(character, ',' | ';')
+                || SUPERSCRIPT_DIGITS.contains(&character)
+                || SUPERSCRIPT_LETTERS.contains(&character)
         })
 }
 
@@ -212,6 +223,13 @@ mod tests {
             ("ACP Avenu Midco LLC (a)(b)", "ACP Avenu Midco LLC"),
             ("Acme Holdings LLC#^~", "Acme Holdings LLC"),
             ("Acme Holdings LLC¹²", "Acme Holdings LLC"),
+            ("Databricks Inc⁽⁷⁾⁽⁸⁾⁽¹²⁾", "Databricks Inc"),
+            ("Acme Holdings LLC ⁽ᵃ⁾", "Acme Holdings LLC"),
+            ("Acme Holdings LLC⁽⁶⁾(7)", "Acme Holdings LLC"),
+            (
+                "CP Atlas Buyer Inc (American Bath)⁽⁸⁾",
+                "CP Atlas Buyer Inc (American Bath)",
+            ),
         ] {
             let result = strip_footnote_marks(raw);
             assert_eq!(result.normalized, expected, "{raw}");
@@ -224,6 +242,8 @@ mod tests {
             "Acme (Delaware) Inc",
             "Acme (f/k/a Old Name) Inc",
             "Series 2021-1 Trust",
+            "Acme ⁽USA⁾",
+            "Acme Inc⁾",
         ] {
             assert_eq!(strip_footnote_marks(raw).normalized, raw, "{raw}");
         }

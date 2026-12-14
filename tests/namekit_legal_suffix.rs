@@ -241,6 +241,38 @@ fn tenant_label_keeps_name_bearing_company_before_an_explicit_legal_form() {
     assert_eq!(standalone.stripped_terms, ["co"]);
 }
 
+#[test]
+fn stacked_co_and_company_share_a_basename_before_inc_or_llc() {
+    for profile in [
+        LegalSuffixProfile::CmbsTenantLabel,
+        LegalSuffixProfile::RegabFirmIdentity,
+    ] {
+        for (abbreviated, spelled, basename) in [
+            (
+                "Sam Holding Co, Inc.",
+                "SAM Holding Company, Inc.",
+                "sam holding",
+            ),
+            (
+                "The North Highland Co, LLC",
+                "The North Highland Company LLC",
+                "the north highland",
+            ),
+        ] {
+            assert_eq!(
+                analyze_legal_suffixes(abbreviated, profile).basename,
+                basename,
+                "{abbreviated}"
+            );
+            assert_eq!(
+                analyze_legal_suffixes(spelled, profile).basename,
+                basename,
+                "{spelled}"
+            );
+        }
+    }
+}
+
 fn jsonl_cases(input: &str) -> impl Iterator<Item = Value> + '_ {
     input
         .lines()

@@ -581,7 +581,7 @@ pub fn legal_suffix_entries() -> &'static [LegalSuffixEntry] {
 pub fn analyze_legal_suffixes(input: &str, profile: LegalSuffixProfile) -> LegalSuffixAnalysis {
     let mut tokens = normalize_tokens(input);
     let original_tokens = tokens.clone();
-    let mut stripped_terms = Vec::new();
+    let mut stripped_terms = Vec::<String>::new();
     let mut preserved_terms = Vec::new();
     let mut reasons = Vec::new();
 
@@ -591,8 +591,13 @@ pub fn analyze_legal_suffixes(input: &str, profile: LegalSuffixProfile) -> Legal
         // A full "Company" token can be part of the name before a more
         // specific legal form (for example, "Acme Company ULC"). Keep that
         // name-bearing token when repeated stripping has already removed the
-        // explicit trailing form.
-        if !stripped_terms.is_empty() && entry.term == "Company" {
+        // explicit trailing form. Before "Inc" or "LLC" it is stripped like
+        // "Co", so "Acme Co, Inc." and "Acme Company, Inc." share a basename.
+        if entry.term == "Company"
+            && stripped_terms
+                .last()
+                .is_some_and(|form| !matches!(form.as_str(), "inc" | "llc"))
+        {
             break;
         }
 
