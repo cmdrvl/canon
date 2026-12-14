@@ -759,6 +759,7 @@ mod tests {
             scoped_aliases: Vec::new(),
             units: Vec::new(),
             shared_names: Vec::new(),
+            ambiguous_keys: Vec::new(),
         }
     }
 

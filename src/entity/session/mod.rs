@@ -50,8 +50,10 @@ use std::{
 pub mod party;
 pub mod place;
 pub mod rules;
+mod settle;
 mod status;
 use rules::{SessionRules, TIER_A_TYPES, TIER_B_TYPES, parse_rules};
+pub use settle::SessionSolveAmbiguousKey;
 pub use status::{
     SESSION_STATUS_VERSION, SessionStatusOutput, SessionStatusRequest, session_status,
 };
@@ -239,6 +241,10 @@ pub struct SessionSolveArtifact {
     /// entity per key (`standalone.split_shared_names`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_names: Vec<session::SessionSharedName>,
+    /// Authoritative key values a reviewed `distinct` showed two entities to
+    /// share. None of them resolves to either entity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_keys: Vec<SessionSolveAmbiguousKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -413,6 +419,9 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
     let mut stripped_names = StrippedNames::new();
     let mut registry_cannot_link_facts = Vec::new();
     let mut registry_pending_clusters = Vec::new();
+    let mut held_keys = BTreeSet::new();
+    // Values an earlier session's review left ambiguous.
+    let mut ambiguities = settle::Ambiguities::new();
     for registry_binding in &manifest.registries {
         let scoped_observations = observations
             .iter()
@@ -432,6 +441,33 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         incumbent_keys.extend(registry_info.incumbent_keys);
         endpoints.extend(registry_info.endpoints);
         role_incumbents.extend(registry_info.role_incumbents);
+        held_keys.extend(
+            registry_info
+                .held_keys
+                .into_iter()
+                .map(|(namespace, value)| (registry_binding.kind.clone(), namespace, value)),
+        );
+        for fact in &registry_info.cannot_link_facts {
+            for key in &fact.ambiguous_keys {
+                let Some((namespace, value)) = key.split_once(':') else {
+                    continue;
+                };
+                let held = ambiguities
+                    .entry((
+                        registry_binding.kind.clone(),
+                        namespace.to_string(),
+                        value.to_string(),
+                    ))
+                    .or_default();
+                held.surfaces.extend(
+                    [&fact.left_key, &fact.right_key]
+                        .iter()
+                        .filter_map(|key| key.strip_prefix("surface:"))
+                        .map(str::to_string),
+                );
+                held.decided_by.extend(fact.decided_by.iter().cloned());
+            }
+        }
         registry_cannot_link_facts.extend(registry_info.cannot_link_facts);
         registry_pending_clusters.extend(registry_info.pending_clusters);
         related_pairs.extend(read_related_registry_pairs(
@@ -457,11 +493,28 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
             observation
         })
         .collect::<Vec<_>>();
+    // An ambiguous value is not identity evidence: it is taken off the rows
+    // before anything can join, mint or be written by it.
+    let mut observations = observations;
+    let mut observed_ambiguous = BTreeSet::new();
+    if !ambiguities.is_empty() {
+        for observation in &mut observations {
+            let entity_type = observation.entity_type.clone();
+            observation.keys.retain(|namespace, value| {
+                let key = (entity_type.clone(), namespace.clone(), value.clone());
+                let ambiguous = ambiguities.contains_key(&key);
+                if ambiguous {
+                    observed_ambiguous.insert(key);
+                }
+                !ambiguous
+            });
+        }
+        ambiguities.retain(|key, _| observed_ambiguous.contains(key));
+    }
     // standalone.split_shared_names: one spelling carried by rows with different
     // values of an authoritative single-valued key is one node per value. The
     // keys decide; nothing is inferred from the name. Rows without the key stay
     // on the plain node.
-    let mut observations = observations;
     let mut shared_name_facts: Vec<(String, String, String, BTreeSet<String>)> = Vec::new();
     if rules.split_shared_names {
         let namespaces = rules
@@ -508,11 +561,12 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
             }
         }
     }
-    let (nodes, observations_by_id) =
+    let (mut nodes, observations_by_id) =
         build_nodes(observations, incumbents, incumbent_keys, endpoints.clone());
     let mut derived_evidence = Vec::new();
     let mut edge_facts = BTreeMap::new();
     let mut same_node_distinct = BTreeSet::new();
+    let mut reviews = settle::Reviews::default();
 
     derive_same_key_edges(
         &observations_by_id,
@@ -689,6 +743,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
             }
             continue;
         }
+        reviews.record(&record, &left_node, &right_node);
         let (left, right) = ordered_pair(&left_node, &right_node);
         let facts = edge_facts
             .entry((left.clone(), right.clone()))
@@ -834,9 +889,76 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         })
         .flat_map(|facts| [facts.left.clone(), facts.right.clone()])
         .collect::<BTreeSet<_>>();
+    // A component a review settles is evaluated as its sides.
+    let mut components = Vec::new();
+    // Node pairs a review put on different sides.
+    let mut separated_pairs = BTreeSet::new();
+    let mut split_nodes = BTreeSet::new();
     for component in constraint_report.components {
         let mut member_keys = component.surface_ids.clone();
         member_keys.sort();
+        let violated = !component.hard_cannot_link_violations.is_empty();
+        let settlement = (member_keys.len() <= rules.max_cluster_surfaces)
+            .then(|| {
+                settle::settle(
+                    &member_keys,
+                    &nodes,
+                    &reviews,
+                    &edge_facts,
+                    &same_node_distinct,
+                    |namespace| rules.is_authoritative_key(namespace),
+                    &held_keys,
+                )
+            })
+            .flatten();
+        match settlement {
+            Some(settle::Settlement::Split {
+                sides,
+                ambiguities: found,
+            }) => {
+                for (index, side) in sides.iter().enumerate() {
+                    for other in &sides[index + 1..] {
+                        for left in side {
+                            for right in other {
+                                separated_pairs.insert(ordered_pair(left, right));
+                            }
+                        }
+                    }
+                }
+                for (key, facts) in found {
+                    let held = ambiguities.entry(key).or_default();
+                    held.surfaces.extend(facts.surfaces);
+                    held.decided_by.extend(facts.decided_by);
+                    held.evidence_ids.extend(facts.evidence_ids);
+                }
+                split_nodes.extend(member_keys);
+                components.extend(sides.into_iter().map(|side| (side, false, false, true)));
+            }
+            Some(settle::Settlement::HeldByRegistry) => {
+                components.push((member_keys, violated, true, false));
+            }
+            None => components.push((member_keys, violated, false, false)),
+        }
+    }
+    for node_key in &split_nodes {
+        let Some(node) = nodes.get_mut(node_key) else {
+            continue;
+        };
+        let entity_type = node_entity_type(node_key);
+        for keys in [&mut node.keys, &mut node.observed_keys] {
+            for (namespace, values) in keys.iter_mut() {
+                values.retain(|value| {
+                    !ambiguities.contains_key(&(
+                        entity_type.clone(),
+                        namespace.clone(),
+                        value.clone(),
+                    ))
+                });
+            }
+            keys.retain(|_, values| !values.is_empty());
+        }
+    }
+    for (member_keys, violated, held_by_registry, split) in components {
         let cluster_id = cluster_id(&member_keys);
         let member_nodes = member_keys
             .iter()
@@ -884,7 +1006,10 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         let distinct_conflict = same_node_distinct
             .iter()
             .any(|key| member_keys.contains(key))
-            || !component.hard_cannot_link_violations.is_empty();
+            || violated;
+        if held_by_registry {
+            conflict_reasons.push("shared_key_in_registry".to_string());
+        }
         // The contradiction reason stays `distinct`; the place veto kinds that
         // fired inside the component are named beside it.
         if distinct_conflict {
@@ -971,6 +1096,9 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
                 None,
                 "incumbent_without_positive_evidence".to_string(),
             )
+        } else if split {
+            // The only key this side had is the one it shares.
+            ("standalone", None, "shared_key_ambiguous".to_string())
         } else {
             ("standalone", None, "no_positive_evidence".to_string())
         };
@@ -1081,6 +1209,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         // evidence in this session, is reported once as a contradiction. It is
         // not also a review pair: more supporting evidence cannot settle it.
         if registry_cannot_link_pairs.contains(&(facts.left.clone(), facts.right.clone()))
+            || separated_pairs.contains(&(facts.left.clone(), facts.right.clone()))
             || has_positive_distinct(facts)
         {
             suppressed_by_cannot_link += 1;
@@ -1280,6 +1409,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         scoped_aliases,
         units,
         shared_names,
+        ambiguous_keys: settle::ambiguous_key_rows(ambiguities),
     };
     // The artifact is complete: release the working graph before serializing and
     // publishing it.
@@ -1777,12 +1907,36 @@ fn build_registry_memory_write(
         if !targets_match_kind(left_id, right_id, observation_values, entity_kind) {
             continue;
         }
-        let left_key = memory_key_for_target(left_id, observation_values);
-        let right_key = memory_key_for_target(right_id, observation_values);
+        // An ambiguous value cannot name either side of a cannot-link.
+        let ambiguous = ambiguous_values(artifact, entity_kind);
+        let left_key = memory_key_for_target(left_id, observation_values, &ambiguous);
+        let right_key = memory_key_for_target(right_id, observation_values, &ambiguous);
         if left_key == right_key {
             continue;
         }
         let (left_key, right_key) = ordered_pair(&left_key, &right_key);
+        // A reviewed decision on a pair that shares an ambiguous value records
+        // the value and who decided, so later sessions keep it unused.
+        let mut shared = Vec::new();
+        let mut decided_by = Vec::new();
+        if record.authority_basis
+            == Some(crate::entity::evidence_ir::EvidenceAuthorityBasis::ReviewedConstraint)
+        {
+            let left_values = target_key_values(left_id, observation_values);
+            let right_values = target_key_values(right_id, observation_values);
+            shared = left_values
+                .intersection(&right_values)
+                .filter(|key| ambiguous.contains(*key))
+                .cloned()
+                .collect();
+            if !shared.is_empty() {
+                decided_by.push(settle::decided_by(record));
+            }
+        }
+        if let Some(fact) = cannot_link.get_mut(&(left_key.clone(), right_key.clone())) {
+            merge_sorted(&mut fact.ambiguous_keys, &shared);
+            merge_sorted(&mut fact.decided_by, &decided_by);
+        }
         if let std::collections::btree_map::Entry::Vacant(slot) =
             cannot_link.entry((left_key.clone(), right_key.clone()))
         {
@@ -1818,6 +1972,8 @@ fn build_registry_memory_write(
                 reason: record.reason_code.clone(),
                 outcome_ref: Some(closure.outcome_ref.clone()),
                 closure_hash: Some(closure.closure_hash.clone()),
+                ambiguous_keys: shared,
+                decided_by,
             });
             closures.push(session::SessionCommitClosure {
                 outcome_ref: closure.outcome_ref,
@@ -1924,6 +2080,18 @@ fn build_registry_memory_write(
             )?;
         }
     }
+    // A pair a review split is decided: no parked question outlives it.
+    for ambiguous in artifact
+        .ambiguous_keys
+        .iter()
+        .filter(|ambiguous| ambiguous.entity_type == entity_kind)
+    {
+        clear_pending_for_surfaces(
+            &mut pending_clear,
+            registry_path,
+            ambiguous.surfaces.clone(),
+        )?;
+    }
     for relation in &artifact.relations {
         clear_pending_for_surfaces(
             &mut pending_clear,
@@ -1980,6 +2148,7 @@ fn surfaces_match_kind<'a>(
 fn memory_key_for_target(
     target: &str,
     observation_values: &BTreeMap<String, Vec<Value>>,
+    ambiguous: &BTreeSet<String>,
 ) -> String {
     if target.starts_with("registry:") {
         return target.to_string();
@@ -1991,8 +2160,30 @@ fn memory_key_for_target(
     else {
         return target.to_string();
     };
-    let mut keys = value
-        .get("keys")
+    target_key_values(target, observation_values)
+        .into_iter()
+        .find(|key| !ambiguous.contains(key))
+        .unwrap_or_else(|| {
+            format!(
+                "surface:{}",
+                value
+                    .get("surface")
+                    .and_then(Value::as_str)
+                    .unwrap_or(target)
+            )
+        })
+}
+
+/// `namespace:value` of every key an observation carries.
+fn target_key_values(
+    target: &str,
+    observation_values: &BTreeMap<String, Vec<Value>>,
+) -> BTreeSet<String> {
+    observation_values
+        .values()
+        .flatten()
+        .find(|value| value.get("obs_id").and_then(Value::as_str) == Some(target))
+        .and_then(|value| value.get("keys"))
         .and_then(Value::as_object)
         .into_iter()
         .flat_map(|object| object.iter())
@@ -2002,17 +2193,23 @@ fn memory_key_for_target(
                 .and_then(|value| canonical_key_value(namespace, value))
                 .map(|value| format!("{}:{value}", canonical_key_namespace(namespace)))
         })
-        .collect::<Vec<_>>();
-    keys.sort();
-    keys.into_iter().next().unwrap_or_else(|| {
-        format!(
-            "surface:{}",
-            value
-                .get("surface")
-                .and_then(Value::as_str)
-                .unwrap_or(target)
-        )
-    })
+        .collect()
+}
+
+/// `namespace:value` of the values ambiguous for one entity kind.
+fn ambiguous_values(artifact: &SessionSolveArtifact, entity_kind: &str) -> BTreeSet<String> {
+    artifact
+        .ambiguous_keys
+        .iter()
+        .filter(|ambiguous| ambiguous.entity_type == entity_kind)
+        .map(|ambiguous| format!("{}:{}", ambiguous.namespace, ambiguous.value))
+        .collect()
+}
+
+fn merge_sorted(into: &mut Vec<String>, more: &[String]) {
+    into.extend_from_slice(more);
+    into.sort();
+    into.dedup();
 }
 
 fn target_surfaces(
@@ -2152,6 +2349,19 @@ fn build_commit_plan(
     clusters.sort_by(|left, right| left.cluster_id.cmp(&right.cluster_id));
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
+    // Commit is where an ambiguous value is kept out of the registry: it is
+    // written neither as a key alias nor as a spelling, so no exact lookup
+    // answers it with either entity.
+    let ambiguous = artifact
+        .ambiguous_keys
+        .iter()
+        .filter(|ambiguous| ambiguous.entity_type == context.entity_kind)
+        .collect::<Vec<_>>();
+    let is_ambiguous = |namespace: Option<&str>, input: &str| {
+        ambiguous.iter().any(|held| {
+            namespace.is_none_or(|namespace| held.namespace == namespace) && held.value == input
+        })
+    };
     for cluster in clusters {
         if cluster_entity_kind(&cluster, context.observation_values)
             .is_some_and(|kind| kind != context.entity_kind)
@@ -2177,7 +2387,7 @@ fn build_commit_plan(
         let mut aliases = Vec::new();
         let mut seen_inputs = BTreeSet::new();
         for surface in surfaces {
-            if surface.starts_with("registry:") {
+            if surface.starts_with("registry:") || is_ambiguous(None, &surface) {
                 continue;
             }
             if artifact.shared_names.iter().any(|shared| {
@@ -2227,7 +2437,7 @@ fn build_commit_plan(
                         "Repair the session observation key, then rerun solve and commit",
                     )
                 })?;
-                if seen_inputs.insert(value.clone()) {
+                if !is_ambiguous(Some(&namespace), &value) && seen_inputs.insert(value.clone()) {
                     aliases.push(SessionCommitAlias {
                         alias_file: context
                             .key_file
@@ -2388,6 +2598,9 @@ fn build_commit_plan(
             });
             continue;
         };
+        if is_ambiguous(None, &scoped.surface) {
+            continue;
+        }
         // A surface is never written scoped and unscoped to the same id.
         if cluster.surfaces.contains(&scoped.surface) {
             skipped.push(SessionCommitSkipped {
@@ -2967,6 +3180,8 @@ struct RegistryInfo {
     role_incumbents: Vec<(String, String, String)>,
     /// Filled only when `strip_legal_suffix` is an attach step.
     stripped_names: StrippedNames,
+    /// (namespace, value) of observed keys an exact lookup already answers.
+    held_keys: BTreeSet<(String, String)>,
 }
 
 /// (entity type, committed name after the attach steps) to the IDs holding it.
@@ -3342,6 +3557,16 @@ fn load_registry_info(
                 .map(|mapping| (observation.node_key.clone(), mapping.canonical_id.clone()))
         })
         .collect::<BTreeMap<_, _>>();
+    let held_keys = observations
+        .iter()
+        .flat_map(|observation| observation.keys.iter())
+        .filter(|(namespace, value)| {
+            key_lookup_values(namespace, value)
+                .iter()
+                .any(|input| mappings.contains_key(input))
+        })
+        .map(|(namespace, value)| (namespace.clone(), value.clone()))
+        .collect::<BTreeSet<_>>();
     let mut canonical_ids = incumbents.values().cloned().collect::<BTreeSet<_>>();
     canonical_ids.extend(
         mappings
@@ -3468,6 +3693,7 @@ fn load_registry_info(
         cannot_link_facts: memory.cannot_link_facts,
         pending_clusters: memory.pending_clusters,
         role_incumbents,
+        held_keys,
     })
 }
 
@@ -5163,14 +5389,27 @@ mod tests {
             ),
         ]);
 
-        assert_eq!(memory_key_for_target("alpha-1", &observations), "cik:222");
+        let none = BTreeSet::new();
         assert_eq!(
-            memory_key_for_target("beta-1", &observations),
+            memory_key_for_target("alpha-1", &observations, &none),
+            "cik:222"
+        );
+        assert_eq!(
+            memory_key_for_target("beta-1", &observations, &none),
             "surface:Beta Holdings"
         );
         assert_eq!(
-            memory_key_for_target("registry:ORG-001", &observations),
+            memory_key_for_target("registry:ORG-001", &observations, &none),
             "registry:ORG-001"
+        );
+        // An ambiguous value never names a side.
+        assert_eq!(
+            memory_key_for_target(
+                "alpha-1",
+                &observations,
+                &BTreeSet::from(["cik:222".to_string()])
+            ),
+            "surface:Alpha Holdings"
         );
     }
 
@@ -5251,6 +5490,7 @@ mod tests {
             scoped_aliases: Vec::new(),
             units: Vec::new(),
             shared_names: Vec::new(),
+            ambiguous_keys: Vec::new(),
         };
 
         let plan = build_commit_plan(
@@ -5293,6 +5533,86 @@ mod tests {
         assert!(relations.is_empty());
         assert!(entries[0].session_authority.is_some());
         assert!(entries[0].closure.is_some());
+    }
+
+    #[test]
+    fn commit_plan_writes_no_alias_for_an_ambiguous_value() {
+        let cluster = SessionSolveCluster {
+            cluster_id: "cluster-a".to_string(),
+            outcome: "accepted".to_string(),
+            tier: Some("A".to_string()),
+            // Solve strips the value from a split side's keys; commit must
+            // hold even for an artifact that still lists it.
+            surfaces: vec!["Acme Holdings".to_string(), "111".to_string()],
+            observation_count: 2,
+            keys: BTreeMap::from([(
+                String::from("cik"),
+                vec![String::from("111"), String::from("222")],
+            )]),
+            incumbent_canonical_id: None,
+            accepting_evidence_ids: Vec::new(),
+            reason: "tier_a".to_string(),
+            conflict_reasons: Vec::new(),
+        };
+        let artifact = SessionSolveArtifact {
+            version: "canon.entity.session.solve.v1".to_string(),
+            inputs: SessionSolveInputs {
+                observations_generation: "obs-generation".to_string(),
+                evidence_generation: None,
+                rules_hash: "rules-hash".to_string(),
+                registry: SessionSolveRegistry {
+                    id: "organisations".to_string(),
+                    version: "0.0.0".to_string(),
+                    snapshot_hash: "registry-hash".to_string(),
+                    escrow_snapshot_hash: String::new(),
+                },
+            },
+            authoritative_keys: vec!["cik".to_string()],
+            commit_key_namespaces: Vec::new(),
+            summary: SessionSolveSummary::default(),
+            clusters: vec![cluster],
+            review: Vec::new(),
+            relations: Vec::new(),
+            contradictions: Vec::new(),
+            standalone_count: 0,
+            dangling_evidence_count: 0,
+            derived_evidence: Vec::new(),
+            scoped_aliases: Vec::new(),
+            units: Vec::new(),
+            shared_names: Vec::new(),
+            ambiguous_keys: vec![super::SessionSolveAmbiguousKey {
+                entity_type: "organisation".to_string(),
+                namespace: "cik".to_string(),
+                value: "111".to_string(),
+                surfaces: Vec::new(),
+                decided_by: vec!["human:reviewer".to_string()],
+                evidence_ids: Vec::new(),
+            }],
+        };
+        let plan = build_commit_plan(
+            &artifact,
+            CommitPlanContext {
+                entity_kind: "organisation",
+                alias_file: "aliases.json",
+                key_file: None,
+                canonical_type: "organisation",
+                session_id: "session-id",
+                solve_hash: "solve-hash",
+                registry_version: "0.0.0",
+                observation_values: &BTreeMap::new(),
+                kind_order: &["organisation"],
+                committed_ids: &BTreeMap::new(),
+            },
+        )
+        .expect("commit plan");
+        assert_eq!(
+            plan.entries[0]
+                .aliases
+                .iter()
+                .map(|alias| alias.input.as_str())
+                .collect::<Vec<_>>(),
+            ["Acme Holdings", "222"]
+        );
     }
 
     #[test]

@@ -458,12 +458,26 @@ fn session_solve_classifies_fixture_and_planted_negatives() {
         ],
     );
     ingest(&distinct_session, &distinct_observations);
-    let distinct_evidence = write_evidence(&temp, "distinct", &[distinct("r1", "r2")]);
+    // An unreviewed veto against a shared key stays a contradiction.
+    let unreviewed =
+        distinct("r1", "r2").replace("\"reviewed\"", "\"authoritative_incompatibility\"");
+    let distinct_evidence = write_evidence(&temp, "distinct", &[unreviewed]);
     assert_evidence(&distinct_session, &distinct_evidence);
     let distinct_payload = solve(&distinct_session, &rules);
     assert_eq!(distinct_payload["summary"]["contradiction"], 1);
     assert_eq!(distinct_payload["contradictions"][0]["reason"], "distinct");
     assert_eq!(distinct_payload["clusters"][0]["outcome"], "contradiction");
+    // The review splits the pair; the shared key then identifies neither.
+    let review_evidence = write_evidence(&temp, "distinct-review", &[distinct("r1", "r2")]);
+    assert_evidence(&distinct_session, &review_evidence);
+    let settled = solve(&distinct_session, &rules);
+    assert_eq!(settled["summary"]["contradiction"], 0);
+    assert_eq!(settled["ambiguous_keys"][0]["value"], "111");
+    let settled_clusters = clusters_by_surfaces(&settled);
+    for surface in ["Medline Borrower", "Medline Alias"] {
+        assert_eq!(settled_clusters[surface]["outcome"], "standalone");
+        assert_eq!(settled_clusters[surface]["reason"], "shared_key_ambiguous");
+    }
 
     let key_conflict_session = init_session(&temp, "key-conflict");
     let key_conflict_observations = write_observations(

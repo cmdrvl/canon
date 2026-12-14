@@ -12,8 +12,8 @@ use crate::{
         evidence_ir::{EvidenceRecord, EvidenceTarget},
         publication::{EntityPublicationSnapshot, open_current_stream_generation},
         session::{
-            SESSION_SOLVE_STREAM_ID, SessionSolveArtifact, SessionSolveCluster,
-            SessionSolveContradiction, SessionSolveRelation,
+            SESSION_SOLVE_STREAM_ID, SessionSolveAmbiguousKey, SessionSolveArtifact,
+            SessionSolveCluster, SessionSolveContradiction, SessionSolveRelation,
         },
     },
     session::{
@@ -568,6 +568,23 @@ fn build_edges(
         .collect()
 }
 
+/// The ambiguous key a review separated two spellings over, if they are now in
+/// different clusters.
+fn separating_key<'a>(
+    solve: &'a SessionSolveArtifact,
+    left: &str,
+    right: &str,
+) -> Option<&'a SessionSolveAmbiguousKey> {
+    let together = solve
+        .clusters
+        .iter()
+        .any(|cluster| surfaces_match_pair(&cluster.surfaces, left, right));
+    solve
+        .ambiguous_keys
+        .iter()
+        .find(|ambiguous| !together && surfaces_match_pair(&ambiguous.surfaces, left, right))
+}
+
 fn recorded_edge_state(
     left: &str,
     right: &str,
@@ -590,6 +607,15 @@ fn recorded_edge_state(
         return (
             None,
             Some(format!("contradiction: {}", contradiction.reason)),
+        );
+    }
+    if let Some(ambiguous) = separating_key(solve, left, right) {
+        return (
+            None,
+            Some(format!(
+                "reviewed_distinct: shared key {}:{} is ambiguous",
+                ambiguous.namespace, ambiguous.value
+            )),
         );
     }
     if let Some(cluster) = solve
@@ -1005,6 +1031,12 @@ fn edge_state(solve: &SessionSolveArtifact, left: &str, right: &str) -> Option<S
     {
         return Some(SessionWhatIfState {
             outcome: "contradiction".to_string(),
+            tier: None,
+        });
+    }
+    if separating_key(solve, left, right).is_some() {
+        return Some(SessionWhatIfState {
+            outcome: "reviewed_distinct".to_string(),
             tier: None,
         });
     }

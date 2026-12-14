@@ -210,6 +210,48 @@ minting or attaching either side. Both sidecars are deterministic JSONL and
 are checked by the normal registry lint command; they are memory, not runtime
 fuzzy matching, and do not change exact lookup.
 
+### A reviewed `distinct` on a shared authoritative key
+
+Two rows that carry the same authoritative key value and are also vetoed (a
+derived attribute conflict, say) are a `contradiction`. A `distinct` assertion
+with `basis.authority: reviewed` on that pair settles it:
+
+```json
+{"type":"distinct","left":"obs-a","right":"obs-b",
+ "basis":{"authority":"reviewed"},
+ "source":{"channel":"human","id":"review:1"},"asserted_by":"human:reviewer"}
+```
+
+Assert it, solve again, and:
+
+- The component is split into one cluster per side, and there is no
+  contradiction and no `needs_human` frontier item for it.
+- The shared value is listed under `ambiguous_keys` with `entity_type`,
+  `namespace`, `value`, `surfaces`, `decided_by` and `evidence_ids`. It is
+  removed from every cluster's `keys` and is evidence for neither side. A side
+  with another authoritative key is accepted on that key; a side left with
+  nothing is `standalone` with reason `shared_key_ambiguous`.
+- Commit writes no alias for the value, so exact lookup leaves it unresolved.
+  The cannot-link fact in `_escrow/cannot_link.jsonl` carries `ambiguous_keys`
+  and `decided_by`, and later sessions on that registry neither join rows by the
+  value nor write it. `canon registry correct` with `remove_cannot_link` is how
+  the decision is undone.
+
+Every member of the component must be placed by a review: a `reviewed`
+`asserted_alias` puts two members on one side, and every two sides need a
+reviewed `distinct`. It stays a `contradiction` when a member's side is not
+determined, when the reviews disagree (a pair both reviewed `distinct` and
+reviewed as one), or when the component is larger than
+`guards.max_cluster_surfaces`. A reviewed `asserted_alias` does **not** override
+a derived veto: two members with a veto between them cannot be on one side. A
+contradiction over conflicting attributes is settled only by splitting, or by
+correcting the source rows.
+
+It also stays a `contradiction`, with `shared_key_in_registry` in
+`conflict_reasons`, when a bound registry already answers an exact lookup of the
+shared value: canon does not remove a committed entry on its own. Detach it with
+`canon registry correct`, then solve again.
+
 ### Role relations
 
 An observation whose `context` carries a `role` and the thing the role is held

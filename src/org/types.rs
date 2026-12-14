@@ -337,6 +337,13 @@ pub struct CannotLinkFact {
     pub outcome_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_hash: Option<String>,
+    /// `namespace:value` keys the two sides share and a reviewer separated:
+    /// neither side may be identified by them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_keys: Vec<String>,
+    /// Who made the reviewed decision behind `ambiguous_keys`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decided_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

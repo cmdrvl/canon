@@ -1436,6 +1436,14 @@ fn unresolved_keys_of(
     for observation in observations {
         for namespace in &solve.authoritative_keys {
             for value in observation.keys.get(namespace).into_iter().flatten() {
+                // A reviewer already decided what this value cannot settle.
+                if solve
+                    .ambiguous_keys
+                    .iter()
+                    .any(|held| held.namespace == *namespace && held.value == *value)
+                {
+                    continue;
+                }
                 let entry = values
                     .entry((namespace.clone(), value.clone()))
                     .or_default();
@@ -1744,6 +1752,7 @@ mod tests {
             scoped_aliases: Vec::new(),
             units: Vec::new(),
             shared_names: Vec::new(),
+            ambiguous_keys: Vec::new(),
         }
     }
 

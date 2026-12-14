@@ -2130,13 +2130,17 @@ fn memory_changes_stored(
     )?;
     let stored_pairs = existing_cannot
         .iter()
-        .map(|fact| ordered_memory_pair(&fact.left_key, &fact.right_key))
-        .collect::<std::collections::BTreeSet<_>>();
-    if requested
-        .cannot_link
-        .iter()
-        .any(|fact| !stored_pairs.contains(&ordered_memory_pair(&fact.left_key, &fact.right_key)))
-    {
+        .map(|fact| (ordered_memory_pair(&fact.left_key, &fact.right_key), fact))
+        .collect::<BTreeMap<_, _>>();
+    if requested.cannot_link.iter().any(|fact| {
+        stored_pairs
+            .get(&ordered_memory_pair(&fact.left_key, &fact.right_key))
+            .is_none_or(|stored| {
+                fact.ambiguous_keys
+                    .iter()
+                    .any(|key| !stored.ambiguous_keys.contains(key))
+            })
+    }) {
         return Ok(true);
     }
     // A record cleared and proposed again is not removed: only a stored record
@@ -2184,10 +2188,25 @@ fn write_registry_memory(
         cannot_by_pair.insert((left_key, right_key), fact);
     }
     let before_cannot = cannot_by_pair.len();
+    let mut ambiguity_added = false;
     for fact in &requested.cannot_link {
         validate_memory_cannot_link(fact)?;
         let pair = ordered_memory_pair(&fact.left_key, &fact.right_key);
-        cannot_by_pair.entry(pair).or_insert_with(|| fact.clone());
+        let stored = cannot_by_pair.entry(pair).or_insert_with(|| fact.clone());
+        // A pair already stored still gains a value newly found ambiguous.
+        if fact
+            .ambiguous_keys
+            .iter()
+            .any(|key| !stored.ambiguous_keys.contains(key))
+        {
+            stored.ambiguous_keys.extend(fact.ambiguous_keys.clone());
+            stored.ambiguous_keys.sort();
+            stored.ambiguous_keys.dedup();
+            stored.decided_by.extend(fact.decided_by.clone());
+            stored.decided_by.sort();
+            stored.decided_by.dedup();
+            ambiguity_added = true;
+        }
     }
 
     let mut pending_by_id = existing_pending
@@ -2208,7 +2227,7 @@ fn write_registry_memory(
         pending_by_id.insert(record.escrow_id.clone(), record.clone());
     }
 
-    let cannot_changed = cannot_by_pair.len() != before_cannot;
+    let cannot_changed = cannot_by_pair.len() != before_cannot || ambiguity_added;
     let pending_changed = pending_by_id != before_pending;
     if !cannot_changed && !pending_changed {
         return Ok(RegistryMemoryWriteCounts::default());
@@ -3312,6 +3331,17 @@ fn compile_short_assertion(
 
     let mut basis_payload = basis.clone();
     basis_payload.remove("authority");
+    // Only a veto may carry an authority basis, and `authority` is a reserved
+    // extension key, so a reviewed alias says so under another name: solve needs
+    // it to know a reviewer placed the pair.
+    if assertion_type == "asserted_alias"
+        && basis.get("authority").and_then(Value::as_str) == Some("reviewed")
+    {
+        basis_payload.insert(
+            "session_review".to_string(),
+            Value::String("reviewed".to_string()),
+        );
+    }
     let mut extension_payload = BTreeMap::new();
     if let Some(value) = extension_value(&Value::Object(basis_payload)) {
         extension_payload.insert("basis".to_string(), value);
