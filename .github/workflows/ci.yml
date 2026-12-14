@@ -129,7 +129,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Intel while hosted Apple Silicon runners are not being assigned
+        # (2026-12-14); return to macos-latest once they are.
+        os: [ubuntu-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
