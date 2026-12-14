@@ -751,6 +751,359 @@ fn a_key_the_registry_already_answers_is_not_split_around() {
     assert_eq!(lookup(&temp, &registry, "111"), None);
 }
 
+/// A row without the shared key, optionally with an identifier of its own.
+fn unshared(obs_id: &str, surface: &str, house_id: Option<&str>) -> String {
+    serde_json::to_string(&json!({
+        "obs_id": obs_id,
+        "entity_type": "organisation",
+        "surface": surface,
+        "keys": {"house_id": house_id},
+        "source": {"channel": "file", "id": "unshared-fixture", "lineage": obs_id}
+    }))
+    .expect("observation JSON")
+}
+
+/// Positive evidence of one kind that nobody reviewed.
+fn positive(kind: &str, left: &str, right: &str, lineage: &str) -> String {
+    serde_json::to_string(&json!({
+        "type": kind,
+        "left": left,
+        "right": right,
+        "basis": {"reason": "unreviewed", "rule": "fixture", "left_value": "x",
+                  "right_value": "x", "steps": ["fixture"]},
+        "source": {"channel": "agent", "id": "positive-fixture", "lineage": lineage,
+                   "locator": "row:1", "content_hash": format!("blake3:{}", "b".repeat(64))},
+        "asserted_by": "agent:fixture"
+    }))
+    .expect("positive JSON")
+}
+
+/// The ways two rows are joined without a shared key.
+fn joins() -> [(&'static str, Vec<String>); 3] {
+    [
+        (
+            "unreviewed-alias",
+            vec![alias_unreviewed("a", "b", "lineage-1")],
+        ),
+        (
+            "two-kinds",
+            vec![
+                positive("attribute_agreement", "a", "b", "lineage-1"),
+                positive("name_equivalent", "a", "b", "lineage-2"),
+            ],
+        ),
+        (
+            "name-only",
+            vec![positive("name_equivalent", "a", "b", "lineage-1")],
+        ),
+    ]
+}
+
+fn alias_unreviewed(left: &str, right: &str, lineage: &str) -> String {
+    positive("asserted_alias", left, right, lineage)
+}
+
+fn frontier_missing(session: &Path) -> Vec<String> {
+    session_json(&["frontier", session.to_str().unwrap(), "--emit", "json"])["work_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["missing"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[test]
+fn a_reviewed_distinct_splits_a_pair_that_shares_no_key() {
+    for (name, join) in joins() {
+        let temp = TempDir::new().expect("tempdir");
+        let registry = temp.path().join("registry");
+        // One side has a key of its own, the other has none.
+        let rows = [
+            unshared("a", "Alpha Fund", Some("H-A")),
+            unshared("b", "Beta Fund", None),
+        ];
+        let mut evidence = join.clone();
+        evidence.push(reviewed("a", "b"));
+        let (session, solve) = solved(&temp, &registry, "first", &rows, &evidence);
+        assert_eq!(solve["summary"]["contradiction"], 0, "{name}: {solve}");
+        assert_eq!(solve["review"], json!([]), "{name}: {solve}");
+        assert!(solve.get("ambiguous_keys").is_none(), "{name}: {solve}");
+        assert_eq!(
+            cluster_sets(&solve),
+            [
+                (
+                    vec!["Alpha Fund".into()],
+                    "accepted".into(),
+                    "single_keyed".into()
+                ),
+                (
+                    vec!["Beta Fund".into()],
+                    "standalone".into(),
+                    "reviewed_distinct".into()
+                ),
+            ],
+            "{name}"
+        );
+        assert!(
+            !frontier_missing(&session).contains(&"needs_human".to_string()),
+            "{name}"
+        );
+
+        let committed = commit(&session, "0.1.0");
+        assert_eq!(committed["minted"].as_array().unwrap().len(), 1, "{name}");
+        assert_eq!(committed["cannot_link_written"], 1, "{name}");
+        assert!(lookup(&temp, &registry, "Alpha Fund").is_some(), "{name}");
+        assert_eq!(lookup(&temp, &registry, "Beta Fund"), None, "{name}");
+
+        // A later session restates the positive evidence but not the review:
+        // the registry's memory keeps the two apart.
+        let (later, solve) = solved(&temp, &registry, "later", &rows, &join);
+        assert!(
+            cluster_sets(&solve)
+                .iter()
+                .all(|(surfaces, outcome, _)| surfaces.len() == 1 || outcome == "contradiction"),
+            "{name}: {solve}"
+        );
+        commit(&later, "0.2.0");
+        assert_eq!(lookup(&temp, &registry, "Beta Fund"), None, "{name}");
+    }
+}
+
+#[test]
+fn two_split_sides_with_their_own_keys_stay_two_ids_in_any_order() {
+    let temp = TempDir::new().expect("tempdir");
+    let mut rows = vec![
+        unshared("a", "Alpha Fund", Some("H-A")),
+        unshared("b", "Beta Fund", Some("H-B")),
+    ];
+    let join = joins()[1].1.clone();
+    let mut evidence = join.clone();
+    evidence.push(reviewed("a", "b"));
+    let run = |name: &str, rows: &[String], evidence: &[String]| {
+        let registry = temp.path().join(format!("{name}-registry"));
+        let (session, solve) = solved(&temp, &registry, name, rows, evidence);
+        let committed = commit(&session, "0.1.0");
+        assert_eq!(committed["minted"].as_array().unwrap().len(), 2, "{name}");
+        let memory = fs::read_to_string(registry.join("_escrow/cannot_link.jsonl")).unwrap();
+        let artifact = ["clusters", "contradictions", "review", "ambiguous_keys"]
+            .map(|field| solve[field].to_string());
+        (registry, artifact, memory)
+    };
+    let (registry, forward, forward_memory) = run("forward", &rows, &evidence);
+    rows.reverse();
+    evidence.reverse();
+    let (_, backward, backward_memory) = run("backward", &rows, &evidence);
+    assert_eq!(forward, backward);
+    assert_eq!(forward_memory, backward_memory);
+
+    let ids = ["Alpha Fund", "Beta Fund", "H-A", "H-B"].map(|value| {
+        lookup(&temp, &registry, value).unwrap_or_else(|| panic!("{value} is committed"))
+    });
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!([&ids[0], &ids[1]], [&ids[2], &ids[3]]);
+    let (later, _) = solved(&temp, &registry, "later", &rows, &join);
+    assert_eq!(commit(&later, "0.2.0")["minted"], json!([]));
+    assert_eq!(
+        ["Alpha Fund", "Beta Fund", "H-A", "H-B"]
+            .map(|value| lookup(&temp, &registry, value).unwrap()),
+        ids
+    );
+}
+
+#[test]
+fn what_a_review_does_not_determine_stays_a_contradiction_without_a_shared_key() {
+    let temp = TempDir::new().expect("tempdir");
+    let rows = [
+        unshared("a", "Alpha Fund", Some("H-A")),
+        unshared("b", "Beta Fund", Some("H-B")),
+        unshared("c", "Gamma Fund", None),
+    ];
+    let joined = alias_unreviewed("a", "b", "lineage-1");
+    let cases: [(&str, &[String], Vec<String>); 4] = [
+        (
+            "unreviewed",
+            &rows[..2],
+            vec![joined.clone(), veto("a", "b")],
+        ),
+        (
+            "disagreeing",
+            &rows[..2],
+            vec![reviewed("a", "b"), alias("a", "b")],
+        ),
+        (
+            "third-unplaced",
+            &rows,
+            vec![
+                joined.clone(),
+                alias_unreviewed("c", "a", "lineage-2"),
+                reviewed("a", "b"),
+            ],
+        ),
+        (
+            "veto-inside-a-side",
+            &rows,
+            vec![
+                joined.clone(),
+                reviewed("a", "b"),
+                alias("c", "a"),
+                veto("c", "a"),
+            ],
+        ),
+    ];
+    for (name, observations, evidence) in cases {
+        let registry = temp.path().join(format!("{name}-registry"));
+        let (session, solve) = solved(&temp, &registry, name, observations, &evidence);
+        assert_eq!(solve["summary"]["contradiction"], 1, "{name}: {solve}");
+        assert_eq!(cluster_sets(&solve).len(), 1, "{name}: {solve}");
+        assert_eq!(commit(&session, "0.1.0")["minted"], json!([]), "{name}");
+    }
+}
+
+#[test]
+fn two_spellings_the_registry_already_answers_together_are_not_split() {
+    let temp = TempDir::new().expect("tempdir");
+    let registry = temp.path().join("registry");
+    let rows = [
+        unshared("a", "Alpha Fund", Some("H-A")),
+        unshared("b", "Beta Fund", None),
+    ];
+    // Both spellings are committed to one ID.
+    let (session, _) = solved(&temp, &registry, "seed", &rows, &[alias("a", "b")]);
+    commit(&session, "0.1.0");
+    let id = lookup(&temp, &registry, "Alpha Fund").expect("seeded");
+    assert_eq!(lookup(&temp, &registry, "Beta Fund"), Some(id));
+
+    let evidence = [alias_unreviewed("a", "b", "lineage-1"), reviewed("a", "b")];
+    let (_, solve) = solved(&temp, &registry, "review", &rows, &evidence);
+    assert!(
+        solve["clusters"].as_array().unwrap().iter().any(|cluster| {
+            cluster["outcome"] == "contradiction"
+                && cluster["conflict_reasons"]
+                    .as_array()
+                    .is_some_and(|reasons| reasons.contains(&json!("registry_answers_both_sides")))
+        }),
+        "{solve}"
+    );
+}
+
+#[test]
+fn a_value_shared_through_a_side_is_ambiguous_too() {
+    let temp = TempDir::new().expect("tempdir");
+    let registry = temp.path().join("registry");
+    // The reviewer names a and b; c is on b's side and shares a's cik.
+    let rows = [
+        keyed("a", "Alpha Fund", Some("H-A")),
+        unshared("b", "Beta Fund", Some("H-B")),
+        keyed("c", "Gamma Fund", None),
+    ];
+    let (session, solve) = solved(
+        &temp,
+        &registry,
+        "through",
+        &rows,
+        &[reviewed("a", "b"), alias("c", "b")],
+    );
+    assert_eq!(solve["summary"]["contradiction"], 0, "{solve}");
+    assert_eq!(solve["ambiguous_keys"][0]["value"], "111", "{solve}");
+    commit(&session, "0.1.0");
+    assert_eq!(lookup(&temp, &registry, "111"), None);
+    assert_ne!(
+        lookup(&temp, &registry, "Alpha Fund"),
+        lookup(&temp, &registry, "Gamma Fund")
+    );
+    let memory = fs::read_to_string(registry.join("_escrow/cannot_link.jsonl")).unwrap();
+    let fact: Value = serde_json::from_str(memory.trim()).expect("one fact");
+    assert_eq!(fact["ambiguous_keys"], json!(["cik:111"]));
+}
+
+#[test]
+fn a_value_commit_would_write_or_memory_would_name_a_side_by_is_not_shared() {
+    let temp = TempDir::new().expect("tempdir");
+    let row = |obs_id: &str, surface: &str, house_id: &str| {
+        serde_json::to_string(&json!({
+            "obs_id": obs_id,
+            "entity_type": "organisation",
+            "surface": surface,
+            // Both sort before house_id.
+            "keys": {"desk": "D-1", "book": "B-1", "house_id": house_id},
+            "source": {"channel": "file", "id": "commit-fixture", "lineage": obs_id}
+        }))
+        .expect("observation JSON")
+    };
+    let rows = [row("a", "Alpha Fund", "H-A"), row("b", "Beta Fund", "H-B")];
+    // `book` is written by commit; `desk` is only carried.
+    let rules = SPLIT_RULES.replace(
+        "keys:\n  authoritative: [cik, house_id]\n",
+        "keys:\n  cik: {authoritative: true}\n  house_id: {authoritative: true}\n  book: {authoritative: false}\ncommit:\n  key_namespaces: [book]\n",
+    );
+    let registry = temp.path().join("registry");
+    let session = temp.path().join("session");
+    init(&registry, &session);
+    let observations = write_file(&temp, "obs.jsonl", &lines(&rows));
+    let evidence = write_file(
+        &temp,
+        "ev.jsonl",
+        &lines(&[alias_unreviewed("a", "b", "lineage-1"), reviewed("a", "b")]),
+    );
+    let rules = write_file(&temp, "commit-rules.yaml", &rules);
+    let solve = run_session(&session, &observations, &evidence, &rules);
+    assert_eq!(solve["summary"]["contradiction"], 0, "{solve}");
+    let ambiguous = solve["ambiguous_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key["namespace"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ambiguous, ["book"], "{solve}");
+    commit(&session, "0.1.0");
+    assert_eq!(lookup(&temp, &registry, "B-1"), None);
+    let memory = fs::read_to_string(registry.join("_escrow/cannot_link.jsonl")).unwrap();
+    let fact: Value = serde_json::from_str(memory.trim()).expect("one fact");
+    assert_eq!(fact["left_key"], "house_id:H-A", "{fact}");
+    assert_eq!(fact["right_key"], "house_id:H-B", "{fact}");
+}
+
+#[test]
+fn a_scoped_spelling_is_not_written_across_a_reviewed_distinct() {
+    let temp = TempDir::new().expect("tempdir");
+    let rows = [
+        unshared("a", "Alpha Fund", Some("H-A")),
+        unshared("b", "Beta Fund", None),
+    ];
+    let scoped = serde_json::to_string(&json!({
+        "type": "asserted_alias",
+        "left": "b",
+        "right": "a",
+        "basis": {"scope": {"role": "sponsor"}, "subject": "b", "reason": "stated"},
+        "source": {"channel": "human", "id": "scoped", "locator": "row:1",
+                   "content_hash": format!("blake3:{}", "a".repeat(64))},
+        "asserted_by": "human:reviewer"
+    }))
+    .expect("scoped JSON");
+    let registry = temp.path().join("plain");
+    let (_, plain) = solved(
+        &temp,
+        &registry,
+        "plain-session",
+        &rows,
+        std::slice::from_ref(&scoped),
+    );
+    assert_eq!(
+        plain["scoped_aliases"][0]["surface"], "Beta Fund",
+        "{plain}"
+    );
+
+    let registry = temp.path().join("reviewed");
+    let (_, apart) = solved(
+        &temp,
+        &registry,
+        "reviewed-session",
+        &rows,
+        &[scoped, reviewed("a", "b")],
+    );
+    assert!(apart.get("scoped_aliases").is_none(), "{apart}");
+}
+
 #[test]
 fn a_settled_solve_does_not_depend_on_the_order_evidence_arrived() {
     let temp = TempDir::new().expect("tempdir");

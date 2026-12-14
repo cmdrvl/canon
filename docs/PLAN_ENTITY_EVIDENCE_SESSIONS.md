@@ -277,11 +277,13 @@ artifact.
 
 Notes:
 
-- A reviewed `distinct` on two members that share an authoritative key settles
-  the veto: the component splits along the reviews, and the shared value becomes
-  ambiguous and is written for neither side. It applies only when reviewed
-  decisions place every member; otherwise the outcome stays `contradiction`. A
-  reviewed `asserted_alias` never overrides a veto. See the agent guide.
+- A reviewed `distinct` on members that positive evidence joins settles the
+  veto, whatever joined them: the component splits along the reviews, and a key
+  value carried on two sides becomes ambiguous and is written for neither. It
+  applies only when reviewed decisions place every member and the registry does
+  not already answer two sides together; otherwise the outcome stays
+  `contradiction`. A reviewed `asserted_alias` never overrides a veto. See the
+  agent guide.
 - Tier A removes the D4 failure: a shared verified key is a mapping.
 - "Different source ancestry" matters. Two filings of one deal are one origin;
   `decoding` already carries this concept and the session should use the same

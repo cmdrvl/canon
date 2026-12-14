@@ -210,11 +210,12 @@ minting or attaching either side. Both sidecars are deterministic JSONL and
 are checked by the normal registry lint command; they are memory, not runtime
 fuzzy matching, and do not change exact lookup.
 
-### A reviewed `distinct` on a shared authoritative key
+### A reviewed `distinct` on two rows that something joins
 
-Two rows that carry the same authoritative key value and are also vetoed (a
-derived attribute conflict, say) are a `contradiction`. A `distinct` assertion
-with `basis.authority: reviewed` on that pair settles it:
+Rows joined by positive evidence (a shared authoritative key, agreeing
+attributes, a name equivalence, an alias nobody reviewed) and also vetoed are a
+`contradiction`. A `distinct` assertion with `basis.authority: reviewed` on that
+pair settles it:
 
 ```json
 {"type":"distinct","left":"obs-a","right":"obs-b",
@@ -226,16 +227,31 @@ Assert it, solve again, and:
 
 - The component is split into one cluster per side, and there is no
   contradiction and no `needs_human` frontier item for it.
-- The shared value is listed under `ambiguous_keys` with `entity_type`,
-  `namespace`, `value`, `surfaces`, `decided_by` and `evidence_ids`. It is
-  removed from every cluster's `keys` and is evidence for neither side. A side
-  with another authoritative key is accepted on that key; a side left with
-  nothing is `standalone` with reason `shared_key_ambiguous`.
-- Commit writes no alias for the value, so exact lookup leaves it unresolved.
-  The cannot-link fact in `_escrow/cannot_link.jsonl` carries `ambiguous_keys`
-  and `decided_by`, and later sessions on that registry neither join rows by the
-  value nor write it. `canon registry correct` with `remove_cannot_link` is how
-  the decision is undone.
+- Each side gets the outcome its own rows earn:
+
+  | Side | Outcome | Reason |
+  |------|---------|--------|
+  | Several rows with tier A or B evidence among them | `accepted` | `tier_a` or `tier_b` |
+  | One row with its own authoritative key (`mint_when_authoritative_key`) | `accepted`, so commit mints it | `single_keyed` |
+  | Already answered by the registry | `accepted` or `resolved_existing` | as for any cluster |
+  | Its only key was the shared one | `standalone` | `shared_key_ambiguous` |
+  | Otherwise | `standalone` | `reviewed_distinct` |
+
+- A value of an authoritative or `commit.key_namespaces` key carried on two
+  sides, by any of their rows, is listed under `ambiguous_keys` with
+  `entity_type`, `namespace`, `value`, `surfaces`, `decided_by` and
+  `evidence_ids`. It is removed from every cluster's `keys` and is evidence for
+  neither side.
+- Commit writes no alias for an ambiguous value, so exact lookup leaves it
+  unresolved, and writes no `standalone` side. A role-scoped alias across the
+  reviewed pair is not written either.
+- The cannot-link fact in `_escrow/cannot_link.jsonl` names each side by a value
+  no other cluster carries (else by its spelling), and carries `ambiguous_keys`
+  and `decided_by`. Later sessions on that registry keep the two apart and
+  neither join rows by an ambiguous value nor write it. If they restate the
+  positive evidence without the review, the pair is a `registry_cannot_link`
+  contradiction. `canon registry correct` with `remove_cannot_link` is how the
+  decision is undone.
 
 Every member of the component must be placed by a review: a `reviewed`
 `asserted_alias` puts two members on one side, and every two sides need a
@@ -247,10 +263,13 @@ a derived veto: two members with a veto between them cannot be on one side. A
 contradiction over conflicting attributes is settled only by splitting, or by
 correcting the source rows.
 
-It also stays a `contradiction`, with `shared_key_in_registry` in
-`conflict_reasons`, when a bound registry already answers an exact lookup of the
-shared value: canon does not remove a committed entry on its own. Detach it with
-`canon registry correct`, then solve again.
+It also stays a `contradiction` when a bound registry already answers the two
+sides together: canon does not remove a committed entry on its own.
+`conflict_reasons` says `shared_key_in_registry` when it answers a value they
+share, and `registry_answers_both_sides` when their spellings or keys resolve to
+one ID. Detach the entry with `canon registry correct`, then solve again. This
+applies to sides that positive evidence joins; a reviewed `distinct` with no such
+evidence changes nothing in the solve.
 
 ### Role relations
 

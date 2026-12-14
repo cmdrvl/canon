@@ -282,7 +282,10 @@ fn tier_c_review_export_group_import_returns_human_evidence_and_rejects_stale() 
     let status: Value = serde_json::from_slice(&status_output.get_output().stdout)
         .expect("updated solve status JSON");
     assert_eq!(status["solve"]["counts"]["accepted_tier_a"], 2);
-    assert_eq!(status["solve"]["counts"]["contradictions"], 1);
+    // The reviewer's "different" answers that pair: it is split, not left as a
+    // contradiction for a person to look at again.
+    assert_eq!(status["solve"]["counts"]["contradictions"], 0);
+    assert_eq!(status["solve"]["counts"]["standalone"], 2);
 
     let stale_path = temp.path().join("stale.json");
     let mut stale = queue;

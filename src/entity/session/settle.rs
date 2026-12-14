@@ -1,20 +1,21 @@
 #![forbid(unsafe_code)]
 
-//! A reviewed `distinct` on two entities that share an authoritative key.
+//! A reviewed `distinct` inside one component.
 //!
 //! The review settles who is who: the component is split along the reviewed
-//! cannot-links, and the shared key value stops being identity evidence for
-//! either side. Nothing is assigned by guess: a component is split only when
-//! reviewed decisions place every member, and otherwise stays the
-//! contradiction it was.
+//! cannot-links, whatever joined it, and a key value carried on two sides stops
+//! being identity evidence for either. Nothing is assigned by guess: a
+//! component is split only when reviewed decisions place every member, and
+//! otherwise stays the contradiction it was.
 
 use super::{DISTINCT_TYPES, EdgeFacts, Node, basis_string, node_entity_type, ordered_pair};
 use crate::entity::evidence_ir::{EvidenceAuthorityBasis, EvidenceExtensionValue, EvidenceRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A key value a reviewed `distinct` showed to be carried by two different
-/// entities. Solve derives no edge from it and commit writes no alias for it.
+/// A key value (authoritative, or one commit writes) that a reviewed
+/// `distinct` showed to be carried by two different entities. Solve derives no
+/// edge from it and commit writes no alias for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSolveAmbiguousKey {
     pub entity_type: String,
@@ -57,6 +58,10 @@ pub(super) fn ambiguous_key_rows(ambiguities: Ambiguities) -> Vec<SessionSolveAm
         .collect()
 }
 
+/// (entity type, namespace, value) of an observed key to the registry ID an
+/// exact lookup already answers it with.
+pub(super) type HeldKeys = BTreeMap<(String, String, String), String>;
+
 #[derive(Debug, Clone, Default)]
 struct ReviewedDistinct {
     decided_by: BTreeSet<String>,
@@ -71,6 +76,10 @@ pub(super) struct Reviews {
 }
 
 impl Reviews {
+    pub(super) fn is_distinct(&self, left: &str, right: &str) -> bool {
+        self.distinct.contains_key(&ordered_pair(left, right))
+    }
+
     pub(super) fn record(&mut self, record: &EvidenceRecord, left: &str, right: &str) {
         match record.operator.operator_id.as_str() {
             "distinct"
@@ -111,9 +120,12 @@ pub(super) enum Settlement {
         sides: Vec<Vec<String>>,
         ambiguities: Ambiguities,
     },
-    /// A reviewed pair shares a value a registry already answers by exact
-    /// lookup, so splitting here would leave it resolving to one side.
-    HeldByRegistry,
+    /// A registry already answers two reviewed-apart sides with one ID by
+    /// exact lookup, so splitting here would leave one resolving to the other.
+    HeldByRegistry {
+        /// The answer is through a key value the two sides share.
+        shared_key: bool,
+    },
 }
 
 /// Settle one component, or `None` when it stays as it is.
@@ -123,8 +135,8 @@ pub(super) fn settle(
     reviews: &Reviews,
     edge_facts: &BTreeMap<(String, String), EdgeFacts>,
     same_node_distinct: &BTreeSet<String>,
-    is_authoritative: impl Fn(&str) -> bool,
-    held_by_registry: &BTreeSet<(String, String, String)>,
+    is_identity_key: impl Fn(&str) -> bool,
+    held_by_registry: &HeldKeys,
 ) -> Option<Settlement> {
     let is_member = |key: &String| member_keys.binary_search(key).is_ok();
     let decisions = reviews
@@ -180,53 +192,106 @@ pub(super) fn settle(
     }) {
         return None;
     }
-    let mut ambiguities = Ambiguities::new();
-    for ((left, right), decision) in &decisions {
-        let (Some(left_node), Some(right_node)) = (nodes.get(left), nodes.get(right)) else {
-            continue;
-        };
-        for (namespace, values) in &left_node.observed_keys {
-            if !is_authoritative(namespace) {
-                continue;
-            }
-            let Some(others) = right_node.observed_keys.get(namespace) else {
-                continue;
-            };
-            for value in values.intersection(others) {
-                let facts = ambiguities
-                    .entry((node_entity_type(left), namespace.clone(), value.clone()))
-                    .or_default();
-                facts.surfaces.insert(left_node.surface.clone());
-                facts.surfaces.insert(right_node.surface.clone());
-                facts.decided_by.extend(decision.decided_by.iter().cloned());
-                facts
-                    .evidence_ids
-                    .extend(decision.evidence_ids.iter().cloned());
-            }
-        }
-    }
-    if ambiguities.is_empty() {
-        return None;
-    }
-    if ambiguities.keys().any(|key| held_by_registry.contains(key)) {
-        return Some(Settlement::HeldByRegistry);
-    }
-    // Every two sides need their own decision; otherwise some member's side is
-    // not determined.
     let side_ids = side_of.values().copied().collect::<BTreeSet<_>>();
-    if separated.len() != side_ids.len() * (side_ids.len() - 1) / 2 {
-        return None;
-    }
-
     let sides = side_ids
-        .into_iter()
+        .iter()
         .map(|side| {
             member_keys
                 .iter()
-                .filter(|key| side_of[key.as_str()] == side)
+                .filter(|key| side_of[key.as_str()] == *side)
                 .cloned()
-                .collect()
+                .collect::<Vec<_>>()
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let side_index = |key: &str| {
+        side_ids
+            .iter()
+            .position(|side| *side == side_of[key])
+            .unwrap_or_default()
+    };
+
+    // Two sides the registry already answers with one ID stay together there
+    // whatever this session does, so they are not split around.
+    let answers = sides
+        .iter()
+        .map(|side| registry_answers(side, nodes, held_by_registry))
+        .collect::<Vec<_>>();
+    let held = separated.iter().any(|(left, right)| {
+        let (left, right) = (
+            side_index(&member_keys[*left]),
+            side_index(&member_keys[*right]),
+        );
+        !answers[left].is_disjoint(&answers[right])
+    });
+
+    // Every value carried on two sides, not only by the pair a reviewer named:
+    // commit would otherwise write it for both.
+    let mut ambiguities = Ambiguities::new();
+    let mut shared_key_held = false;
+    for ((left, right), decision) in &decisions {
+        let (left, right) = (side_index(left), side_index(right));
+        for left_key in &sides[left] {
+            for right_key in &sides[right] {
+                let (Some(left_node), Some(right_node)) =
+                    (nodes.get(left_key), nodes.get(right_key))
+                else {
+                    continue;
+                };
+                for (namespace, values) in &left_node.observed_keys {
+                    if !is_identity_key(namespace) {
+                        continue;
+                    }
+                    let Some(others) = right_node.observed_keys.get(namespace) else {
+                        continue;
+                    };
+                    for value in values.intersection(others) {
+                        let key = (node_entity_type(left_key), namespace.clone(), value.clone());
+                        shared_key_held |= held_by_registry.contains_key(&key);
+                        let facts = ambiguities.entry(key).or_default();
+                        facts.surfaces.insert(left_node.surface.clone());
+                        facts.surfaces.insert(right_node.surface.clone());
+                        facts.decided_by.extend(decision.decided_by.iter().cloned());
+                        facts
+                            .evidence_ids
+                            .extend(decision.evidence_ids.iter().cloned());
+                    }
+                }
+            }
+        }
+    }
+    if held || shared_key_held {
+        return Some(Settlement::HeldByRegistry {
+            shared_key: shared_key_held,
+        });
+    }
+    // Every two sides need their own decision; otherwise some member's side is
+    // not determined.
+    if separated.len() != side_ids.len() * (side_ids.len() - 1) / 2 {
+        return None;
+    }
     Some(Settlement::Split { sides, ambiguities })
+}
+
+/// The registry IDs exact lookup already answers one side's spellings or keys
+/// with.
+fn registry_answers<'a>(
+    side: &[String],
+    nodes: &'a BTreeMap<String, Node>,
+    held_by_registry: &'a HeldKeys,
+) -> BTreeSet<&'a str> {
+    let mut ids = BTreeSet::new();
+    for node_key in side {
+        let Some(node) = nodes.get(node_key) else {
+            continue;
+        };
+        ids.extend(node.incumbent_canonical_id.as_deref());
+        let entity_type = node_entity_type(node_key);
+        for (namespace, values) in &node.observed_keys {
+            for value in values {
+                let key = (entity_type.clone(), namespace.clone(), value.clone());
+                ids.extend(held_by_registry.get(&key).map(String::as_str));
+            }
+        }
+    }
+    ids
 }

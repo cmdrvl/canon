@@ -1399,6 +1399,96 @@ fn an_attribute_conflict_on_the_same_pair_still_vetoes() {
     assert_eq!(solved["summary"]["accepted_tier_b"], 0);
 }
 
+#[test]
+fn a_reviewed_distinct_settles_a_derived_attribute_conflict_on_a_shared_key() {
+    let case = init(ATTRIBUTE_RULES);
+    let with_cik = |mut row: Value, maturity: &str| {
+        row["keys"] = json!({"cik": "111"});
+        row["attrs"]["maturity_date"] = json!(maturity);
+        row
+    };
+    case.ingest(&[
+        with_cik(
+            loan(
+                "r8",
+                "fundA",
+                "Project Falcon Buyer, Inc.",
+                "9.75",
+                "12500000",
+            ),
+            "2030-06-30",
+        ),
+        with_cik(
+            loan(
+                "r9",
+                "fundB",
+                "Falcon Parent Holdings (dba SkyWorks)",
+                "9.75",
+                "12500000",
+            ),
+            "2031-06-30",
+        ),
+    ]);
+    let conflict = "    - op: attribute_conflict\n      params:\n        field: maturity_date\n        comparison: date\n        score_units: \"10000\"";
+    // Maturity is what differs, so it cannot also be the blocking key.
+    let profile = attribute_profile(AGREE_PAR_ONLY, conflict)
+        .replace("[maturity_date, investment_type]", "[investment_type]");
+    let derived = case.derive(&profile, 0);
+    assert_eq!(count(&derived, "distinct"), 1, "{derived}");
+
+    let needs_human = |case: &Case| {
+        let frontier = run_json(
+            &[
+                "entity",
+                "session",
+                "frontier",
+                p(&case.session),
+                "--emit",
+                "json",
+            ],
+            0,
+        );
+        frontier["work_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["missing"] == "needs_human")
+    };
+    // The derived veto alone is not a review: it stays a contradiction.
+    let before = case.solve();
+    assert_eq!(before["summary"]["contradiction"], 1, "{before}");
+    assert_eq!(before["clusters"][0]["reason"], "distinct", "{before}");
+    assert!(before.get("ambiguous_keys").is_none(), "{before}");
+    assert!(needs_human(&case));
+
+    let review = case.root.join("review.jsonl");
+    fs::write(
+        &review,
+        format!(
+            "{}\n",
+            json!({
+                "type": "distinct",
+                "left": "r8",
+                "right": "r9",
+                "basis": {"authority": "reviewed"},
+                "source": {"channel": "human", "id": "review", "locator": "row:1",
+                           "content_hash": format!("blake3:{}", "a".repeat(64))},
+                "asserted_by": "human:reviewer"
+            })
+        ),
+    )
+    .unwrap();
+    run_json(
+        &["entity", "session", "assert", p(&case.session), p(&review)],
+        0,
+    );
+    let after = case.solve();
+    assert_eq!(after["summary"]["contradiction"], 0, "{after}");
+    assert_eq!(after["clusters"].as_array().unwrap().len(), 2, "{after}");
+    assert_eq!(after["ambiguous_keys"][0]["value"], "111", "{after}");
+    assert!(!needs_human(&case));
+}
+
 // ---------------------------------------------------------------------------
 // Person and trust names (bd-vdcw.26). All names here are invented.
 // ---------------------------------------------------------------------------

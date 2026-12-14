@@ -542,7 +542,7 @@ fn a_vetoed_pair_is_listed_once_and_not_offered_for_corroboration() {
             "type": "distinct",
             "left": "a",
             "right": "b",
-            "basis": {"authority": "reviewed"},
+            "basis": {"authority": "authoritative_incompatibility"},
             "source": {"channel": "human", "id": "review:fixture"},
             "asserted_by": "human:fixture"
         })],
@@ -583,6 +583,29 @@ fn a_vetoed_pair_is_listed_once_and_not_offered_for_corroboration() {
     assert_eq!(untouched.len(), 1);
     assert_eq!(untouched[0]["missing"], "needs_second_evidence_type");
     assert_eq!(after_items.len(), 2);
+
+    // A person answering settles it: nothing about the pair is left to ask.
+    let review = write_jsonl(
+        &temp,
+        "vetoed-review.jsonl",
+        &[json!({
+            "type": "distinct",
+            "left": "a",
+            "right": "b",
+            "basis": {"authority": "reviewed"},
+            "source": {"channel": "human", "id": "review:answer"},
+            "asserted_by": "human:fixture"
+        })],
+    );
+    assert_evidence(&session, &review);
+    let settled = solve(&session, &rules);
+    assert_eq!(settled["summary"]["contradiction"], 0);
+    assert_eq!(settled["summary"]["review"], 1);
+    let items = frontier(&session, &[]);
+    let items = items["work_items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["missing"], "needs_second_evidence_type");
+    assert!(strings(&items[0]["surfaces"]).contains(&"Lakeside Holdings".to_string()));
 }
 
 #[test]
