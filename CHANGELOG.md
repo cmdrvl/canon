@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.22.0 — 2026-12-14
+
+Changed:
+
+- A reviewed `distinct` now splits a contradiction cluster in an evidence
+  session when reviewed decisions place every member, whether the two sides
+  share an authoritative key or were joined by other positive evidence. A value
+  the two sides share is reported in `ambiguous_keys`, and commit writes no
+  alias for it. A split the registry already answers with one ID stays a
+  contradiction, with the reason named.
+
+Fixed:
+
+- `strip_footnote_marks` removes terminal footnote markers written in
+  superscript parentheses, such as `Acme Inc⁽⁷⁾`.
+- `legal_basename` strips a stacked "Company" before "Inc" or "LLC" as it does
+  "Co", so "Acme Co, Inc." and "Acme Company, Inc." share a basename. "Company"
+  is still kept before other forms, such as "ULC".
+
 ## 0.20.0 — 2026-11-30
 
 Fixed:
