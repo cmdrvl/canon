@@ -953,6 +953,14 @@ missing field is refused with `E_ENTITY_PROFILE` listing `missing` plus the
 `evidence:` block in a separate strategy file has no effect. (The shipped
 fixtures pass the profile file as the strategy, which is why that works there.)
 
+For organization comparisons, `fold_initialisms` is an optional normalized-view
+operator before `legal_basename`, for example `operators: [fold_initialisms,
+legal_basename]`. It folds runs such as `J.S.` and `J S` to `JS` while leaving
+ampersands, hyphens, and single class or series letters intact. The prepared
+view records `initialisms_folded` when it changes a name. Keep a separate raw
+view for the filed spelling. A comparison on this view is candidate evidence;
+promotion still follows the declared evidence and review rules.
+
 ### Candidate retrieval budgets
 
 Candidate budgets belong to the strategy file under `block:`, not to the

@@ -2,7 +2,7 @@
 # Name comparisons create review evidence, never an automatic alias.
 # A Holdings difference remains unresolved until independent evidence decides it.
 profile: canon_organization_name_review
-version: 0.2.0
+version: 0.3.0
 entity_type: organisation
 identity_semantics: same_legal_entity
 canonical_type: org
@@ -13,7 +13,7 @@ normalized_views:
   legal:
     operators: [legal_name_preserved]
   core:
-    operators: [legal_basename]
+    operators: [fold_initialisms, legal_basename]
   row_key:
     operators: [ascii_trim_upper]
   series:

@@ -107,6 +107,69 @@ pub fn normalize_openrefine_fingerprint(raw: &str) -> NamekitNormalization {
     normalize_text(raw, NormalizationView::OpenRefineFingerprint)
 }
 
+/// Fold runs of two or more ASCII initials separated by dots or horizontal
+/// whitespace. Other punctuation, including `&`, remains a boundary.
+pub fn fold_initialisms(raw: &str) -> Option<String> {
+    let chars = raw.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(raw.len());
+    let mut index = 0;
+    let mut changed = false;
+    while index < chars.len() {
+        if let Some((end, folded)) = initialism_at(&chars, index) {
+            output.push_str(&folded);
+            index = end;
+            changed = true;
+        } else {
+            output.push(chars[index]);
+            index += 1;
+        }
+    }
+    changed.then_some(output)
+}
+
+fn initialism_at(chars: &[char], start: usize) -> Option<(usize, String)> {
+    if !chars[start].is_ascii_alphabetic()
+        || (start > 0 && chars[start - 1].is_alphanumeric())
+        || chars
+            .get(start + 1)
+            .is_some_and(|next| next.is_alphanumeric())
+    {
+        return None;
+    }
+    let mut folded = String::from(chars[start]);
+    let mut end = start + 1;
+    loop {
+        let mut next = end;
+        while chars
+            .get(next)
+            .is_some_and(|character| matches!(character, '.' | ' ' | '\t'))
+        {
+            next += 1;
+        }
+        if next == end
+            || !chars.get(next).is_some_and(char::is_ascii_alphabetic)
+            || chars
+                .get(next + 1)
+                .is_some_and(|character| character.is_alphanumeric())
+        {
+            break;
+        }
+        folded.push(chars[next]);
+        end = next + 1;
+    }
+    if folded.len() < 2 {
+        return None;
+    }
+    if chars.get(end) == Some(&'.')
+        && !chars
+            .get(end + 1)
+            .is_some_and(|character| character.is_alphanumeric())
+    {
+        end += 1;
+    }
+    Some((end, folded))
+}
+
 fn normalize_base(raw: &str) -> (String, NormalizationFlags) {
     let mut flags = NormalizationFlags::default();
     let mut output = String::with_capacity(raw.len());
@@ -285,5 +348,52 @@ fn fold_latin_ascii(character: char) -> Option<&'static str> {
         'Ý' | 'Ŷ' | 'Ÿ' | 'ý' | 'ÿ' | 'ŷ' => Some("y"),
         'Ź' | 'Ż' | 'Ž' | 'ź' | 'ż' | 'ž' => Some("z"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod initialism_tests {
+    use super::fold_initialisms;
+
+    #[test]
+    fn folds_dotted_and_spaced_initials() {
+        for (raw, expected) in [
+            ("J.S. Held", "JS Held"),
+            ("J S Held", "JS Held"),
+            ("W R Grace", "WR Grace"),
+            ("U.S. Legal", "US Legal"),
+            ("W.R. Grace", "WR Grace"),
+            ("I.D. Images", "ID Images"),
+            ("B.C. LTD", "BC LTD"),
+            ("BDO USA P.A.", "BDO USA PA"),
+        ] {
+            assert_eq!(fold_initialisms(raw).as_deref(), Some(expected), "{raw}");
+        }
+        for compact in [
+            "JS Held",
+            "US Legal",
+            "WR Grace",
+            "ID Images",
+            "BC LTD",
+            "BDO USA PA",
+        ] {
+            assert_eq!(fold_initialisms(compact), None, "{compact}");
+        }
+    }
+
+    #[test]
+    fn keeps_non_initialism_boundaries() {
+        for raw in [
+            "A & B Partners",
+            "A-B Partners",
+            "A/B Partners",
+            "A Plus",
+            "Class A Fund",
+            "Series B Fund",
+            "Fund II",
+            "A\nB Partners",
+        ] {
+            assert_eq!(fold_initialisms(raw), None, "{raw}");
+        }
     }
 }

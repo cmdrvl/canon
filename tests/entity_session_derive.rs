@@ -1886,6 +1886,35 @@ fn organization_review_profile_finds_variants_and_preserves_distinctions() {
     let derived = case.derive(profile, 0);
     assert!(count(&derived, "name_similar") > 0, "{derived}");
     assert_eq!(count(&derived, "name_equivalent"), 0, "{derived}");
+    let surfaces = fs::read_to_string(
+        case.session
+            .join("derive-work/stages/prepare/surfaces.jsonl"),
+    )
+    .unwrap()
+    .lines()
+    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+    .collect::<Vec<_>>();
+    let view = |name: &str| {
+        surfaces
+            .iter()
+            .find(|surface| surface["primary_surface"] == name)
+            .unwrap()["normalized_views"]
+            .clone()
+    };
+    assert_eq!(view("J S Held LLC")["core"]["value"], "js held");
+    assert_eq!(view("JS Held, LLC")["core"]["value"], "js held");
+    assert!(
+        view("J S Held LLC")["core"]["reason_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "initialisms_folded")
+    );
+    assert_eq!(view("J S Held LLC")["raw"]["value"], "J S Held LLC");
+    assert_ne!(
+        view("A & B Partners LLC")["core"]["value"],
+        view("AB Partners LLC")["core"]["value"]
+    );
     let held = records_of(&case, "j1", "name_similar");
     assert!(
         held.iter().any(|record| {
@@ -1934,6 +1963,10 @@ fn organization_review_profile_never_promotes_bracketed_names_without_review() {
             "Orion Buyer, LLC (dba Pine Software)",
             json!({}),
         ),
+        observation("u1", "filing-e", "Harbor Books Inc (Pine Media)", json!({})),
+        observation("u2", "filing-f", "Harbor Books Inc.", json!({})),
+        observation("j1", "filing-g", "Cedar Holdings (Cayman)", json!({})),
+        observation("j2", "filing-h", "Cedar Holdings (USA)", json!({})),
     ]);
     let derived = case.derive(
         include_str!("../scripts/entity_sessions/organization_name_review.yaml"),
@@ -1945,7 +1978,7 @@ fn organization_review_profile_never_promotes_bracketed_names_without_review() {
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
-    for (left, right) in [("r1", "r2"), ("b1", "b2")] {
+    for (left, right) in [("r1", "r2"), ("b1", "b2"), ("u1", "u2")] {
         assert!(
             assertions
                 .iter()
@@ -1972,6 +2005,8 @@ fn organization_review_profile_never_promotes_bracketed_names_without_review() {
             "Cedar Systems, Inc. (fka River Tech, Inc.)",
         ),
         ("Orion Buyer LLC", "Orion Buyer, LLC (dba Pine Software)"),
+        ("Harbor Books Inc (Pine Media)", "Harbor Books Inc."),
+        ("Cedar Holdings (Cayman)", "Cedar Holdings (USA)"),
     ] {
         let ids = |name: &str| {
             aliases

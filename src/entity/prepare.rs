@@ -31,7 +31,10 @@ use crate::namekit::{
         LegalSuffixAnalysis, LegalSuffixProfile, analyze_legal_suffixes, normalize_legal_forms,
         normalize_legal_forms_with_bare,
     },
-    normalize::{NamekitNormalization, normalize_normality, normalize_openrefine_fingerprint},
+    normalize::{
+        NamekitNormalization, fold_initialisms, normalize_normality,
+        normalize_openrefine_fingerprint,
+    },
     security_tail::{strip_footnote_marks, strip_security_tail},
     tokenize::{NamekitTokenization, tokenize_sorted_unique},
 };
@@ -2000,6 +2003,16 @@ fn apply_configured_normalizers_with_metadata(
                     normalized.removed_tail = step.removed;
                 }
                 step.normalized
+            }
+            "fold_initialisms" => {
+                if let Some(folded) = fold_initialisms(&normalized.value) {
+                    normalized
+                        .reason_codes
+                        .push("initialisms_folded".to_string());
+                    folded
+                } else {
+                    normalized.value.clone()
+                }
             }
             "identity" => normalized.value.clone(),
             "ascii_trim_upper" => normalized.value.trim().to_ascii_uppercase(),

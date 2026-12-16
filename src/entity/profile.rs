@@ -956,6 +956,7 @@ const SUPPORTED_NORMALIZE_OPS: &[&str] = &[
     "preserve_legal_form_with_bare",
     "strip_footnote_marks",
     "strip_security_tail",
+    "fold_initialisms",
     "firm_core",
     "expand_na_abbreviation",
     "placeholder_to_null",
