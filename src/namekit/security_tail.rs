@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn strips_bdc_footnotes_but_preserves_brand_punctuation() {
+    fn strips_terminal_footnotes_but_preserves_brand_punctuation() {
         for (raw, expected, removed) in [
             ("Proofpoint, Inc.#&@", "Proofpoint, Inc.", "#&@"),
             ("BradyPLUS Holdings@", "BradyPLUS Holdings", "@"),
