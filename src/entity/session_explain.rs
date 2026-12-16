@@ -1095,7 +1095,7 @@ fn scalar_text(value: &Value) -> Option<String> {
     }
 }
 
-fn extension_value(record: &EvidenceRecord, key: &str) -> Option<Value> {
+pub(crate) fn extension_value(record: &EvidenceRecord, key: &str) -> Option<Value> {
     record.extensions.iter().find_map(|extension| {
         extension
             .payload

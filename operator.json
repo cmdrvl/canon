@@ -3507,6 +3507,12 @@
           "type": "integer"
         },
         {
+          "description": "Include discovery candidates that still need independent corroboration",
+          "flag": "--include-candidates",
+          "name": "include_candidates",
+          "type": "boolean"
+        },
+        {
           "default": "json",
           "description": "Output mode: json or summary",
           "flag": "--emit",
@@ -3543,7 +3549,7 @@
         "writes_work_dir": false
       },
       "status": "implemented",
-      "usage": "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--emit json|summary]"
+      "usage": "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--emit json|summary]"
     },
     {
       "description": "Claim a disjoint batch of unclaimed frontier items for one worker under a time-limited lease, appended to the session's frontier lease stream and bound to the current solve; items held by another live claim are skipped, an expired lease frees its items, and when nothing is claimable the output carries claim_id null and no items",
@@ -3589,6 +3595,12 @@
           "type": "integer"
         },
         {
+          "description": "Include discovery candidates that still need independent corroboration",
+          "flag": "--include-candidates",
+          "name": "include_candidates",
+          "type": "boolean"
+        },
+        {
           "default": "json",
           "description": "Output mode: json or summary",
           "flag": "--emit",
@@ -3626,7 +3638,7 @@
         "writes_work_dir": true
       },
       "status": "implemented",
-      "usage": "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--emit json|summary]"
+      "usage": "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--include-candidates] [--emit json|summary]"
     },
     {
       "description": "Release an active frontier lease so its items can be claimed again; releasing a claim that is unknown, already released or expired succeeds with released false and writes nothing",
@@ -3960,8 +3972,8 @@
       "canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]",
       "canon session status <SESSION> [--rules <RULES.yaml>] [--emit json|summary]",
       "canon session explain <SESSION> <OBS_ID|SURFACE|cluster:CLUSTER_ID> [--emit json|summary]",
-      "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--emit json|summary]",
-      "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--emit json|summary]",
+      "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--emit json|summary]",
+      "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--include-candidates] [--emit json|summary]",
       "canon session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]",
       "canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]",
       "canon session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]",

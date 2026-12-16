@@ -2123,6 +2123,10 @@ pub struct EntitySessionFrontierCli {
     #[arg(long)]
     pub limit: Option<usize>,
 
+    /// Include discovery candidates that still need independent corroboration
+    #[arg(long)]
+    pub include_candidates: bool,
+
     /// Output mode
     #[arg(long, value_enum, default_value = "json")]
     pub emit: EntityEmitMode,
@@ -2152,6 +2156,10 @@ pub struct EntitySessionFrontierClaimCli {
     /// Lease lifetime in seconds
     #[arg(long = "ttl-secs")]
     pub ttl_secs: u64,
+
+    /// Include discovery candidates after existing review and key work
+    #[arg(long)]
+    pub include_candidates: bool,
 
     /// Output mode
     #[arg(long, value_enum, default_value = "json")]

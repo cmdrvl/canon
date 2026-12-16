@@ -159,6 +159,211 @@ fn solve(session: &Path, rules: &Path) -> Value {
     )
 }
 
+#[test]
+fn discovery_candidates_are_claimable_without_granting_identity() {
+    let temp = TempDir::new().unwrap();
+    let (session, rules) = init(&temp, "discovery");
+    ingest(
+        &session,
+        &write_jsonl(
+            &temp,
+            "observations.jsonl",
+            &[
+                observation("one", "a", "J S Cedar LLC", json!({})),
+                observation("two", "b", "JS Cedarr, LLC", json!({})),
+            ],
+        ),
+    );
+    run_json(
+        &[
+            "session",
+            "derive",
+            path_str(&session),
+            "--builtin-profile",
+            "organization-name-review",
+        ],
+        0,
+    );
+    let initial = solve(&session, &rules);
+    assert_eq!(initial["summary"]["accepted_tier_b"], 0, "{initial}");
+    let untouched = run_json(
+        &["session", "commit", path_str(&session), "--bump", "patch"],
+        1,
+    );
+    assert_eq!(untouched["outcome"], "nothing_to_commit");
+    assert!(frontier(&session, &[])["discovery"].is_null());
+    let candidates = || frontier(&session, &["--include-candidates"]);
+    let view = candidates();
+    let pair = &view["discovery"]["candidates"][0];
+    let id = pair["frontier_id"].as_str().unwrap();
+    assert_eq!(pair["endpoints"], json!(["one", "two"]));
+    assert!((8_000..10_000).contains(&pair["score_units"].as_u64().unwrap()));
+    assert!(
+        pair["basis"]["rule"]
+            .as_str()
+            .unwrap()
+            .contains("string_similarity")
+    );
+    assert!(view["work_items"].as_array().unwrap().is_empty());
+    let bounded = frontier(&session, &["--include-candidates", "--limit", "0"]);
+    assert_eq!(bounded["discovery"]["eligible_pairs"], 1);
+    assert_eq!(bounded["discovery"]["omitted_pairs"], 1);
+    assert_eq!(bounded["discovery"]["candidates"], json!([]));
+    let claim = |worker: &str| {
+        run_json(
+            &[
+                "session",
+                "frontier",
+                "claim",
+                path_str(&session),
+                "--include-candidates",
+                "--worker",
+                worker,
+                "--limit",
+                "1",
+                "--ttl-secs",
+                "120",
+            ],
+            0,
+        )
+    };
+    let first = claim("one");
+    assert_eq!(first["frontier_ids"], json!([id]));
+    assert!(claim("two")["claim_id"].is_null());
+    let mut alternative = evidence("name_similar", "two", "one", "ranking");
+    alternative["basis"]["score_units"] = json!(10_000);
+    assert_evidence(&session, &write_jsonl(&temp, "rank.jsonl", &[alternative]));
+    let stale = run_json(
+        &[
+            "session",
+            "frontier",
+            path_str(&session),
+            "--include-candidates",
+        ],
+        2,
+    );
+    assert_eq!(stale["refusal"]["detail"]["reason"], "stale_solve");
+    solve(&session, &rules);
+    assert_eq!(
+        candidates()["discovery"]["candidates"][0]["frontier_id"],
+        id
+    );
+    assert_eq!(
+        candidates()["discovery"]["candidates"][0]["score_units"],
+        10_000
+    );
+    assert!(claim("three")["claim_id"].is_null());
+    run_json(
+        &[
+            "session",
+            "frontier",
+            "release",
+            path_str(&session),
+            "--claim-id",
+            first["claim_id"].as_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(claim("four")["frontier_ids"], json!([id]));
+    assert_evidence(
+        &session,
+        &write_jsonl(
+            &temp,
+            "proof.jsonl",
+            &[
+                evidence("attribute_agreement", "one", "two", "a"),
+                evidence("same_slot", "one", "two", "b"),
+            ],
+        ),
+    );
+    assert_eq!(solve(&session, &rules)["summary"]["accepted_tier_b"], 1);
+    assert_eq!(candidates()["discovery"]["candidates"], json!([]));
+}
+
+#[test]
+fn discovery_respects_a_cannot_link_across_an_accepted_alias() {
+    let temp = TempDir::new().unwrap();
+    let (session, rules) = init(&temp, "discovery-veto");
+    ingest(
+        &session,
+        &write_jsonl(
+            &temp,
+            "observations.jsonl",
+            &[
+                observation("a", "a", "Cedar LLC", json!({})),
+                observation("b", "b", "Cedar Company", json!({})),
+                observation("c", "c", "Cedar Holdings LLC", json!({})),
+            ],
+        ),
+    );
+    let similar = evidence("name_similar", "a", "c", "comparison");
+    assert_evidence(&session, &write_jsonl(&temp, "similar.jsonl", &[similar]));
+    solve(&session, &rules);
+    assert_eq!(
+        frontier(&session, &["--include-candidates"])["discovery"]["eligible_pairs"],
+        1
+    );
+    let mut veto = evidence("distinct", "b", "c", "review");
+    veto["basis"]["authority"] = json!("reviewed");
+    let mut alias = evidence("asserted_alias", "a", "b", "review");
+    alias["asserted_by"] = json!("human:test-reviewer");
+    assert_evidence(&session, &write_jsonl(&temp, "veto.jsonl", &[alias, veto]));
+    assert_eq!(solve(&session, &rules)["summary"]["accepted_tier_a"], 1);
+    let view = frontier(&session, &["--include-candidates"]);
+    assert_eq!(view["discovery"]["eligible_pairs"], 0, "{view}");
+}
+
+#[test]
+fn discovery_budget_preserves_room_for_another_name_family() {
+    let temp = TempDir::new().unwrap();
+    let (session, rules) = init(&temp, "discovery-budget");
+    let rows = (0..104)
+        .map(|index| {
+            observation(
+                &format!("row-{index}"),
+                "a",
+                &format!("Company {index}"),
+                json!({}),
+            )
+        })
+        .collect::<Vec<_>>();
+    ingest(&session, &write_jsonl(&temp, "rows.jsonl", &rows));
+    let mut comparisons = (1..102)
+        .map(|index| {
+            let mut record = evidence("name_similar", "row-0", &format!("row-{index}"), "a");
+            record["basis"]["score_units"] = json!(10_000 - index);
+            record
+        })
+        .collect::<Vec<_>>();
+    comparisons.push(evidence("name_similar", "row-102", "row-103", "a"));
+    assert_evidence(
+        &session,
+        &write_jsonl(&temp, "comparisons.jsonl", &comparisons),
+    );
+    solve(&session, &rules);
+    let view = frontier(&session, &["--include-candidates", "--limit", "2"]);
+    let discovery = &view["discovery"];
+    assert_eq!(discovery["eligible_pairs"], 102, "{discovery}");
+    assert_eq!(discovery["omitted_pairs"], 100, "{discovery}");
+    assert_eq!(
+        discovery["candidates"][0]["endpoints"],
+        json!(["row-0", "row-1"])
+    );
+    assert_eq!(
+        discovery["candidates"][1]["endpoints"],
+        json!(["row-102", "row-103"])
+    );
+    let default_limit = frontier(&session, &["--include-candidates"]);
+    assert_eq!(
+        default_limit["discovery"]["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        100
+    );
+    assert_eq!(default_limit["discovery"]["omitted_pairs"], 2);
+}
+
 fn frontier(session: &Path, extra: &[&str]) -> Value {
     let mut args = vec!["entity", "session", "frontier", path_str(session)];
     args.extend_from_slice(extra);

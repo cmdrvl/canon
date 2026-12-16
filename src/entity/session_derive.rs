@@ -1135,19 +1135,22 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
                 (DerivedKind::NameEquivalent, Some((_, view))) => steps_for(view, left, right),
                 _ => Vec::new(),
             };
-            push(
-                assertion_line(
-                    kind,
-                    &hit.operator_id,
-                    &hit.namespace,
-                    &profile_hash,
-                    left,
-                    right,
-                    &steps,
-                    &hit.explanation,
-                ),
-                &mut lines,
+            let mut assertion = assertion_line(
+                kind,
+                &hit.operator_id,
+                &hit.namespace,
+                &profile_hash,
+                left,
+                right,
+                &steps,
+                &hit.explanation,
             );
+            if matches!(kind, DerivedKind::NameSimilar | DerivedKind::ValueSimilar)
+                && (request.profile.is_some() || request.builtin_profile.is_some())
+            {
+                assertion["basis"]["score_units"] = json!(hit.score_units.as_u32());
+            }
+            push(assertion, &mut lines);
         }
         if !agreeing.is_empty() {
             push(

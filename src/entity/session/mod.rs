@@ -58,6 +58,7 @@ pub use status::{
     SESSION_STATUS_VERSION, SessionStatusOutput, SessionStatusRequest, session_status,
 };
 
+pub(crate) const DISCOVERY_ELIGIBILITY_PATH: &str = "solve/discovery-evidence-ids.json";
 pub const SESSION_SOLVE_VERSION: &str = "canon.entity.session.solve.v1";
 pub const SESSION_SOLVE_STREAM_ID: &str = "entity-session-solve";
 const SESSION_PUBLICATION_STAGE: &str = "session";
@@ -385,11 +386,16 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
     publish_solve(&session, artifact, &request.rules)
 }
 
+struct ComputedSolve {
+    artifact: SessionSolveArtifact,
+    discovery_evidence_ids: Option<Vec<String>>,
+}
+
 fn compute_solve(
     session: &Path,
     rules: SessionRules,
     rules_hash: String,
-) -> Result<SessionSolveArtifact, Refusal> {
+) -> Result<ComputedSolve, Refusal> {
     let manifest = read_manifest(session)?;
     let observations_snapshot =
         open_required_stream(session, SESSION_OBSERVATIONS_STREAM_ID, "observations")?;
@@ -629,6 +635,7 @@ fn compute_solve(
         .map(|record| (record.evidence_id.clone(), unit_evidence_info(record)))
         .collect::<BTreeMap<_, _>>();
     let mut dangling_evidence_count = 0;
+    let mut discovery_edges = Vec::new();
     let mut grain_mismatches: Vec<SessionSolveContradiction> = Vec::new();
     for record in evidence {
         let Some((left_target_id, right_target_id)) = pair_target(&record) else {
@@ -729,6 +736,9 @@ fn compute_solve(
         }
         reviews.record(&record, &left_node, &right_node);
         let (left, right) = ordered_pair(&left_node, &right_node);
+        if evidence_type == "name_similar" {
+            discovery_edges.push((record.evidence_id.clone(), (left.clone(), right.clone())));
+        }
         let facts = edge_facts
             .entry((left.clone(), right.clone()))
             .or_insert_with(|| EdgeFacts {
@@ -982,6 +992,8 @@ fn compute_solve(
             keys.retain(|_, values| !values.is_empty());
         }
     }
+    let mut component_by_node = BTreeMap::new();
+    let mut discovery_components = Vec::new();
     for (member_keys, violated, held_by_registry, split) in components {
         let cluster_id = cluster_id(&member_keys);
         let member_nodes = member_keys
@@ -1199,6 +1211,13 @@ fn compute_solve(
             summary.oversized_cluster += 1;
         } else {
             summary.standalone += 1;
+        }
+        if !discovery_edges.is_empty() {
+            let index = discovery_components.len();
+            for key in member_keys {
+                component_by_node.insert(key, index);
+            }
+            discovery_components.push((outcome, member_nodes));
         }
         clusters.push(SessionSolveCluster {
             cluster_id,
@@ -1440,6 +1459,62 @@ fn compute_solve(
         &unit_evidence,
         &rules.authoritative_keys,
     );
+    let discovery_evidence_ids = (!discovery_edges.is_empty()).then(|| {
+        let component_pair = |left: &str, right: &str| {
+            let left = *component_by_node.get(left)?;
+            let right = *component_by_node.get(right)?;
+            Some(if left < right {
+                (left, right)
+            } else {
+                (right, left)
+            })
+        };
+        let blocked: BTreeSet<_> = edge_facts
+            .values()
+            .filter(|facts| {
+                !facts.relation.is_empty()
+                    || facts
+                        .evidence_types
+                        .iter()
+                        .any(|kind| DISTINCT_TYPES.contains(&kind.as_str()))
+            })
+            .filter_map(|facts| component_pair(&facts.left, &facts.right))
+            .chain(
+                separated_pairs
+                    .iter()
+                    .filter_map(|(left, right)| component_pair(left, right)),
+            )
+            .collect();
+        let mut ids = discovery_edges
+            .into_iter()
+            .filter_map(|(id, (left, right))| {
+                let (a, b) = component_pair(&left, &right)?;
+                let (a_outcome, a_nodes) = &discovery_components[a];
+                let (b_outcome, b_nodes) = &discovery_components[b];
+                if a == b
+                    || blocked.contains(&(a, b))
+                    || [a_outcome, b_outcome]
+                        .iter()
+                        .any(|outcome| matches!(**outcome, "contradiction" | "oversized_cluster"))
+                    || [a_outcome, b_outcome]
+                        .iter()
+                        .all(|outcome| matches!(**outcome, "accepted" | "resolved_existing"))
+                    || tiered_edges.get(&(left.clone(), right.clone())) == Some(&EdgeTier::C)
+                    || a_nodes.iter().any(|a| {
+                        b_nodes
+                            .iter()
+                            .any(|b| nodes_are_related(Some(a), Some(b), &related_pairs))
+                    })
+                {
+                    return None;
+                }
+                let members: Vec<_> = a_nodes.iter().chain(b_nodes).copied().collect();
+                (!component_has_key_conflict(&members, &rules)).then_some(id)
+            })
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    });
     let artifact = SessionSolveArtifact {
         version: SESSION_SOLVE_VERSION.to_string(),
         inputs: SessionSolveInputs {
@@ -1463,7 +1538,10 @@ fn compute_solve(
         shared_names,
         ambiguous_keys: settle::ambiguous_key_rows(ambiguities),
     };
-    Ok(artifact)
+    Ok(ComputedSolve {
+        artifact,
+        discovery_evidence_ids,
+    })
 }
 
 fn solve_policy_fingerprint() -> String {
@@ -1472,9 +1550,13 @@ fn solve_policy_fingerprint() -> String {
 
 fn publish_solve(
     session: &Path,
-    artifact: SessionSolveArtifact,
+    computed: ComputedSolve,
     rules_path: &Path,
 ) -> Result<SessionSolveOutput, Refusal> {
+    let ComputedSolve {
+        artifact,
+        discovery_evidence_ids,
+    } = computed;
     let bytes = serde_json::to_vec(&artifact).map_err(|error| {
         solve_refusal(
             format!("Failed to serialize session solve artifact: {error}"),
@@ -1492,10 +1574,16 @@ fn publish_solve(
             content_hash: generation_id.clone(),
         });
     }
+    let previous = open_optional_stream(session, SESSION_SOLVE_STREAM_ID)?;
+    let omit_discovery = discovery_evidence_ids.is_none()
+        && previous.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .read_logical_file(DISCOVERY_ELIGIBILITY_PATH)
+                .is_some()
+        });
     let request = EntityPublicationRequest {
         stream_id: SESSION_SOLVE_STREAM_ID.to_string(),
-        supersedes_generation_id: open_optional_stream(session, SESSION_SOLVE_STREAM_ID)?
-            .map(|snapshot| snapshot.generation_id),
+        supersedes_generation_id: previous.map(|snapshot| snapshot.generation_id),
         request_fingerprint: solve_policy_fingerprint(),
         cache_mode: "disabled".to_string(),
         cache_status: "cold_start".to_string(),
@@ -1509,6 +1597,14 @@ fn publish_solve(
                 SESSION_SOLVE_VERSION,
                 bytes,
             )];
+            if let Some(ids) = &discovery_evidence_ids {
+                files.push(EntityPublicationFileInput::new(
+                    DISCOVERY_ELIGIBILITY_PATH,
+                    SESSION_PUBLICATION_STAGE,
+                    SESSION_SOLVE_VERSION,
+                    serde_json::to_vec(ids).expect("discovery evidence IDs serialize"),
+                ));
+            }
             // The rule table text the solve ran under, so an evidence closure
             // can carry the text whose hash is `rules_hash`.
             if let Ok(rules_text) = fs::read(rules_path) {
@@ -1521,7 +1617,11 @@ fn publish_solve(
             }
             files
         },
-        omit_logical_paths: Vec::new(),
+        omit_logical_paths: if omit_discovery {
+            vec![DISCOVERY_ELIGIBILITY_PATH.to_string()]
+        } else {
+            Vec::new()
+        },
     };
     let receipt = publish_stream_patch(session, request).map_err(|error| {
         solve_refusal(
@@ -1676,7 +1776,7 @@ pub fn commit(
         if rules_hash != artifact.inputs.rules_hash {
             return Err(legacy_tier_b_refusal());
         }
-        let checked = compute_solve(&session, rules, rules_hash)?;
+        let checked = compute_solve(&session, rules, rules_hash)?.artifact;
         let checked_clusters = checked
             .clusters
             .iter()
@@ -3248,7 +3348,7 @@ fn read_evidence(
 
 /// Read, validate and deduplicate the session's evidence, keeping for each
 /// record only what `keep` returns. One value per evidence id, in id order.
-fn read_evidence_as<T>(
+pub(crate) fn read_evidence_as<T>(
     snapshot: &EntityPublicationSnapshot,
     keep: impl Fn(crate::entity::evidence_ir::EvidenceRecord) -> T,
 ) -> Result<Vec<T>, Refusal> {

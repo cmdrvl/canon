@@ -996,6 +996,7 @@ canon session derive "default session" --emit summary
 canon session derive "review session" --builtin-profile organization-name-review --emit summary
 canon session solve "review session" --rules rules.yaml --emit summary
 canon session explain "review session" original --emit json
+canon session frontier "review session" --seed-entity "J S Cedar LLC" --include-candidates --limit 10
 ```
 
 The organization profile compares the initialism spellings in the first two
@@ -1004,6 +1005,20 @@ basis. The solve summary shows zero accepted identities. The Holdings row
 remains separate. To establish identity, supply independent eligible evidence
 through `session assert` and solve again. Commit is a separate command that
 writes accepted decisions to the bound registry.
+
+To take an item for investigation, run
+`canon session frontier claim "review session" --include-candidates --worker reviewer --limit 1 --ttl-secs 300`.
+Look at the candidate's observation IDs, comparison basis and source
+references, then use `session explain` with either observation ID. A score
+gives the strength of the name comparison. To settle the candidate, use
+`session assert "review session" evidence.jsonl` with qualifying evidence
+from independent sources and rerun `session solve`. Release the lease with
+`session frontier release "review session" --claim-id <CLAIM_ID>`.
+
+The discovery list appears when explicitly requested. It can be empty when
+the session has no eligible unresolved comparisons. After upgrading an
+older session, rerun solve to build its discovery list. Check
+`discovery.omitted_pairs` for candidates outside the current review budget.
 
 For your own data, provide an observation ID, organization type, surface and
 source record for each observation. Keep source ancestry when available and

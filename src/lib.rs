@@ -978,6 +978,7 @@ fn run_session_command(session: &crate::cli::EntitySessionCommand) -> Result<u8,
                     frontier.seed_entity.clone(),
                     frontier.shard,
                     frontier.limit,
+                    frontier.include_candidates,
                     matches!(frontier.emit, EntityEmitMode::Summary),
                 ),
                 None => Err(std::io::Error::new(
@@ -994,6 +995,7 @@ fn run_session_command(session: &crate::cli::EntitySessionCommand) -> Result<u8,
             next.seed_entity.clone(),
             None,
             None,
+            false,
             true,
         ),
         EntitySessionSubcommand::Sample(sample) => run_entity_session_sample_command(sample),
@@ -1260,12 +1262,14 @@ fn run_entity_session_frontier_command(
     seed_entity: Option<String>,
     shard: Option<entity::session_frontier::FrontierShard>,
     limit: Option<usize>,
+    include_candidates: bool,
     summary_mode: bool,
 ) -> Result<u8, Box<dyn Error>> {
     let result = entity::session_frontier::frontier_partitioned(
         entity::session_frontier::SessionFrontierRequest {
             session: session.to_path_buf(),
             seed_entity,
+            include_candidates,
         },
         shard,
         limit,
@@ -1293,6 +1297,7 @@ fn run_entity_session_frontier_claim_command(
             worker: claim.worker.clone(),
             limit: claim.limit,
             ttl_secs: claim.ttl_secs,
+            include_candidates: claim.include_candidates,
         },
     );
     let summary_mode = matches!(claim.emit, EntityEmitMode::Summary);

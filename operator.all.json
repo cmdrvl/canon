@@ -70,8 +70,8 @@
       "canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]",
       "canon session status <SESSION> [--rules <RULES.yaml>] [--emit json|summary]",
       "canon session explain <SESSION> <OBS_ID|SURFACE|cluster:CLUSTER_ID> [--emit json|summary]",
-      "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--emit json|summary]",
-      "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--emit json|summary]",
+      "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--emit json|summary]",
+      "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--include-candidates] [--emit json|summary]",
       "canon session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]",
       "canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]",
       "canon session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]",
@@ -8502,7 +8502,7 @@
     },
     {
       "name": "session frontier",
-      "usage": "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--emit json|summary]",
+      "usage": "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--emit json|summary]",
       "description": "State what the recorded solve still leaves unresolved as data: coverage per key family and source, unresolved keys, review items grouped by missing condition with the evidence types that would settle each, terminal rows, and the prior observations a same_slot would need; bound to a current solve; --shard INDEX/TOTAL selects one deterministic shard and --limit caps the items after sharding; the claim and release subcommands hand disjoint batches to parallel workers",
       "output_mode": "mixed",
       "output_schema": "canon.entity.session.frontier.v1",
@@ -8571,6 +8571,12 @@
           "description": "Return at most this many frontier items after sharding"
         },
         {
+          "name": "include_candidates",
+          "flag": "--include-candidates",
+          "type": "boolean",
+          "description": "Include discovery candidates that still need independent corroboration"
+        },
+        {
           "name": "emit",
           "flag": "--emit",
           "type": "string",
@@ -8586,7 +8592,7 @@
     },
     {
       "name": "session frontier claim",
-      "usage": "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--emit json|summary]",
+      "usage": "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--include-candidates] [--emit json|summary]",
       "description": "Claim a disjoint batch of unclaimed frontier items for one worker under a time-limited lease, appended to the session's frontier lease stream and bound to the current solve; items held by another live claim are skipped, an expired lease frees its items, and when nothing is claimable the output carries claim_id null and no items",
       "output_mode": "mixed",
       "output_schema": "canon.entity.session.frontier.claims.v1",
@@ -8652,6 +8658,12 @@
           "type": "integer",
           "required": true,
           "description": "Lease lifetime in seconds; must be greater than zero"
+        },
+        {
+          "name": "include_candidates",
+          "flag": "--include-candidates",
+          "type": "boolean",
+          "description": "Include discovery candidates that still need independent corroboration"
         },
         {
           "name": "emit",

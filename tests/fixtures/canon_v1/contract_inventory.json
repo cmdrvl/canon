@@ -1485,6 +1485,7 @@
     { "id": "canon.entity.session.frontier.claims.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.frontier.claims.receipt.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.frontier.item.v1", "family": "entity", "action": "preserve" },
+    { "id": "canon.session.discovery.pair.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.frontier.key.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.sample.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.entity-types.v1", "family": "entity", "action": "preserve" },

@@ -10,13 +10,9 @@ The output is a worklist. It never asserts identity or changes a registry.
 import argparse
 import csv
 import json
-import re
 import subprocess
 from collections import defaultdict
 from pathlib import Path
-
-SCORE = re.compile(r"\bscore_units=(\d+)\b")
-
 
 def canon_json(binary, *args):
     result = subprocess.run([str(binary), *map(str, args)], capture_output=True, text=True)
@@ -35,28 +31,14 @@ def read_rows(session):
     return {row["obs_id"]: row for row in rows}
 
 
-def pending_pairs(session, frontier, rows):
+def pending_pairs(frontier, rows):
     pending = {}
-    vetoes = set()
-    with (session / "derive-work/assertions.jsonl").open(encoding="utf8") as stream:
-        for line in stream:
-            item = json.loads(line)
-            left, right = item.get("left"), item.get("right")
-            if left not in rows or right not in rows or left == right:
-                continue
-            key = pair(left, right)
-            if item["type"] in ("distinct", "related"):
-                vetoes.add(key)
-            if item["type"] != "name_similar":
-                continue
-            basis = item.get("basis", {})
-            match = SCORE.search(basis.get("explanation", ""))
-            if match is None:
-                continue
-            candidate = dict(left=key[0], right=key[1],
-                             score_units=int(match.group(1)), basis=basis)
-            if key not in pending or candidate["score_units"] > pending[key]["score_units"]:
-                pending[key] = candidate
+    for item in frontier["discovery"]["candidates"]:
+        left, right = item["endpoints"]
+        if left in rows and right in rows:
+            pending[pair(left, right)] = dict(
+                left=left, right=right, score_units=item["score_units"], basis=item["basis"],
+            )
     for work in frontier["work_items"]:
         if (len(work["observations"]) != 2 or work["observations_truncated"]
                 or work["cannot_link_vetoes"]):
@@ -69,7 +51,7 @@ def pending_pairs(session, frontier, rows):
                                                  score_units=None, basis=None))
         candidate["frontier"] = dict(id=work["frontier_id"], missing=work["missing"],
                                      existing_partial_evidence=work["existing_partial_evidence"])
-    return [item for key, item in pending.items() if key not in vetoes]
+    return list(pending.values())
 
 
 def rank(item):
@@ -125,9 +107,9 @@ def diverse_order(candidates):
 
 
 def worklist(session, binary, limit):
-    frontier = canon_json(binary, "session", "frontier", session, "--emit", "json")
+    frontier = canon_json(binary, "session", "frontier", session, "--include-candidates", "--emit", "json")
     rows = read_rows(session)
-    candidates = pending_pairs(session, frontier, rows)
+    candidates = pending_pairs(frontier, rows)
     for item in candidates:
         item["rank_signals"] = location_signals(rows[item["left"]], rows[item["right"]])
     explanation = {}

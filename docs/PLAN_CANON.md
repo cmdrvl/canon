@@ -176,8 +176,8 @@ canon session rules validate <RULES.yaml> [--emit json|summary]
 canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]
 canon session status <SESSION> [--rules <RULES.yaml>] [--emit json|summary]
 canon session explain <SESSION> <OBS_ID|SURFACE|cluster:CLUSTER_ID> [--emit json|summary]
-canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--emit json|summary]
-canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--emit json|summary]
+canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--emit json|summary]
+canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--include-candidates] [--emit json|summary]
 canon session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]
 canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]
 canon session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]
@@ -324,10 +324,11 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 - the `canon.entity.session.commit.v1` receipt hands the driver what to publish, in each `registries[]` entry (a commit spans several registries, so the blocks are per registry): `base` and `new` (`{version, content_hash, package_digest}` before and after), `changed_files` (`{path, change, blake3_before, blake3_after}` for exactly the files whose bytes differ, sidecar-only changes included), `closures` (`{outcome_ref, closure_hash, ref}` for the entries this commit wrote, `ref` being the pinned reference above), `commit_closure_hash` over them, and `export_command`, the argv that builds `<version>/search.sqlite`; the stored receipt and the CLI output carry the same blocks; `nothing_to_commit` and `already_committed` report `base` equal to `new`, `changed_files: []` and `closures: []`
 - reads only; canon uploads, syncs and publishes nothing
 
-`canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--emit json|summary]` and `canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]`
+`canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--include-candidates] [--emit json|summary]` and `canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]`
 - `canon.entity.session.frontier.v1`, bound to `solve_hash`, refuses (`stale_solve`) when the solve is stale; reads only, offline
 - `coverage[{key_family, source, attempted, supported, conflicted, unresolved}]`, `unresolved_keys[{namespace, value, surfaces, sources}]`, `components[{group_id, missing, settles_with, items, surfaces, observation_count}]` grouped by `needs_authoritative_key`, `needs_second_evidence_type`, `needs_independent_origin` and `needs_human` (the first three are the solve's `missing` values), `terminal[{reason, count}]`, and `history_requests[{group_id, need: prior_observations, scope, before, settles_with}]`; order is by group id, no score or rank; no field names a command
 - `--seed-entity` restricts the frontier to the seed's neighbourhood and adds `seed{unresolved_keys, unresolved_spellings, unresolved_units, history_requests}`
+- `--include-candidates` adds a separate `discovery` list to frontier and lets claim assign candidates after ordinary work. Solve records eligible similarity evidence IDs alongside the solve generation, after applying the same component, relation and cannot-link constraints. Frontier binds each lease to the observation pair, ranks by typed scores when present, and reports pairs omitted from the review budget. Candidates require independent corroboration.
 - `next` is the same data rendered as plain lines (equal to `frontier --emit summary`)
 - `--shard INDEX/TOTAL` selects one deterministic shard of the frontier and `--limit` caps the items after sharding, so parallel workers can partition the same solve without coordination
 - `frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <S>` appends a time-limited lease for a disjoint batch to the session's frontier lease stream and emits `canon.entity.session.frontier.claims.v1` (`claim_id` is null when nothing is claimable); `frontier release <SESSION> --claim-id <ID>` ends a lease early (`released` is false for an unknown, released or expired claim); both write only the session work directory, bound to the current `solve_hash`

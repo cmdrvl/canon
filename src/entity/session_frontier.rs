@@ -14,18 +14,24 @@
 use crate::{
     Refusal,
     entity::{
+        evidence_ir::{EvidenceProvenanceRef, EvidenceTarget},
         publication::{
             EntityPublicationErrorKind, EntityPublicationFileInput, EntityPublicationRequest,
             EntityPublicationUpstreamRef, open_current_stream_generation,
             publish_stream_patch_at_head,
         },
-        session::{SESSION_SOLVE_STREAM_ID, SessionSolveArtifact, SessionSolveCluster},
+        session::{
+            DISCOVERY_ELIGIBILITY_PATH, SESSION_SOLVE_STREAM_ID, SessionSolveArtifact,
+            SessionSolveCluster, read_evidence_as,
+        },
         session_explain::{
-            ObservationView, TIER_B_TYPES, explain_refusal, open_stream, read_observations,
-            read_solve_hashed, stale_reasons,
+            ObservationView, TIER_B_TYPES, explain_refusal, extension_value, open_stream,
+            read_observations, read_solve_hashed, stale_reasons,
         },
     },
-    session::{SESSION_MANIFEST_STREAM_ID, SESSION_OBSERVATIONS_STREAM_ID},
+    session::{
+        SESSION_EVIDENCE_STREAM_ID, SESSION_MANIFEST_STREAM_ID, SESSION_OBSERVATIONS_STREAM_ID,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -53,6 +59,7 @@ const UNKNOWN_SOURCE: &str = "<unknown>";
 pub struct SessionFrontierRequest {
     pub session: PathBuf,
     pub seed_entity: Option<String>,
+    pub include_candidates: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,12 +103,33 @@ pub struct SessionFrontierOutput {
     pub components: Vec<FrontierComponent>,
     /// Stable, bounded work payloads suitable for handing to an agent.
     pub work_items: Vec<FrontierWorkItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<FrontierDiscovery>,
     pub terminal: Vec<FrontierTerminal>,
     pub history_requests: Vec<FrontierHistoryRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<FrontierSeed>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partition: Option<FrontierPartition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FrontierDiscovery {
+    pub eligible_pairs: usize,
+    pub omitted_pairs: usize,
+    pub candidates: Vec<FrontierCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FrontierCandidate {
+    pub frontier_id: String,
+    pub endpoints: [String; 2],
+    pub surfaces: [String; 2],
+    pub evidence_id: String,
+    pub score_units: Option<u32>,
+    pub basis: Option<serde_json::Value>,
+    pub provenance: Vec<EvidenceProvenanceRef>,
+    pub missing: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -146,6 +174,7 @@ pub struct SessionFrontierClaimRequest {
     pub worker: String,
     pub limit: usize,
     pub ttl_secs: u64,
+    pub include_candidates: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +193,8 @@ pub struct SessionFrontierClaimOutput {
     pub frontier_ids: Vec<String>,
     pub work_items: Vec<FrontierWorkItem>,
     pub unresolved_keys: Vec<FrontierUnresolvedKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<FrontierCandidate>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -276,6 +307,23 @@ impl SessionFrontierOutput {
             self.solve_hash,
             self.components.len()
         )];
+        if let Some(discovery) = &self.discovery {
+            lines.push(format!(
+                "discovery eligible_pairs={} shown={} omitted_pairs={}",
+                discovery.eligible_pairs,
+                discovery.candidates.len(),
+                discovery.omitted_pairs
+            ));
+            for candidate in &discovery.candidates {
+                lines.push(format!(
+                    "candidate id={} left={} right={} missing={}",
+                    candidate.frontier_id,
+                    quoted(&candidate.surfaces[0]),
+                    quoted(&candidate.surfaces[1]),
+                    candidate.missing
+                ));
+            }
+        }
         for group in &self.components {
             lines.push(format!(
                 "group id={} items={} surfaces={} observations={} settles_with={}",
@@ -384,15 +432,38 @@ pub fn frontier_partitioned(
         ));
     }
     let snapshot = open_stream(&session, SESSION_OBSERVATIONS_STREAM_ID)?;
+    if request.include_candidates && snapshot.generation_id != solve.inputs.observations_generation
+    {
+        return Err(explain_refusal(
+            "The observation generation changed while reading discovery candidates",
+            json!({"reason": "stale_solve", "writes_performed": false}),
+            "Run canon session solve, then rerun frontier",
+        ));
+    }
     let observations = read_observations(&snapshot)?;
-    build_frontier(
+    let mut output = build_frontier(
         &solve,
         &solve_hash,
         &observations,
         request.seed_entity.as_deref(),
         shard,
         limit,
-    )
+    )?;
+    if request.include_candidates {
+        let remaining = limit.map(|limit| {
+            limit.saturating_sub(output.work_items.len() + output.unresolved_keys.len())
+        });
+        output.discovery = Some(discovery_candidates(
+            &session,
+            &solve,
+            &solve_hash,
+            &observations,
+            request.seed_entity.as_deref(),
+            shard,
+            remaining,
+        )?);
+    }
+    Ok(output)
 }
 
 pub fn claim_frontier(
@@ -417,6 +488,7 @@ pub fn claim_frontier(
         SessionFrontierRequest {
             session: session.clone(),
             seed_entity: None,
+            include_candidates: request.include_candidates,
         },
         None,
         None,
@@ -435,6 +507,14 @@ pub fn claim_frontier(
         .collect::<Vec<_>>();
     frontier_ids.sort();
     frontier_ids.dedup();
+    if let Some(discovery) = &frontier.discovery {
+        frontier_ids.extend(
+            discovery
+                .candidates
+                .iter()
+                .map(|row| row.frontier_id.clone()),
+        );
+    }
 
     for attempt in 0..SESSION_FRONTIER_CLAIMS_MAX_ATTEMPTS {
         let now = unix_time_secs()?;
@@ -469,6 +549,7 @@ pub fn claim_frontier(
                 frontier_ids: Vec::new(),
                 work_items: Vec::new(),
                 unresolved_keys: Vec::new(),
+                candidates: request.include_candidates.then(Vec::new),
             });
         }
         let claim_material = serde_json::to_vec(&(
@@ -508,6 +589,13 @@ pub fn claim_frontier(
                         .into_iter()
                         .filter(|key| selected.contains(&key.frontier_id))
                         .collect(),
+                    candidates: frontier.discovery.map(|discovery| {
+                        discovery
+                            .candidates
+                            .into_iter()
+                            .filter(|row| selected.contains(&row.frontier_id))
+                            .collect()
+                    }),
                 });
             }
             Err(error) if error.is_stream_head_conflict() => {
@@ -997,6 +1085,7 @@ pub(crate) fn build_frontier(
         unresolved_keys,
         components,
         work_items,
+        discovery: None,
         terminal,
         history_requests,
         seed: seed_block,
@@ -1044,6 +1133,167 @@ fn item_frontier_id(item: &Item) -> String {
     ))
     .expect("frontier identity fields serialize");
     format!("frontier:{}", blake3::hash(&material).to_hex())
+}
+
+const MAX_DISCOVERY_CANDIDATES: usize = 100;
+
+fn discovery_candidates(
+    session: &Path,
+    solve: &SessionSolveArtifact,
+    solve_hash: &str,
+    observations: &[ObservationView],
+    seed_entity: Option<&str>,
+    shard: Option<FrontierShard>,
+    limit: Option<usize>,
+) -> Result<FrontierDiscovery, Refusal> {
+    let empty = FrontierDiscovery {
+        eligible_pairs: 0,
+        omitted_pairs: 0,
+        candidates: Vec::new(),
+    };
+    let published = open_stream(session, SESSION_SOLVE_STREAM_ID)?;
+    if published
+        .read_logical_file("solve/solve.json")
+        .map(crate::witness::hash_bytes)
+        .as_deref()
+        != Some(solve_hash)
+    {
+        return Err(explain_refusal(
+            "The solve changed while reading discovery candidates",
+            json!({"reason": "stale_solve", "writes_performed": false}),
+            "Rerun frontier",
+        ));
+    }
+    let Some(ids) = published.read_logical_file(DISCOVERY_ELIGIBILITY_PATH) else {
+        return Ok(empty);
+    };
+    let ids: BTreeSet<String> = serde_json::from_slice(ids).map_err(|error| {
+        explain_refusal(
+            format!("Unable to read discovery evidence IDs: {error}"),
+            json!({"writes_performed": false}),
+            "Run canon session solve, then rerun frontier",
+        )
+    })?;
+    if ids.is_empty() {
+        return Ok(empty);
+    }
+    let Some(generation) = &solve.inputs.evidence_generation else {
+        return Ok(empty);
+    };
+    let snapshot = open_stream(session, SESSION_EVIDENCE_STREAM_ID)?;
+    if &snapshot.generation_id != generation {
+        return Err(explain_refusal(
+            "The evidence generation changed while reading discovery candidates",
+            json!({"reason": "stale_solve", "writes_performed": false}),
+            "Run canon session solve, then rerun frontier",
+        ));
+    }
+    let seed = seed_entity
+        .map(|query| resolve_seed(solve, observations, query))
+        .transpose()?;
+    let by_id: BTreeMap<_, _> = observations
+        .iter()
+        .map(|row| (row.obs_id.as_str(), row))
+        .collect();
+    let ordered = |left: &str, right: &str| {
+        if left <= right {
+            [left.to_string(), right.to_string()]
+        } else {
+            [right.to_string(), left.to_string()]
+        }
+    };
+    let records = read_evidence_as(&snapshot, |record| {
+        ids.contains(&record.evidence_id).then_some(record)
+    })?;
+    let mut pairs: BTreeMap<_, FrontierCandidate> = BTreeMap::new();
+    for record in records.into_iter().flatten() {
+        let EvidenceTarget::Pair { left_id, right_id } = &record.target else {
+            continue;
+        };
+        let endpoints = ordered(left_id, right_id);
+        let [Some(left), Some(right)] = endpoints
+            .each_ref()
+            .map(|id| by_id.get(id.as_str()).copied())
+        else {
+            continue;
+        };
+        let surfaces = [left.surface.clone(), right.surface.clone()];
+        if seed.as_ref().is_some_and(|seed| {
+            !surfaces
+                .iter()
+                .any(|surface| seed.neighbourhood.contains(surface))
+        }) {
+            continue;
+        }
+        let id_material = serde_json::to_vec(&("canon.session.discovery.pair.v1", &endpoints))
+            .expect("candidate identity serializes");
+        let frontier_id = format!("frontier:{}", blake3::hash(&id_material).to_hex());
+        if shard.is_some_and(|shard| !id_in_shard(&frontier_id, shard)) {
+            continue;
+        }
+        let basis = extension_value(&record, "basis");
+        let score_units = basis
+            .as_ref()
+            .and_then(|basis| basis.get("score_units"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|score| u32::try_from(score).ok())
+            .filter(|score| crate::entity::score::ScoreUnits::from_scaled(*score).is_some());
+        let candidate = FrontierCandidate {
+            frontier_id,
+            endpoints: endpoints.clone(),
+            surfaces,
+            evidence_id: record.evidence_id,
+            score_units,
+            basis,
+            provenance: record.provenance,
+            missing: "needs_independent_corroboration",
+        };
+        if pairs
+            .get(&endpoints)
+            .is_none_or(|existing| existing.score_units < candidate.score_units)
+        {
+            pairs.insert(endpoints, candidate);
+        }
+    }
+    let mut candidates: Vec<_> = pairs.into_values().collect();
+    candidates.sort_by(|left, right| {
+        right
+            .score_units
+            .cmp(&left.score_units)
+            .then_with(|| left.endpoints.cmp(&right.endpoints))
+    });
+    let eligible_pairs = candidates.len();
+    let cap = limit
+        .unwrap_or(MAX_DISCOVERY_CANDIDATES)
+        .min(MAX_DISCOVERY_CANDIDATES);
+    let candidates = diversify_candidates(candidates, cap);
+    Ok(FrontierDiscovery {
+        eligible_pairs,
+        omitted_pairs: eligible_pairs - candidates.len(),
+        candidates,
+    })
+}
+
+fn diversify_candidates(candidates: Vec<FrontierCandidate>, cap: usize) -> Vec<FrontierCandidate> {
+    let mut families = crate::entity::solve::SurfaceUnionFind::default();
+    for candidate in &candidates {
+        families.union(&candidate.endpoints[0], &candidate.endpoints[1]);
+    }
+    let mut family_counts = BTreeMap::<String, usize>::new();
+    // Keep only the first cap entries ordered by their rank in the family and
+    // the original score order, so a large family cannot consume the first page.
+    let mut selected = BTreeMap::new();
+    for (rank, candidate) in candidates.into_iter().enumerate() {
+        let position = family_counts
+            .entry(families.find(&candidate.endpoints[0]))
+            .or_default();
+        selected.insert((*position, rank), candidate);
+        *position += 1;
+        if selected.len() > cap {
+            selected.pop_last();
+        }
+    }
+    selected.into_values().collect()
 }
 
 fn id_in_shard(id: &str, shard: FrontierShard) -> bool {

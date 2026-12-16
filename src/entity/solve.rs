@@ -2038,7 +2038,7 @@ struct PositiveSolveComponent {
 }
 
 #[derive(Debug, Default)]
-struct SurfaceUnionFind {
+pub(crate) struct SurfaceUnionFind {
     parent: BTreeMap<String, String>,
 }
 
@@ -2047,7 +2047,7 @@ impl SurfaceUnionFind {
         self.parent.entry(surface_id.clone()).or_insert(surface_id);
     }
 
-    fn union(&mut self, left_surface_id: &str, right_surface_id: &str) {
+    pub(crate) fn union(&mut self, left_surface_id: &str, right_surface_id: &str) {
         self.insert(left_surface_id.to_string());
         self.insert(right_surface_id.to_string());
 
@@ -2064,7 +2064,7 @@ impl SurfaceUnionFind {
         }
     }
 
-    fn find(&mut self, surface_id: &str) -> String {
+    pub(crate) fn find(&mut self, surface_id: &str) -> String {
         let mut current = self
             .parent
             .get(surface_id)
