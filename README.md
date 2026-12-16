@@ -264,6 +264,9 @@ What else a session gives you:
   retrieval and RapidFuzz Jaro-Winkler scores. Similarity is recorded as
   `name_similar` evidence and does not accept a match. The profile retains raw and legal-name views and checks declared
   key and protected-token conflicts.
+  After solving, `python3 scripts/entity_sessions/review_candidates.py <SESSION>
+  --limit 10` prints a bounded set of unresolved comparisons from different
+  name families, with any measured score, evidence basis and source row for each.
 - **Places as well as names.** Parcel, address and footprint evidence types use
   the same solver.
 
