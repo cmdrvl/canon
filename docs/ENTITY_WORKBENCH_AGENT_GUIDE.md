@@ -462,6 +462,58 @@ The profile sets `max_posting_size`. An overloaded relationship posting is
 reported with its degree omissions before any candidate expansion.
 `max_paths` caps the displayed paths for the selected seed.
 
+### Find alternate spellings from shared relationships
+
+Continue the supplier example in the same directory. Each neighbor ID has two
+scoped spellings, and the two suppliers use different names and customer keys.
+
+```bash
+canon registry add-entry --registry registry --alias-file aliases.json --canonical-id ORG-0001 --input LEGACY-7 --rule-id CUSTOMER_KEY --scope dataset=buyer-book --scope jurisdiction=US
+canon registry mint --registry registry --canonical-type organisation --with-alias aliases.json=LOCAL-9:CUSTOMER_KEY --scope dataset=buyer-book --scope jurisdiction=US
+canon registry add-entry --registry registry --alias-file aliases.json --canonical-id ORG-0002 --input LEGACY-9 --rule-id CUSTOMER_KEY --scope dataset=buyer-book --scope jurisdiction=US
+cat > more-links.jsonl <<'JSONL'
+{"obs_id":"cedar-9","entity_type":"organisation","surface":"Red Cedar Supply","context":{"role":"supplier","customer_key":"LOCAL-9","customer_directory":"buyer-book","customer_jurisdiction":"US","filing_date":"2025-01-03"},"source":{"channel":"file","id":"buyer-register"}}
+{"obs_id":"northwind-7","entity_type":"organisation","surface":"Northwind Trading","context":{"role":"supplier","customer_key":"LEGACY-7","customer_directory":"buyer-book","customer_jurisdiction":"US","filing_date":"2025-01-03"},"source":{"channel":"file","id":"vendor-directory"}}
+{"obs_id":"northwind-9","entity_type":"organisation","surface":"Northwind Trading","context":{"role":"supplier","customer_key":"LEGACY-9","customer_directory":"buyer-book","customer_jurisdiction":"US","filing_date":"2025-01-03"},"source":{"channel":"file","id":"vendor-directory"}}
+{"obs_id":"sibling-7","entity_type":"organisation","surface":"Copper Works","context":{"role":"supplier","customer_key":"LEGACY-7","customer_directory":"buyer-book","customer_jurisdiction":"US","filing_date":"2025-01-03"},"source":{"channel":"file","id":"vendor-directory"}}
+JSONL
+canon session ingest review more-links.jsonl
+canon session derive review --profile organization_context_review.yaml
+canon session solve review --rules rules.yaml
+canon session frontier review --include-candidates --limit 10
+canon session solve review --rules rules.yaml --relationship-profile supplier_relationships.yaml
+canon session frontier review --include-candidates --limit 10
+canon session explain review northwind-7 --relationship-profile supplier_relationships.yaml
+```
+
+Use the [organization context review profile](../scripts/entity_sessions/organization_context_review.yaml)
+for the names-and-slots baseline above. The graph adds the Cedar and Northwind
+pair with `basis.method: relationship_overlap` and two scoped customer witnesses.
+Copper shares one neighbor and falls below `min_shared_neighbors`. A common parent
+or shared service provider alone is likewise insufficient.
+
+The profile sets the work cap in `max_pair_checks` and reserves `review_slots`
+for graph-only candidates within the frontier's `--limit`. Use
+`overlap: jaccard` for unweighted overlap at the same caps. The weighted mode
+counts each matched canonical neighbor once and weights rarer postings more.
+`relationship_discovery` in the solve reports suppressed postings, comparisons,
+eligible pairs before the candidate cap and whether the work cap was reached.
+It hashes the profile used on that solve. Each frontier basis cites observation
+and witness IDs for its supporting paths. Query those observations with
+`session explain --relationship-profile` to see source provenance and scoped
+registry bindings.
+
+The frontier asks for independent corroboration. For example, a separately
+obtained incorporation record can supply the same authoritative registration
+key on both observations, or independent sources can supply the eligible
+evidence types in the solve rules. Add that evidence with `session ingest` or
+`session assert`, respectively, then rerun solve. The relationship suggestion
+has no tier authority, even when restated by a different reviewer.
+For exact replay, use the registry's declared scope policy. The example
+requires scoped queries for its customer identifiers. When subject and
+neighbor grains differ, bind each grain to its own registry so the subject
+registry can keep its own lookup policy.
+
 ## What is still unresolved: the frontier
 
 `session frontier` states what the recorded solve still leaves open, as data. It

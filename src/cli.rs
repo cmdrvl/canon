@@ -2084,6 +2084,14 @@ pub struct EntitySessionSolveCli {
     #[arg(long = "what-if")]
     pub what_if: Option<PathBuf>,
 
+    /// Opt in to review candidates from a typed, dated relationship profile
+    #[arg(
+        long,
+        conflicts_with = "what_if",
+        long_help = "Opt in to bounded review candidates from typed, dated relationships. See https://github.com/cmdrvl/canon/blob/main/docs/ENTITY_WORKBENCH_AGENT_GUIDE.md#find-alternate-spellings-from-shared-relationships"
+    )]
+    pub relationship_profile: Option<PathBuf>,
+
     /// Output mode
     #[arg(long, value_enum, default_value = "json")]
     pub emit: EntityEmitMode,

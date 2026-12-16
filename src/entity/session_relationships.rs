@@ -12,8 +12,13 @@ use serde_json::{Value, json};
 use crate::{
     Refusal,
     entity::{
-        evidence_ir::{EvidenceRecord, EvidenceTarget},
+        evidence_ir::{
+            CANON_EVIDENCE_VERSION, EvidenceExtension, EvidenceExtensionValue, EvidenceKind,
+            EvidenceOperatorRef, EvidencePolicyRef, EvidenceProvenanceRef, EvidenceRecord,
+            EvidenceTarget, canonicalize_record,
+        },
         publication::EntityPublicationSnapshot,
+        score::ScoreUnits,
         session::{
             ROLE_RELATIONS, SessionSolveArtifact, SessionSolveRegistry,
             aggregate_registry_metadata, registry_escrow_snapshot_hash, registry_snapshot_hash,
@@ -31,7 +36,8 @@ use crate::{
     registry,
     session::SessionManifest,
     temporal::relation::{
-        DirectedRelationFact, RelationEntityTypeRef, RelationKindRef, TimeInterval,
+        DirectedRelationFact, IntervalBoundary, RelationEntityTypeRef, RelationKindRef,
+        TimeInterval,
     },
     witness::hash_bytes,
 };
@@ -44,6 +50,35 @@ struct Profile {
     #[serde(default)]
     subjects: BTreeMap<String, Binding>,
     rules: Vec<Rule>,
+    discovery: Option<DiscoverySettings>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoverySettings {
+    max_pair_checks: usize,
+    max_candidates: usize,
+    review_slots: usize,
+    min_shared_neighbors: usize,
+    overlap: Overlap,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Overlap {
+    WeightedJaccard,
+    Jaccard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationshipDiscovery {
+    pub profile_hash: String,
+    pub review_slots: usize,
+    pub pair_checks: usize,
+    pub work_limit_reached: bool,
+    pub suppressed_postings: usize,
+    pub eligible_pairs: usize,
+    pub emitted_pairs: usize,
 }
 
 #[derive(Deserialize)]
@@ -239,11 +274,306 @@ pub(crate) struct RelationshipIndex {
     contradicted_observations: BTreeSet<String>,
     observations_generation: String,
     evidence_generation: Option<String>,
+    discovery: Option<DiscoverySettings>,
+    profile_hash: String,
 }
 
 pub(crate) enum Posting {
     Retained(Vec<usize>),
     Suppressed { count: usize },
+}
+
+struct DatedPath<'a> {
+    node: &'a str,
+    witness: &'a RelationshipWitness,
+    validity: DatedSpan,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct DatedSpan {
+    start: Option<String>,
+    end: Option<String>,
+    start_inclusive: bool,
+    end_inclusive: bool,
+    precision: usize,
+}
+
+impl DatedSpan {
+    fn from_validity(validity: &Validity) -> Option<Self> {
+        let (start, end, start_inclusive, end_inclusive) = match validity {
+            Validity::Unknown => return None,
+            Validity::Instant { at } => (Some(at.as_str()), Some(at.as_str()), true, true),
+            Validity::Interval { interval } => (
+                interval.start_at.as_deref(),
+                interval.end_at.as_deref(),
+                interval.start_bound == IntervalBoundary::Inclusive,
+                interval.end_bound == IntervalBoundary::Inclusive,
+            ),
+        };
+        let start = match start {
+            Some(value) => Some(time_value(value)?),
+            None => None,
+        };
+        let end = match end {
+            Some(value) => Some(time_value(value)?),
+            None => None,
+        };
+        let precision = start.as_ref().or(end.as_ref())?.len();
+        if let (Some(start), Some(end)) = (&start, &end)
+            && (start.len() != end.len()
+                || start > end
+                || (start == end && !(start_inclusive && end_inclusive)))
+        {
+            return None;
+        }
+        Some(Self {
+            start,
+            end,
+            start_inclusive,
+            end_inclusive,
+            precision,
+        })
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        let precedes = |left: &Self, right: &Self| {
+            left.end
+                .as_ref()
+                .zip(right.start.as_ref())
+                .is_some_and(|(end, start)| {
+                    end < start || (end == start && !(left.end_inclusive && right.start_inclusive))
+                })
+        };
+        self.precision == other.precision && !precedes(self, other) && !precedes(other, self)
+    }
+}
+
+struct SharedNeighbor<'a> {
+    weight: u64,
+    key: &'a PostingKey,
+    left: &'a RelationshipWitness,
+    right: &'a RelationshipWitness,
+}
+
+impl RelationshipIndex {
+    pub(crate) fn discover<'a>(
+        &'a self,
+        subject_node: impl Fn(&str) -> Option<&'a str>,
+        eligible: impl Fn(&str, &str) -> bool,
+    ) -> Result<(Vec<EvidenceRecord>, RelationshipDiscovery), Refusal> {
+        let settings = self.discovery.ok_or_else(|| {
+            refusal("Supply a relationship profile with a discovery section to solve")
+        })?;
+        let mut postings = Vec::new();
+        let mut suppressed_postings = 0;
+        let mut neighborhoods = BTreeMap::<&str, BTreeMap<&CanonicalEndpoint, u64>>::new();
+        for (key, posting) in &self.postings {
+            let Posting::Retained(indices) = posting else {
+                suppressed_postings += 1;
+                continue;
+            };
+            let mut paths = indices
+                .iter()
+                .filter_map(|&index| {
+                    let witness = &self.paths[index];
+                    let node = subject_node(witness.observation_id.as_deref()?)?;
+                    let validity = DatedSpan::from_validity(&witness.validity)?;
+                    Some(DatedPath {
+                        node,
+                        witness,
+                        validity,
+                    })
+                })
+                .collect::<Vec<_>>();
+            paths.sort_unstable_by(|a, b| {
+                (a.node, &a.validity, &a.witness.witness_id).cmp(&(
+                    b.node,
+                    &b.validity,
+                    &b.witness.witness_id,
+                ))
+            });
+            paths.dedup_by(|a, b| a.node == b.node && a.validity == b.validity);
+            let subjects = paths.iter().map(|path| path.node).collect::<BTreeSet<_>>();
+            let degree = subjects.len();
+            if degree == 0 {
+                continue;
+            }
+            let weight = match settings.overlap {
+                Overlap::WeightedJaccard => 10_000_u64.div_ceil(degree as u64),
+                Overlap::Jaccard => 1,
+            };
+            for subject in subjects {
+                let entry = neighborhoods
+                    .entry(subject)
+                    .or_default()
+                    .entry(&key.neighbor)
+                    .or_default();
+                *entry = (*entry).max(weight);
+            }
+            if degree > 1 {
+                postings.push((degree, key, weight, paths));
+            }
+        }
+        // Spend a bounded comparison budget on the rarest usable postings first.
+        postings.sort_unstable_by_key(|(degree, key, _, _)| (*degree, *key));
+        let mut shared =
+            BTreeMap::<(&str, &str), BTreeMap<&CanonicalEndpoint, SharedNeighbor<'_>>>::new();
+        let mut pair_checks = 0;
+        let mut work_limit_reached = false;
+        'postings: for (_, key, weight, paths) in postings {
+            for left in &paths {
+                let first_other_node = paths.partition_point(|path| path.node <= left.node);
+                for right in &paths[first_other_node..] {
+                    if pair_checks == settings.max_pair_checks {
+                        work_limit_reached = true;
+                        break 'postings;
+                    }
+                    pair_checks += 1;
+                    if left.validity.overlaps(&right.validity) {
+                        let neighbors = shared.entry((left.node, right.node)).or_default();
+                        let candidate = SharedNeighbor {
+                            weight,
+                            key,
+                            left: left.witness,
+                            right: right.witness,
+                        };
+                        let best = neighbors
+                            .entry(&key.neighbor)
+                            .or_insert_with(|| SharedNeighbor { ..candidate });
+                        if candidate.weight > best.weight {
+                            *best = candidate;
+                        }
+                    }
+                }
+            }
+        }
+        let totals = neighborhoods
+            .into_iter()
+            .map(|(node, neighbors)| (node, neighbors.values().sum::<u64>()))
+            .collect::<BTreeMap<_, _>>();
+        let mut ranked = Vec::new();
+        for ((left, right), neighbors) in shared {
+            if neighbors.len() < settings.min_shared_neighbors || !eligible(left, right) {
+                continue;
+            }
+            let intersection = neighbors.values().map(|entry| entry.weight).sum::<u64>();
+            let union = totals[left] + totals[right] - intersection;
+            let score = ScoreUnits::from_ratio_parts(intersection, union)
+                .expect("nonempty shared neighbors");
+            ranked.push((score, left, right, neighbors));
+        }
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+        let eligible_pairs = ranked.len();
+        let records = ranked
+            .into_iter()
+            .take(settings.max_candidates)
+            .map(|(score, _, _, neighbors)| {
+                self.discovery_record(score, settings.overlap, neighbors)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let statistics = RelationshipDiscovery {
+            profile_hash: self.profile_hash.clone(),
+            review_slots: settings.review_slots,
+            pair_checks,
+            work_limit_reached,
+            suppressed_postings,
+            eligible_pairs,
+            emitted_pairs: records.len(),
+        };
+        Ok((records, statistics))
+    }
+
+    fn discovery_record(
+        &self,
+        score: ScoreUnits,
+        overlap: Overlap,
+        neighbors: BTreeMap<&CanonicalEndpoint, SharedNeighbor<'_>>,
+    ) -> Result<EvidenceRecord, Refusal> {
+        // The full paths can be read by witness and observation ID in explain.
+        // Keep the inline excerpt small enough to fit the evidence IR contract.
+        let path_count = neighbors.len();
+        let witnesses = neighbors
+            .values()
+            .map(|entry| (&entry.left.witness_id, &entry.right.witness_id))
+            .collect::<Vec<_>>();
+        let witness_bytes = serde_json::to_vec(&witnesses).expect("witness IDs serialize");
+        let [left_id, right_id] = neighbors
+            .values()
+            .map(|entry| {
+                [
+                    entry.left.observation_id.as_deref().unwrap(),
+                    entry.right.observation_id.as_deref().unwrap(),
+                ]
+            })
+            .min()
+            .expect("nonempty shared neighbors");
+        let paths = neighbors
+            .into_iter()
+            .take(3)
+            .map(|(neighbor, entry)| {
+                let mut path = json!({
+                    "neighbor": neighbor,
+                    "relation": entry.key.relation,
+                    "direction": entry.key.direction,
+                    "weight": entry.weight,
+                    "observation_ids": [entry.left.observation_id, entry.right.observation_id],
+                    "witness_ids": [entry.left.witness_id, entry.right.witness_id],
+                    "validity": [entry.left.validity, entry.right.validity],
+                });
+                if let Some(role) = &entry.key.role {
+                    path["role"] = json!(role);
+                }
+                path
+            })
+            .collect::<Vec<_>>();
+        let basis = json!({
+            "method": "relationship_overlap",
+            "overlap": overlap,
+            "score_units": score,
+            "shared_neighbors": path_count,
+            "omitted_paths": path_count - paths.len(),
+            "paths": paths,
+        });
+        canonicalize_record(EvidenceRecord {
+            version: CANON_EVIDENCE_VERSION.into(),
+            kind: EvidenceKind::ContextOnly,
+            target: EvidenceTarget::Pair {
+                left_id: left_id.to_string(),
+                right_id: right_id.to_string(),
+            },
+            operator: EvidenceOperatorRef {
+                namespace: "session".into(),
+                operator_id: "relationship_candidate".into(),
+                operator_version: "v1".into(),
+                adapter_id: None,
+            },
+            reason_code: "relationship_overlap".into(),
+            policy: EvidencePolicyRef {
+                policy_id: "canon.entity.session.relationship-discovery".into(),
+                policy_version: "v1".into(),
+                content_hash: self.profile_hash.clone(),
+            },
+            provenance: vec![EvidenceProvenanceRef {
+                source_type: "session_relationships".into(),
+                source_id: self.observations_generation.clone(),
+                locator: "solve/solve.json#derived_evidence".into(),
+                content_hash: hash_bytes(&witness_bytes),
+                observed_at: None,
+            }],
+            extensions: vec![EvidenceExtension {
+                namespace: "session".into(),
+                schema_ref: "canon.entity.session.relationship_candidate.v1".into(),
+                payload: BTreeMap::from([(
+                    "basis".into(),
+                    serde_json::from_value::<EvidenceExtensionValue>(basis).map_err(|error| {
+                        refusal(format!("Invalid relationship candidate path: {error}"))
+                    })?,
+                )]),
+            }],
+            ..EvidenceRecord::default()
+        })
+        .map_err(|error| refusal(format!("Invalid relationship candidate: {error}")))
+    }
 }
 
 impl RelationshipIndex {
@@ -265,6 +595,8 @@ impl RelationshipIndex {
                 .collect(),
             observations_generation: solve.inputs.observations_generation.clone(),
             evidence_generation: solve.inputs.evidence_generation.clone(),
+            discovery: profile.discovery,
+            profile_hash: String::new(),
         }
     }
 
@@ -523,6 +855,17 @@ fn validate_profile(profile: &Profile) -> Result<(), Refusal> {
     if profile.max_posting_size == 0 || profile.max_paths == 0 || profile.max_paths > 1000 {
         return Err(refusal(
             "Relationship profiles need a positive max_posting_size and max_paths between 1 and 1000",
+        ));
+    }
+    if let Some(discovery) = profile.discovery
+        && (discovery.max_pair_checks == 0
+            || discovery.max_candidates == 0
+            || discovery.review_slots == 0
+            || discovery.review_slots > discovery.max_candidates
+            || discovery.min_shared_neighbors < 2)
+    {
+        return Err(refusal(
+            "Relationship discovery needs positive work and candidate limits, review_slots within max_candidates, and at least two shared neighbors",
         ));
     }
     if !profile.subjects.values().all(valid_binding) {
@@ -891,6 +1234,7 @@ pub(crate) fn load_relationship_index(
         ));
     }
     let mut index = RelationshipIndex::new(&profile, solve);
+    index.profile_hash = hash_bytes(&bytes);
     let contradicted = solve
         .contradictions
         .iter()

@@ -204,6 +204,280 @@ fn explain_neighborhood(session: &Path, seed: &str, profile: &Path) -> Value {
 }
 
 #[test]
+fn relationship_only_discovery_is_bounded_dated_and_review_only() {
+    let temp = TempDir::new().unwrap();
+    let (session, registry, rules) = init(&temp);
+    let registry_path = registry.to_str().unwrap();
+    for (key, alternative) in [
+        ("RED-7", "LOCAL-A"),
+        ("BLUE-8", "LOCAL-B"),
+        ("HUB", "HUB-2"),
+    ] {
+        let id = run_json(
+            &[
+                "registry",
+                "mint",
+                "--registry",
+                registry_path,
+                "--canonical-type",
+                "organisation",
+                "--with-alias",
+                &format!("aliases.json={key}:CUSTOMER_KEY"),
+                "--scope",
+                "dataset=buyer-book",
+                "--scope",
+                "jurisdiction=US",
+            ],
+            0,
+        )["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run_json(
+            &[
+                "registry",
+                "add-entry",
+                "--registry",
+                registry_path,
+                "--alias-file",
+                "aliases.json",
+                "--canonical-id",
+                &id,
+                "--input",
+                alternative,
+                "--rule-id",
+                "CUSTOMER_KEY",
+                "--scope",
+                "dataset=buyer-book",
+                "--scope",
+                "jurisdiction=US",
+            ],
+            0,
+        );
+    }
+    let row = |id: &str, surface: &str, key: &str, date: &str, flow: &str| {
+        json!({
+            "obs_id": id, "entity_type": "organisation", "surface": surface,
+            "context": {"role":"supplier","flow":flow,"customer_key":key,"customer_directory":"buyer-book",
+                        "customer_jurisdiction":"US","filing_date":date},
+            "source": {"channel":"file","id":id,"ancestry":{"status":"known","origin_source_ids":[format!("source-{id}")]}}
+        })
+    };
+    let mut rows = Vec::new();
+    for (name, label, keys, date, flow) in [
+        (
+            "Red Cedar Supply",
+            "left",
+            ["RED-7", "BLUE-8"],
+            "2025-01-03",
+            "out",
+        ),
+        (
+            "Northwind Trading",
+            "right",
+            ["LOCAL-A", "LOCAL-B"],
+            "2025-01-03",
+            "out",
+        ),
+        (
+            "Another Vendor",
+            "disjoint",
+            ["LOCAL-A", "LOCAL-B"],
+            "2025-03-01",
+            "out",
+        ),
+        (
+            "Reverse Partner",
+            "reverse",
+            ["LOCAL-A", "LOCAL-B"],
+            "2025-01-03",
+            "in",
+        ),
+    ] {
+        for (n, key) in keys.into_iter().enumerate() {
+            rows.push(row(&format!("{label}-{n}"), name, key, date, flow));
+        }
+    }
+    rows.push(row(
+        "left-repeat",
+        "Red Cedar Supply",
+        "RED-7",
+        "2025-01-03",
+        "out",
+    ));
+    for n in 0..12 {
+        rows.push(row(
+            &format!("hub-{n}"),
+            &format!("Hub Vendor {n}"),
+            "HUB",
+            "2025-01-03",
+            "out",
+        ));
+    }
+    let data = write_jsonl(&temp, "graph-links.jsonl", &rows);
+    ingest(&session, &data);
+    let normal = |session: &Path| {
+        run_json(
+            &[
+                "session",
+                "solve",
+                session.to_str().unwrap(),
+                "--rules",
+                rules.to_str().unwrap(),
+            ],
+            0,
+        )
+    };
+    let frontier = |session: &Path| {
+        run_json(
+            &[
+                "session",
+                "frontier",
+                session.to_str().unwrap(),
+                "--include-candidates",
+                "--limit",
+                "1",
+            ],
+            0,
+        )
+    };
+    let baseline = normal(&session);
+    assert_eq!(frontier(&session)["discovery"]["eligible_pairs"], 0);
+    let profile = temp.path().join("graph.yaml");
+    let outgoing = RELATIONSHIP_PROFILE
+        .replace("max_posting_size: 20", "max_posting_size: 10")
+        .replace(
+            "when: {context.role: supplier}",
+            "when: {context.role: supplier, context.flow: out}",
+        );
+    let incoming = outgoing
+        .split_once("rules:\n")
+        .unwrap()
+        .1
+        .replace("direction: outgoing", "direction: incoming")
+        .replace("context.flow: out", "context.flow: in");
+    let profile_text = format!("{outgoing}{incoming}");
+    fs::write(&profile, &profile_text).unwrap();
+    let discover = |session: &Path| {
+        run_json(
+            &[
+                "session",
+                "solve",
+                session.to_str().unwrap(),
+                "--rules",
+                rules.to_str().unwrap(),
+                "--relationship-profile",
+                profile.to_str().unwrap(),
+            ],
+            0,
+        )
+    };
+    let graph = discover(&session);
+    assert_eq!(graph["clusters"], baseline["clusters"]);
+    assert_eq!(graph["relationship_discovery"]["suppressed_postings"], 1);
+    assert_eq!(graph["relationship_discovery"]["eligible_pairs"], 1);
+    let result = frontier(&session);
+    let pair = &result["discovery"]["candidates"][0];
+    assert_eq!(
+        pair["surfaces"],
+        json!(["Red Cedar Supply", "Northwind Trading"])
+    );
+    assert_eq!(pair["basis"]["method"], "relationship_overlap");
+    assert_eq!(pair["basis"]["shared_neighbors"], 2);
+    assert_eq!(pair["score_units"], 10_000);
+    assert_eq!(pair["missing"], "needs_independent_corroboration");
+    let witness_observation = pair["basis"]["paths"][0]["observation_ids"][0]
+        .as_str()
+        .unwrap();
+    let explanation = explain_neighborhood(&session, witness_observation, &profile);
+    let witness = &explanation["paths"][0]["witness_id"];
+    assert!(
+        pair["basis"]["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path["witness_ids"].as_array().unwrap().contains(witness))
+    );
+
+    fs::write(
+        &profile,
+        profile_text.replace("max_pair_checks: 2000", "max_pair_checks: 1"),
+    )
+    .unwrap();
+    let bounded = discover(&session);
+    assert_eq!(bounded["relationship_discovery"]["pair_checks"], 1);
+    assert_eq!(
+        bounded["relationship_discovery"]["work_limit_reached"],
+        true
+    );
+    assert_eq!(bounded["relationship_discovery"]["eligible_pairs"], 0);
+    fs::write(&profile, &profile_text).unwrap();
+    let other = temp.path().join("reordered-session");
+    run_json(
+        &[
+            "session",
+            "init",
+            "--goal",
+            "relationship order check",
+            "--registry",
+            registry_path,
+            "--work-dir",
+            other.to_str().unwrap(),
+        ],
+        0,
+    );
+    let mut reordered = rows.clone();
+    reordered.reverse();
+    ingest(
+        &other,
+        &write_jsonl(&temp, "graph-reordered.jsonl", &reordered),
+    );
+    let graph_reordered = discover(&other);
+    assert_eq!(
+        graph_reordered["relationship_discovery"],
+        graph["relationship_discovery"]
+    );
+    let other_pair = &frontier(&other)["discovery"]["candidates"][0];
+    assert_eq!(other_pair["frontier_id"], pair["frontier_id"]);
+    assert_eq!(other_pair["basis"], pair["basis"]);
+
+    let mut name_only = name_equivalent("hub-0", "hub-1");
+    name_only["type"] = json!("name_similar");
+    name_only["basis"]["score_units"] = json!(10_000);
+    assert_evidence(
+        &session,
+        &write_jsonl(&temp, "graph-name-queue.jsonl", &[name_only]),
+    );
+    normal(&session);
+    assert_eq!(
+        frontier(&session)["discovery"]["candidates"][0]["endpoints"],
+        json!(["hub-0", "hub-1"])
+    );
+    discover(&session);
+    assert_eq!(
+        frontier(&session)["discovery"]["candidates"][0]["frontier_id"],
+        pair["frontier_id"]
+    );
+    let distinct = json!({
+        "type":"distinct", "left":"left-1", "right":"right-1",
+        "basis":{"rule":"different registrations", "left_value":"X", "right_value":"Y", "steps":["compare"], "authority":"reviewed"},
+        "source":{"channel":"review","id":"different-registers"}, "asserted_by":"human:reviewer"
+    });
+    let veto = write_jsonl(&temp, "graph-veto.jsonl", &[distinct]);
+    assert_evidence(&session, &veto);
+    assert_eq!(
+        discover(&session)["relationship_discovery"]["eligible_pairs"],
+        0
+    );
+    assert_eq!(
+        frontier(&session)["discovery"]["candidates"][0]["endpoints"],
+        json!(["hub-0", "hub-1"])
+    );
+    let without_graph = normal(&session);
+    assert!(without_graph.get("relationship_discovery").is_none());
+}
+
+#[test]
 fn relationship_profile_binds_scoped_keys_and_preserves_each_observed_instant() {
     let temp = TempDir::new().unwrap();
     let (session, registry, rules) = init(&temp);

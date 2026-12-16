@@ -304,10 +304,12 @@ following the surrounding evidence, explain why they matter, and remember
 proved identities. When the evidence is ambiguous, it should show the competing
 possibilities and what would settle them.
 
-Today, sessions can follow shared identifiers across records, compare names,
-and combine declared attributes and roles under explicit rules. The next goal
-is **collective entity resolution**. Each identity proved in a session should
-help discover other candidates through the relationships around it.
+Sessions can follow shared identifiers across records, compare names, and
+combine declared attributes and roles under explicit rules. The opt-in
+relationship profile also finds review candidates through shared, dated
+connections to scoped registry identities. Each identity proved in a session
+should eventually help discover other candidates through its relationships.
+See the [relationship discovery walkthrough](docs/ENTITY_WORKBENCH_AGENT_GUIDE.md#find-alternate-spellings-from-shared-relationships).
 
 For example, suppose two records give entirely different company names but
 list the same specialist supplier and distributor under different spellings.
@@ -326,11 +328,10 @@ legal entity.
 2. **Find more candidates.** Compare established string matching techniques
    under equal budgets. Let users add contextual clues such as occupying the
    same role on the same contract. Measure what each method finds on its own.
-3. **Follow relationships.** Search for shared counterparties even when names
-   and literal fields have no overlap. Account for role, direction and time.
-   Give a rare connection more weight than a service provider shared by
-   thousands of companies. Revisit affected records when a new identity is
-   proved, within explicit work limits.
+3. **Follow relationships.** The opt-in profile accounts for role, direction,
+   time and neighbor frequency. The remaining work is to revisit affected
+   records when a new identity is proved and validate the gains on unseen
+   groups of related entities.
 4. **Make discovery easy to try.** Offer an opt-in walkthrough from an installed
    binary. Show how to supply observations, compare results with the default
    workflow, inspect a candidate and return to defaults. Existing registries

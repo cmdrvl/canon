@@ -112,7 +112,7 @@ canon entity run <ROWS> [--profile <PROFILE>] --strategy <YAML> --registry <DIR>
 canon session init --goal <GOAL> (--registry <REGISTRY_DIR> | --registries <MAP_YAML>) --work-dir <DIR> [--entity-kind <KIND>] [--registry-id <ID>] [--prefix <PREFIX>] [--zero-pad <N>] [--emit json|summary]
 canon session ingest <SESSION> <OBSERVATIONS.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
 canon session assert <SESSION> <EVIDENCE.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]
-canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>] [--emit json|summary]
+canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>|--relationship-profile <YAML>] [--emit json|summary]
 canon session rules init [--out <RULES.yaml>] [--emit json|summary]
 canon session rules validate <RULES.yaml> [--emit json|summary]
 canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]

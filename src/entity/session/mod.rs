@@ -17,6 +17,7 @@ use crate::{
             EntityPublicationUpstreamRef, open_current_stream_generation, publish_stream_patch,
         },
         score::{ScoreLane, ScoreUnits},
+        session_relationships::{RelationshipDiscovery, load_relationship_index},
         solve::{
             SolveBudgetAction, SolveBudgetConfig, SolveComponentBudgetInput,
             evaluate_signed_graph_components, evaluate_solve_component_budget,
@@ -80,6 +81,7 @@ const CROSS_ENTITY_TYPE_EVIDENCE_REASON: &str = "cross_entity_type_evidence";
 pub struct SessionSolveRequest {
     pub session: PathBuf,
     pub rules: PathBuf,
+    pub relationship_profile: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +237,8 @@ pub struct SessionSolveArtifact {
     pub standalone_count: usize,
     pub dangling_evidence_count: usize,
     pub derived_evidence: Vec<crate::entity::evidence_ir::EvidenceRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationship_discovery: Option<RelationshipDiscovery>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scoped_aliases: Vec<SessionSolveScopedAlias>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -383,7 +387,12 @@ struct RawAncestry {
 pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal> {
     let session = absolute_session_path(&request.session)?;
     let (rules, rules_hash) = parse_rules(&request.rules)?;
-    let artifact = compute_solve(&session, rules, rules_hash)?;
+    let artifact = compute_solve(
+        &session,
+        rules,
+        rules_hash,
+        request.relationship_profile.as_deref(),
+    )?;
     publish_solve(&session, artifact, &request.rules)
 }
 
@@ -396,6 +405,7 @@ fn compute_solve(
     session: &Path,
     rules: SessionRules,
     rules_hash: String,
+    relationship_profile: Option<&Path>,
 ) -> Result<ComputedSolve, Refusal> {
     let manifest = read_manifest(session)?;
     let observations_snapshot =
@@ -406,7 +416,7 @@ fn compute_solve(
     // Each stream's raw shards are released once parsed; only its generation is
     // needed afterwards.
     let observations_generation = observations_snapshot.generation_id.clone();
-    drop(observations_snapshot);
+    let relationship_snapshot = relationship_profile.map(|_| observations_snapshot);
     let (evidence, evidence_generation) = match evidence_snapshot {
         Some(snapshot) => (read_evidence(&snapshot)?, Some(snapshot.generation_id)),
         None => (Vec::new(), None),
@@ -418,6 +428,15 @@ fn compute_solve(
     let scoped_alias_records = evidence
         .extract_if(.., |record| scoped_alias_role(record).is_some())
         .collect::<Vec<_>>();
+    let relationship_evidence = if relationship_profile.is_some() {
+        evidence
+            .iter()
+            .filter(|record| record.operator.operator_id == "related")
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     if manifest.registries.is_empty() {
         return Err(solve_refusal(
             "The session manifest has no registry binding",
@@ -1237,7 +1256,7 @@ fn compute_solve(
         } else {
             summary.standalone += 1;
         }
-        if !discovery_edges.is_empty() {
+        if !discovery_edges.is_empty() || relationship_profile.is_some() {
             let index = discovery_components.len();
             for key in member_keys {
                 component_by_node.insert(key, index);
@@ -1486,7 +1505,31 @@ fn compute_solve(
         &unit_evidence,
         &rules.authoritative_keys,
     );
-    let discovery_evidence_ids = (!discovery_edges.is_empty()).then(|| {
+    let mut artifact = SessionSolveArtifact {
+        version: SESSION_SOLVE_VERSION.to_string(),
+        inputs: SessionSolveInputs {
+            observations_generation,
+            evidence_generation,
+            rules_hash,
+            registry: registry_metadata,
+        },
+        authoritative_keys: rules.authoritative_keys.clone(),
+        commit_key_namespaces: rules.commit_key_namespaces.clone(),
+        summary,
+        clusters,
+        review,
+        relations,
+        contradictions,
+        standalone_count,
+        dangling_evidence_count,
+        derived_evidence,
+        relationship_discovery: None,
+        scoped_aliases,
+        units,
+        shared_names,
+        ambiguous_keys: settle::ambiguous_key_rows(ambiguities),
+    };
+    let discovery_evidence_ids = if !discovery_edges.is_empty() || relationship_profile.is_some() {
         let component_pair = |left: &str, right: &str| {
             let left = *component_by_node.get(left)?;
             let right = *component_by_node.get(right)?;
@@ -1509,61 +1552,68 @@ fn compute_solve(
             .chain(
                 separated_pairs
                     .iter()
+                    .chain(&registry_cannot_link_pairs)
                     .filter_map(|(left, right)| component_pair(left, right)),
             )
             .collect();
+        let eligible = |left: &str, right: &str| {
+            let Some((a, b)) = component_pair(left, right) else {
+                return false;
+            };
+            let (a_outcome, a_nodes) = &discovery_components[a];
+            let (b_outcome, b_nodes) = &discovery_components[b];
+            if a == b
+                || blocked.contains(&(a, b))
+                || [a_outcome, b_outcome]
+                    .iter()
+                    .any(|outcome| matches!(**outcome, "contradiction" | "oversized_cluster"))
+                || [a_outcome, b_outcome]
+                    .iter()
+                    .all(|outcome| matches!(**outcome, "accepted" | "resolved_existing"))
+                || tiered_edges.get(&ordered_pair(left, right)) == Some(&EdgeTier::C)
+                || a_nodes.iter().any(|a| {
+                    b_nodes
+                        .iter()
+                        .any(|b| nodes_are_related(Some(a), Some(b), &related_pairs))
+                })
+            {
+                return false;
+            }
+            let members: Vec<_> = a_nodes.iter().chain(b_nodes).copied().collect();
+            !component_has_key_conflict(&members, &rules)
+        };
         let mut ids = discovery_edges
             .into_iter()
-            .filter_map(|(id, (left, right))| {
-                let (a, b) = component_pair(&left, &right)?;
-                let (a_outcome, a_nodes) = &discovery_components[a];
-                let (b_outcome, b_nodes) = &discovery_components[b];
-                if a == b
-                    || blocked.contains(&(a, b))
-                    || [a_outcome, b_outcome]
-                        .iter()
-                        .any(|outcome| matches!(**outcome, "contradiction" | "oversized_cluster"))
-                    || [a_outcome, b_outcome]
-                        .iter()
-                        .all(|outcome| matches!(**outcome, "accepted" | "resolved_existing"))
-                    || tiered_edges.get(&(left.clone(), right.clone())) == Some(&EdgeTier::C)
-                    || a_nodes.iter().any(|a| {
-                        b_nodes
-                            .iter()
-                            .any(|b| nodes_are_related(Some(a), Some(b), &related_pairs))
-                    })
-                {
-                    return None;
-                }
-                let members: Vec<_> = a_nodes.iter().chain(b_nodes).copied().collect();
-                (!component_has_key_conflict(&members, &rules)).then_some(id)
-            })
+            .filter_map(|(id, (left, right))| eligible(&left, &right).then_some(id))
             .collect::<Vec<_>>();
+        if let Some((profile, snapshot)) = relationship_profile.zip(relationship_snapshot.as_ref())
+        {
+            let index = load_relationship_index(
+                profile,
+                snapshot,
+                &manifest,
+                &artifact,
+                &relationship_evidence,
+            )?;
+            let (records, diagnostics) = index.discover(
+                |observation_id| {
+                    observations_by_id
+                        .get(observation_id)
+                        .map(|row| row.node_key.as_str())
+                },
+                eligible,
+            )?;
+            ids.extend(records.iter().map(|record| record.evidence_id.clone()));
+            artifact.derived_evidence.extend(records);
+            artifact
+                .derived_evidence
+                .sort_by(|a, b| a.evidence_id.cmp(&b.evidence_id));
+            artifact.relationship_discovery = Some(diagnostics);
+        }
         ids.sort();
-        ids
-    });
-    let artifact = SessionSolveArtifact {
-        version: SESSION_SOLVE_VERSION.to_string(),
-        inputs: SessionSolveInputs {
-            observations_generation: observations_generation.clone(),
-            evidence_generation: evidence_generation.clone(),
-            rules_hash,
-            registry: registry_metadata,
-        },
-        authoritative_keys: rules.authoritative_keys.clone(),
-        commit_key_namespaces: rules.commit_key_namespaces.clone(),
-        summary,
-        clusters,
-        review,
-        relations,
-        contradictions,
-        standalone_count,
-        dangling_evidence_count,
-        derived_evidence,
-        scoped_aliases,
-        units,
-        shared_names,
-        ambiguous_keys: settle::ambiguous_key_rows(ambiguities),
+        Some(ids)
+    } else {
+        None
     };
     Ok(ComputedSolve {
         artifact,
@@ -1808,7 +1858,7 @@ pub fn commit(
         if rules_hash != artifact.inputs.rules_hash {
             return Err(legacy_acceptance_refusal());
         }
-        let checked = compute_solve(&session, rules, rules_hash)?.artifact;
+        let checked = compute_solve(&session, rules, rules_hash, None)?.artifact;
         let checked_clusters = checked
             .clusters
             .iter()
@@ -5765,6 +5815,7 @@ mod tests {
             standalone_count: 0,
             dangling_evidence_count: 0,
             derived_evidence: Vec::new(),
+            relationship_discovery: None,
             scoped_aliases: Vec::new(),
             units: Vec::new(),
             shared_names: Vec::new(),
@@ -5855,6 +5906,7 @@ mod tests {
             standalone_count: 0,
             dangling_evidence_count: 0,
             derived_evidence: Vec::new(),
+            relationship_discovery: None,
             scoped_aliases: Vec::new(),
             units: Vec::new(),
             shared_names: Vec::new(),

@@ -1237,6 +1237,7 @@ fn run_entity_session_solve_command(solve: &EntitySessionSolveCli) -> Result<u8,
     let result = entity::session::solve(entity::session::SessionSolveRequest {
         session: solve.session.clone(),
         rules: solve.rules.clone(),
+        relationship_profile: solve.relationship_profile.clone(),
     });
     match result {
         Ok(output) => {

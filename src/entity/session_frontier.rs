@@ -1177,17 +1177,21 @@ fn discovery_candidates(
     if ids.is_empty() {
         return Ok(empty);
     }
-    let Some(generation) = &solve.inputs.evidence_generation else {
-        return Ok(empty);
+    let records = if let Some(generation) = &solve.inputs.evidence_generation {
+        let snapshot = open_stream(session, SESSION_EVIDENCE_STREAM_ID)?;
+        if &snapshot.generation_id != generation {
+            return Err(explain_refusal(
+                "The evidence generation changed while reading discovery candidates",
+                json!({"reason": "stale_solve", "writes_performed": false}),
+                "Run canon session solve, then rerun frontier",
+            ));
+        }
+        read_evidence_as(&snapshot, |record| {
+            ids.contains(&record.evidence_id).then_some(record)
+        })?
+    } else {
+        Vec::new()
     };
-    let snapshot = open_stream(session, SESSION_EVIDENCE_STREAM_ID)?;
-    if &snapshot.generation_id != generation {
-        return Err(explain_refusal(
-            "The evidence generation changed while reading discovery candidates",
-            json!({"reason": "stale_solve", "writes_performed": false}),
-            "Run canon session solve, then rerun frontier",
-        ));
-    }
     let seed = seed_entity
         .map(|query| resolve_seed(solve, observations, query))
         .transpose()?;
@@ -1202,11 +1206,17 @@ fn discovery_candidates(
             [right.to_string(), left.to_string()]
         }
     };
-    let records = read_evidence_as(&snapshot, |record| {
-        ids.contains(&record.evidence_id).then_some(record)
-    })?;
     let mut pairs: BTreeMap<_, FrontierCandidate> = BTreeMap::new();
-    for record in records.into_iter().flatten() {
+    let mut observed_pairs = BTreeSet::new();
+    let graph_records = solve.derived_evidence.iter().filter(|record| {
+        record.operator.operator_id == "relationship_candidate" && ids.contains(&record.evidence_id)
+    });
+    for (from_graph, record) in records
+        .into_iter()
+        .flatten()
+        .map(|record| (false, record))
+        .chain(graph_records.cloned().map(|record| (true, record)))
+    {
         let EvidenceTarget::Pair { left_id, right_id } = &record.target else {
             continue;
         };
@@ -1248,9 +1258,13 @@ fn discovery_candidates(
             provenance: record.provenance,
             missing: "needs_independent_corroboration",
         };
-        if pairs
-            .get(&endpoints)
-            .is_none_or(|existing| existing.score_units < candidate.score_units)
+        if !from_graph {
+            observed_pairs.insert(endpoints.clone());
+        }
+        if from_graph
+            || pairs
+                .get(&endpoints)
+                .is_none_or(|existing| existing.score_units < candidate.score_units)
         {
             pairs.insert(endpoints, candidate);
         }
@@ -1266,7 +1280,30 @@ fn discovery_candidates(
     let cap = limit
         .unwrap_or(MAX_DISCOVERY_CANDIDATES)
         .min(MAX_DISCOVERY_CANDIDATES);
-    let candidates = diversify_candidates(candidates, cap);
+    let candidates = if let Some(graph) = &solve.relationship_discovery {
+        let reserved = diversify_candidates(
+            candidates
+                .iter()
+                .filter(|candidate| !observed_pairs.contains(&candidate.endpoints))
+                .cloned()
+                .collect(),
+            graph.review_slots.min(cap),
+        );
+        let reserved_ids = reserved
+            .iter()
+            .map(|candidate| candidate.frontier_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let remaining = diversify_candidates(
+            candidates
+                .into_iter()
+                .filter(|candidate| !reserved_ids.contains(candidate.frontier_id.as_str()))
+                .collect(),
+            cap - reserved.len(),
+        );
+        reserved.into_iter().chain(remaining).collect()
+    } else {
+        diversify_candidates(candidates, cap)
+    };
     Ok(FrontierDiscovery {
         eligible_pairs,
         omitted_pairs: eligible_pairs - candidates.len(),
@@ -1999,6 +2036,7 @@ mod tests {
             standalone_count: 0,
             dangling_evidence_count: 0,
             derived_evidence: Vec::new(),
+            relationship_discovery: None,
             scoped_aliases: Vec::new(),
             units: Vec::new(),
             shared_names: Vec::new(),

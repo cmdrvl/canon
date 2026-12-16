@@ -426,6 +426,7 @@ pub fn what_if(session: &Path, rules: &Path, extra: &Path) -> Result<SessionWhat
     let after = crate::entity::session::solve(crate::entity::session::SessionSolveRequest {
         session: scratch,
         rules: rules.to_path_buf(),
+        relationship_profile: None,
     })?
     .artifact;
     let changes = edge_changes(&before, &after);

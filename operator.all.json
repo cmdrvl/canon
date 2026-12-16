@@ -64,7 +64,7 @@
       "canon session init --goal <GOAL> (--registry <REGISTRY_DIR> | --registries <MAP_YAML>) --work-dir <DIR> [--entity-kind <KIND>] [--registry-id <ID>] [--prefix <PREFIX>] [--zero-pad <N>] [--emit json|summary]",
       "canon session ingest <SESSION> <OBSERVATIONS.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]",
       "canon session assert <SESSION> <EVIDENCE.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]",
-      "canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>] [--emit json|summary]",
+      "canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>|--relationship-profile <YAML>] [--emit json|summary]",
       "canon session rules init [--out <RULES.yaml>] [--emit json|summary]",
       "canon session rules validate <RULES.yaml> [--emit json|summary]",
       "canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]",
@@ -8119,7 +8119,7 @@
     },
     {
       "name": "session solve",
-      "usage": "canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>] [--emit json|summary]",
+      "usage": "canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>|--relationship-profile <YAML>] [--emit json|summary]",
       "description": "Solve an evidence session with exact registry lookup and a declared tier rule table; for a registry that opted in to the role scope, an observation with context.role looks up the entry scoped role=R first, then the unscoped one, and is its own node when they differ; an asserted_alias with basis.scope {role} and basis.subject never merges and is reported as scoped_aliases; part_of relations are reported as units with evidence surface_pattern, asserted_relation (a human asserter or a document citation) or distinct_key (a different authoritative key); with standalone.split_shared_names in the rules, one spelling carried by rows with different authoritative single-valued keys (the same name under two CIKs) is one entity per key instead of a key_conflict, and is reported as shared_names",
       "output_mode": "mixed",
       "output_schema": "canon.entity.session.solve.v1",
@@ -8177,6 +8177,12 @@
           "flag": "--what-if",
           "type": "file_path",
           "description": "Optional extra observation/assertion JSONL evaluated in an isolated copy without changing the source session"
+        },
+        {
+          "name": "relationship_profile",
+          "flag": "--relationship-profile",
+          "type": "file_path",
+          "description": "Opt in to bounded relationship candidates for frontier review. Conflicts with --what-if. See docs/ENTITY_WORKBENCH_AGENT_GUIDE.md."
         },
         {
           "name": "emit",

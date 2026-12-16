@@ -1,5 +1,11 @@
 max_posting_size: 20
 max_paths: 100
+discovery:
+  max_pair_checks: 2000
+  max_candidates: 50
+  review_slots: 10
+  min_shared_neighbors: 2
+  overlap: weighted_jaccard
 subjects:
   organisation:
     mode: canonical_id

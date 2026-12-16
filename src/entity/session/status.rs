@@ -756,6 +756,7 @@ mod tests {
             standalone_count: 0,
             dangling_evidence_count: 0,
             derived_evidence: Vec::new(),
+            relationship_discovery: None,
             scoped_aliases: Vec::new(),
             units: Vec::new(),
             shared_names: Vec::new(),

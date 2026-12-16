@@ -3114,6 +3114,12 @@
           "type": "file_path"
         },
         {
+          "description": "Opt in to bounded relationship candidates for frontier review. Conflicts with --what-if. See docs/ENTITY_WORKBENCH_AGENT_GUIDE.md.",
+          "flag": "--relationship-profile",
+          "name": "relationship_profile",
+          "type": "file_path"
+        },
+        {
           "default": "json",
           "description": "Output mode: json or summary",
           "flag": "--emit",
@@ -3151,7 +3157,7 @@
         "writes_work_dir": true
       },
       "status": "implemented",
-      "usage": "canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>] [--emit json|summary]"
+      "usage": "canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>|--relationship-profile <YAML>] [--emit json|summary]"
     },
     {
       "description": "Commit accepted tier A/B session clusters into the bound local registry and publish a deterministic receipt; a scoped alias is written scoped role=R on the unit's id, and the commit refuses with scope_policy_missing when the registry has no role scope_policy; a shared name (rules standalone.split_shared_names) is written as an alias of none of its entities, each key minting its own id, and the receipt lists each shared name with its keys and ids",
@@ -3972,7 +3978,7 @@
       "canon session init --goal <GOAL> (--registry <REGISTRY_DIR> | --registries <MAP_YAML>) --work-dir <DIR> [--entity-kind <KIND>] [--registry-id <ID>] [--prefix <PREFIX>] [--zero-pad <N>] [--emit json|summary]",
       "canon session ingest <SESSION> <OBSERVATIONS.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]",
       "canon session assert <SESSION> <EVIDENCE.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]",
-      "canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>] [--emit json|summary]",
+      "canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>|--relationship-profile <YAML>] [--emit json|summary]",
       "canon session rules init [--out <RULES.yaml>] [--emit json|summary]",
       "canon session rules validate <RULES.yaml> [--emit json|summary]",
       "canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]",
