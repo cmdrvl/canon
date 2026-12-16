@@ -455,12 +455,12 @@ fn relationship_profile_binds_scoped_keys_and_preserves_each_observed_instant() 
         );
     fs::write(&profile, format!("{RELATIONSHIP_PROFILE}\n{buyer_rule}")).unwrap();
     let buyer = explain_neighborhood(&session, "buyer", &profile);
-    let path = &buyer["paths"][0];
-    assert_eq!(path["role"], "buyer", "{buyer}");
-    assert_eq!(path["direction"], "incoming");
-    assert_eq!(path["validity"]["kind"], "interval");
-    assert_eq!(path["validity"]["interval"]["start_at"], "2025-03-01");
-    assert_eq!(path["validity"]["interval"]["end_at"], "2025-04-01");
+    let buyer_path = &buyer["paths"][0];
+    assert_eq!(buyer_path["role"], "buyer", "{buyer}");
+    assert_eq!(buyer_path["direction"], "incoming");
+    assert_eq!(buyer_path["validity"]["kind"], "interval");
+    assert_eq!(buyer_path["validity"]["interval"]["start_at"], "2025-03-01");
+    assert_eq!(buyer_path["validity"]["interval"]["end_at"], "2025-04-01");
 
     fs::write(
         &profile,
