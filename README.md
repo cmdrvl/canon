@@ -485,6 +485,8 @@ cargo test --features integration,scale --test entity_scale_e2e --test entity_se
 - **`profile`** ([demo](https://cmdrvl.com/tools/profile/) · [GitHub](https://github.com/cmdrvl/profile)) — freeze header-row and column scopes into an immutable SHA-256 config
 - **`pack`** ([demo](https://cmdrvl.com/tools/pack/) · [GitHub](https://github.com/cmdrvl/pack)) — seal locks, reports, and profiles into an offline-verifiable evidence pack
 
+**In production ([Private Credit Watch](https://privatecredit.watch)):** `canon` resolves [4,992 multi-BDC borrowers and 2,027 OpenFIGI loan keys](https://privatecredit.watch/borrowers) across 171 BDCs, [33 NAICS 2022 / SEC SIC canonical industries](https://privatecredit.watch/industries) (exposing 1,082 cross-sector lender splits), and [2,576 printed SEC security strings into 27 canonical instrument classes](https://privatecredit.watch/investment-types).
+
 **Pairing with hosted data & MCPs:** `canon` resolves identifiers locally against versioned registries. When workflows also need external entity, geography, or counterparty lookups, pair it with [**EDGAR MCP**](https://cmdrvl.com/tools/edgar/) (keyed issuer/CIK resolution), [**GEO MCP**](https://cmdrvl.com/tools/geo/) (keyed U.S. address-to-Census-tract resolution), or [**Vigil MCP**](https://cmdrvl.com/tools/vigil/) / the [**$1 Vigil KYC API**](https://cmdrvl.com/tools/vigil-kyc/) (counterparty sanctions, export-control, and debarment screening).
 
 Browse all 17 interactive CLI demos at **[cmdrvl.com/tools/](https://cmdrvl.com/tools/)**, embed browser verification with **[`@cmdrvl/web`](https://github.com/cmdrvl/web)**, or inspect the full open-source suite at **[github.com/cmdrvl](https://github.com/cmdrvl)**.
