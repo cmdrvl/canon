@@ -901,7 +901,7 @@
       "family": "entity",
       "clap_path": "session derive",
       "operator_name": "session derive",
-      "primary_contracts": ["canon.entity.session.derive.v1"],
+      "primary_contracts": ["canon.entity.session.derive.v1", "canon.entity.session.profile-example.v1"],
       "action": "preserve"
     },
     {
@@ -1497,6 +1497,7 @@
     { "id": "canon.evidence_closure_set.v0", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.evidence_closure_export.v0", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.derive.v1", "family": "entity", "action": "preserve" },
+    { "id": "canon.entity.session.profile-example.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.commit.receipt.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.evidence.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.evidence.receipt.v1", "family": "entity", "action": "preserve" },
