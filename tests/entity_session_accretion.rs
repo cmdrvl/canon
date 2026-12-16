@@ -590,7 +590,13 @@ fn strip_legal_suffix_attaches_only_when_one_committed_id_owns_the_stripped_name
     // removing punctuation already makes `L.P.` equal `LP`; the other two need
     // the suffix step
     let unchanged = solve(&day_two, &conservative);
-    assert_eq!(outcome_of(&unchanged, "Acme Holdings"), "resolved_existing");
+    assert_eq!(outcome_of(&unchanged, "Acme Holdings"), "standalone");
+    assert!(
+        unchanged["review"].as_array().unwrap().iter().any(|row| {
+            row["left_surface"] == "Acme Holdings" || row["right_surface"] == "Acme Holdings"
+        }),
+        "{unchanged}"
+    );
     assert_eq!(
         outcome_of(&unchanged, "Summit Partners Fund, L.P."),
         "accepted"
@@ -603,7 +609,7 @@ fn strip_legal_suffix_attaches_only_when_one_committed_id_owns_the_stripped_name
     }
     assert_eq!(
         outcome_of(&stripped, "Beacon Partners"),
-        "resolved_existing",
+        "standalone",
         "{stripped}"
     );
     assert_eq!(stripped["summary"]["review_new"], 1, "{stripped}");

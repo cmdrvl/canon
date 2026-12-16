@@ -135,7 +135,11 @@ and independent source lineages from that eligible evidence. An ineligible
 similarity assertion contributes neither an evidence type nor a lineage.
 Missing corroboration stays in review. `distinct`
 is a contradiction, `related` is reported as context and never joins a
-cluster, and a node with no positive evidence remains standalone. Solve exit 0
+cluster, and a node with no positive evidence remains standalone. A proposed
+cluster that would merge the endpoints of a recorded relationship reports
+`related_not_same`, including when a third alias connects the endpoints.
+A review-only edge to an incumbent cannot attach an extra spelling to an
+accepted cluster. Solve exit 0
 means the deterministic artifact completed even when it reports review or
 contradiction outcomes.
 

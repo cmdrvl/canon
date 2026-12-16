@@ -1970,7 +1970,7 @@ fn organization_review_preserves_markers_before_dotted_legal_forms() {
             "oak fund series ii",
         ),
     ];
-    let observations = variants
+    let mut observations = variants
         .iter()
         .enumerate()
         .flat_map(|(index, (dotted, compact, _))| {
@@ -1980,6 +1980,17 @@ fn organization_review_preserves_markers_before_dotted_legal_forms() {
             ]
         })
         .collect::<Vec<_>>();
+    observations.extend([
+        observation("buyer", "filing-a", "Northstar Bidco LLC", json!({})),
+        observation("holding", "filing-b", "Northstar Holdco LLC", json!({})),
+        observation("operations", "filing-a", "Quartz Works LLC", json!({})),
+        observation(
+            "holdings",
+            "filing-b",
+            "Quartz Works Holdings LLC",
+            json!({}),
+        ),
+    ]);
     case.ingest(&observations);
     let profile = include_str!("../scripts/entity_sessions/organization_name_review.yaml");
     case.derive(profile, 0);
@@ -2031,6 +2042,27 @@ fn organization_review_preserves_markers_before_dotted_legal_forms() {
             "{a}: {pair:?}"
         );
     }
+    let pair = |left: &str, right: &str| {
+        edges
+            .iter()
+            .filter(|edge| {
+                (edge["left"] == left && edge["right"] == right)
+                    || (edge["left"] == right && edge["right"] == left)
+            })
+            .collect::<Vec<_>>()
+    };
+    for (left, right) in [("buyer", "holding"), ("d2", "d3")] {
+        assert!(
+            pair(left, right).iter().any(|edge| {
+                edge["type"] == "distinct"
+                    && edge["basis"]["rule"] == "protected_token_conflict:core"
+            }),
+            "{left} and {right}: {edges:?}"
+        );
+    }
+    let holdings = pair("operations", "holdings");
+    assert!(!holdings.is_empty());
+    assert!(holdings.iter().all(|edge| edge["type"] == "name_similar"));
     let solved = case.solve();
     assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
     assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
@@ -2408,6 +2440,180 @@ fn organization_review_profile_keeps_explicit_parent_and_child_separate() {
         serde_json::from_slice(&fs::read(case.root.join("registry/aliases.json")).unwrap())
             .unwrap();
     assert!(aliases.is_empty());
+}
+
+#[test]
+fn a_subsidiary_relation_blocks_an_alias_bridge_to_an_incumbent() {
+    let case = init(ATTRIBUTE_RULES);
+    let registry = case.root.join("registry");
+    let minted = run_json(
+        &[
+            "registry",
+            "mint",
+            "--registry",
+            p(&registry),
+            "--canonical-type",
+            "organisation",
+            "--with-alias",
+            "aliases.json=Northstar Holdings LLC:REVIEWED",
+        ],
+        0,
+    );
+    let incumbent = minted["canonical_id"].as_str().unwrap();
+    case.ingest(&[
+        observation("parent", "register", "Northstar Holdings LLC", json!({})),
+        observation("child", "filing", "Northstar Operations LLC", json!({})),
+        observation("bridge", "report", "Northstar Group LLC", json!({})),
+    ]);
+    assert_lines(
+        &case,
+        "alias-bridge.jsonl",
+        &[
+            json!({
+                "type": "related", "left": "parent", "right": "child",
+                "basis": {"relation": "subsidiary_of", "subject": "child"},
+                "source": {"channel": "file", "id": "corporate-chart"},
+                "asserted_by": "agent:fixture",
+            }),
+            json!({
+                "type": "asserted_alias", "left": "parent", "right": "bridge",
+                "basis": {"reason": "First claim of alias through group spelling"},
+                "source": {"channel": "human", "id": "reviewer"},
+                "asserted_by": "human:reviewer",
+            }),
+            json!({
+                "type": "asserted_alias", "left": "child", "right": "bridge",
+                "basis": {"reason": "Second claim of alias through group spelling"},
+                "source": {"channel": "human", "id": "reviewer"},
+                "asserted_by": "human:reviewer",
+            }),
+        ],
+    );
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
+    let contradiction = &solved["contradictions"][0];
+    assert_eq!(contradiction["reason"], "related_not_same", "{solved}");
+    assert_eq!(
+        contradiction["surfaces"].as_array().unwrap().len(),
+        3,
+        "{solved}"
+    );
+    assert_eq!(
+        contradiction["evidence_ids"].as_array().unwrap().len(),
+        3,
+        "{solved}"
+    );
+    let committed = case.commit("0.1.1", 1);
+    assert_eq!(committed["outcome"], "nothing_to_commit", "{committed}");
+    assert_eq!(
+        registry_inputs(&case),
+        [("Northstar Holdings LLC".to_string(), incumbent.to_string())]
+    );
+}
+
+#[test]
+fn an_incumbent_only_accepts_the_alias_with_independent_eligible_corroboration() {
+    let case = init(ATTRIBUTE_RULES);
+    let registry = case.root.join("registry");
+    let minted = run_json(
+        &[
+            "registry",
+            "mint",
+            "--registry",
+            p(&registry),
+            "--canonical-type",
+            "organisation",
+            "--with-alias",
+            "aliases.json=Quartz Works LLC:REVIEWED",
+        ],
+        0,
+    );
+    let incumbent = minted["canonical_id"].as_str().unwrap();
+    case.ingest(&[
+        observation("existing", "register", "Quartz Works LLC", json!({})),
+        observation("verified", "filing", "Glyph Inc", json!({})),
+        observation("unverified", "register", "Opal Footwear", json!({})),
+    ]);
+    assert_lines(
+        &case,
+        "corroboration.jsonl",
+        &[
+            json!({
+                "type": "same_slot", "left": "existing", "right": "verified",
+                "basis": {"slot_fields": ["role", "contract", "period"],
+                          "slot_value": {"role": "signatory", "contract": "C-17", "period": "2025-Q1"}},
+                "source": {"channel": "file", "id": "contracts", "lineage": "register"},
+                "asserted_by": "agent:fixture",
+            }),
+            json!({
+                "type": "attribute_agreement", "left": "existing", "right": "verified",
+                "basis": {"fields": ["incorporation_date"], "value": "1999-08-11"},
+                "source": {"channel": "file", "id": "company-filing", "lineage": "filing"},
+                "asserted_by": "agent:fixture",
+            }),
+            json!({
+                "type": "same_slot", "left": "existing", "right": "unverified",
+                "basis": {"slot_fields": ["role", "contract", "period"],
+                          "slot_value": {"role": "signatory", "contract": "C-17", "period": "2025-Q1"}},
+                "source": {"channel": "file", "id": "copied-contracts", "lineage": "register"},
+                "asserted_by": "agent:fixture",
+            }),
+            json!({
+                "type": "name_similar", "left": "existing", "right": "unverified",
+                "basis": {"explanation": "Test an unsupported similarity suggestion"},
+                "source": {"channel": "file", "id": "outside-list", "lineage": "other"},
+                "asserted_by": "agent:fixture",
+            }),
+        ],
+    );
+    let before = case.solve();
+    assert_eq!(before["summary"]["accepted_tier_b"], 1, "{before}");
+    let accepted = before["clusters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cluster| cluster["outcome"] == "accepted")
+        .unwrap();
+    assert_eq!(accepted["tier"], "B");
+    assert_eq!(accepted["incumbent_canonical_id"], incumbent);
+    assert_eq!(
+        accepted["surfaces"],
+        json!(["Glyph Inc", "Quartz Works LLC"])
+    );
+    assert_eq!(
+        accepted["accepting_evidence_ids"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(before["review"][0]["lineage_count"], 1, "{before}");
+    assert_lines(
+        &case,
+        "suggestion.jsonl",
+        &[json!({
+            "type": "context_candidate", "left": "verified", "right": "unverified",
+            "basis": {"rule": "context_key:street+postal", "tuple": {"street": "MAIN ST", "postal": "02110"}},
+            "source": {"channel": "canon", "id": "tuple"},
+            "asserted_by": "canon:fixture",
+        })],
+    );
+    let after = case.solve();
+    assert_eq!(before["clusters"], after["clusters"]);
+    let committed = case.commit("0.1.1", 0);
+    assert!(
+        committed["minted"].as_array().unwrap().is_empty(),
+        "{committed}"
+    );
+    assert_eq!(
+        committed["attached"].as_array().unwrap().len(),
+        1,
+        "{committed}"
+    );
+    assert_eq!(
+        registry_inputs(&case),
+        [
+            ("Glyph Inc".to_string(), incumbent.to_string()),
+            ("Quartz Works LLC".to_string(), incumbent.to_string()),
+        ]
+    );
 }
 
 #[test]

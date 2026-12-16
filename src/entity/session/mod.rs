@@ -831,21 +831,24 @@ fn compute_solve(
         // the signed graph so the anti-merge fact is evaluated inside its
         // existing evidence component instead of against two singleton nodes.
         let distinct_positive_edge = has_positive_distinct(facts);
-        let incumbent_count = [pair.0.as_str(), pair.1.as_str()]
-            .iter()
-            .filter(|surface_id| {
-                nodes
-                    .get(**surface_id)
-                    .is_some_and(|node| node.incumbent_canonical_id.is_some())
-            })
-            .count();
+        // A review-only incumbent comparison can expose a hard key conflict.
+        // Retain only those negative cases so the disputed keyed row cannot
+        // bypass the conflict by minting as a standalone observation.
+        let disputed_incumbent_key = tiered_edges.get(pair) == Some(&EdgeTier::C)
+            && nodes
+                .get(&pair.0)
+                .zip(nodes.get(&pair.1))
+                .is_some_and(|(left, right)| {
+                    left.incumbent_canonical_id.is_some() != right.incumbent_canonical_id.is_some()
+                        && component_has_key_conflict(&[left, right], &rules)
+                });
         let hits = facts
             .hits
             .iter()
             .filter(|hit| {
                 joining
                     || distinct_positive_edge
-                    || (incumbent_count == 1 && facts.positive)
+                    || disputed_incumbent_key
                     || DISTINCT_TYPES.contains(&hit.operator_id.as_str())
                     || RELATION_TYPES.contains(&hit.operator_id.as_str())
             })
@@ -878,6 +881,16 @@ fn compute_solve(
     })?;
     graph.retained_surface_ids.extend(nodes.keys().cloned());
     let constraint_report = evaluate_signed_graph_components(&graph);
+    let mut related_by_left = BTreeMap::<&str, Vec<&str>>::new();
+    for facts in edge_facts
+        .values()
+        .filter(|facts| !facts.relation.is_empty())
+    {
+        related_by_left
+            .entry(&facts.left)
+            .or_default()
+            .push(&facts.right);
+    }
 
     let mut clusters = Vec::new();
     let mut contradictions = Vec::new();
@@ -1066,15 +1079,23 @@ fn compute_solve(
             veto_kinds.dedup();
             conflict_reasons.extend(veto_kinds);
         }
-        // A pair the session itself states as related (a co-borrower list and
-        // one of its members, a parent and a subsidiary) is not the same entity,
-        // whatever else was asserted about it.
-        let related_not_same = joining.iter().any(|((left, right), _)| {
-            nodes_are_related(nodes.get(left), nodes.get(right), &related_pairs)
-                || edge_facts
-                    .get(&(left.clone(), right.clone()))
-                    .is_some_and(|facts| !facts.relation.is_empty())
-        });
+        // A relation excludes identity across the whole component, including
+        // when two positive edges connect its endpoints through another alias.
+        let related_not_same = member_keys.iter().any(|left| {
+            related_by_left.get(left.as_str()).is_some_and(|rights| {
+                rights.iter().any(|right| {
+                    member_keys
+                        .binary_search_by(|key| key.as_str().cmp(right))
+                        .is_ok()
+                })
+            })
+        }) || (incumbent_ids.len() > 1
+            && incumbent_ids.iter().any(|left| {
+                related_pairs
+                    .range((left.clone(), String::new())..)
+                    .take_while(|(subject, _)| subject == left)
+                    .any(|(_, right)| incumbent_ids.contains(right))
+            }));
         if related_not_same {
             conflict_reasons.push("related_not_same".to_string());
         }
@@ -1245,11 +1266,13 @@ fn compute_solve(
         .values()
         .filter(|facts| facts.positive && tier_for(facts, &rules) == Some(EdgeTier::C))
     {
-        if nodes_are_related(
-            nodes.get(&facts.left),
-            nodes.get(&facts.right),
-            &related_pairs,
-        ) {
+        if !facts.relation.is_empty()
+            || nodes_are_related(
+                nodes.get(&facts.left),
+                nodes.get(&facts.right),
+                &related_pairs,
+            )
+        {
             suppressed_by_relation += 1;
             continue;
         }
@@ -1548,7 +1571,7 @@ fn compute_solve(
 }
 
 fn solve_policy_fingerprint() -> String {
-    hash_bytes(b"canon.entity.session.solve.v1:eligible-tier-b-origins")
+    hash_bytes(b"canon.entity.session.solve.v1:eligible-tier-b-origins:component-relations")
 }
 
 fn publish_solve(
@@ -1762,12 +1785,17 @@ pub fn commit(
             ),
         ));
     }
+    let needs_acceptance_recheck = |cluster: &SessionSolveCluster| {
+        (matches!(cluster.outcome.as_str(), "accepted" | "resolved_existing")
+            && cluster.surfaces.len() > 1)
+            || cluster.tier.as_deref() == Some("B")
+    };
     if committed_registry_count < manifest.registries.len()
-        && artifact.summary.accepted_tier_b > 0
+        && artifact.clusters.iter().any(needs_acceptance_recheck)
         && solve_snapshot.manifest.request_fingerprint != solve_policy_fingerprint()
     {
-        // A saved solve may predate the eligibility fix. Check its Tier B
-        // decisions against the same inputs without publishing a new solve.
+        // Recheck old cross-surface decisions before commit. They may predate
+        // the current origin eligibility and component-wide exclusion checks.
         let rules_path = Path::new("solve/rules.yaml");
         let rules_text = solve_snapshot
             .read_logical_file("solve/rules.yaml")
@@ -1775,9 +1803,9 @@ pub fn commit(
         let (rules, rules_hash) = rules_text
             .map(|text| rules::parse_rules_text(rules_path, text))
             .transpose()?
-            .ok_or_else(legacy_tier_b_refusal)?;
+            .ok_or_else(legacy_acceptance_refusal)?;
         if rules_hash != artifact.inputs.rules_hash {
-            return Err(legacy_tier_b_refusal());
+            return Err(legacy_acceptance_refusal());
         }
         let checked = compute_solve(&session, rules, rules_hash)?.artifact;
         let checked_clusters = checked
@@ -1786,12 +1814,13 @@ pub fn commit(
             .map(|cluster| (&cluster.cluster_id, cluster))
             .collect::<BTreeMap<_, _>>();
         if checked.inputs != artifact.inputs
-            || artifact.clusters.iter().any(|cluster| {
-                cluster.tier.as_deref() == Some("B")
-                    && checked_clusters.get(&cluster.cluster_id) != Some(&cluster)
-            })
+            || artifact
+                .clusters
+                .iter()
+                .filter(|cluster| needs_acceptance_recheck(cluster))
+                .any(|cluster| checked_clusters.get(&cluster.cluster_id) != Some(&cluster))
         {
-            return Err(legacy_tier_b_refusal());
+            return Err(legacy_acceptance_refusal());
         }
     }
     let known_kinds = manifest
@@ -3104,10 +3133,10 @@ fn commit_skip_reasons(cluster: &SessionSolveCluster) -> Vec<String> {
     reasons
 }
 
-fn legacy_tier_b_refusal() -> Refusal {
+fn legacy_acceptance_refusal() -> Refusal {
     solve_refusal(
-        "Saved Tier B decisions need to be recomputed under the current evidence eligibility rules",
-        json!({"reason": "stale_solve", "field": "tier_b_eligibility", "writes_performed": false}),
+        "Saved acceptance decisions need to be recomputed under the current evidence and component constraints",
+        json!({"reason": "stale_solve", "field": "acceptance_constraints", "writes_performed": false}),
         "Run canon session solve with the original rules, then rerun canon session commit",
     )
 }
