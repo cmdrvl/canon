@@ -418,6 +418,50 @@ to evaluate additional observation/assertion rows in an isolated copy; it
 returns only changed edge states and rejected rows and never changes the source
 session.
 
+### Inspect relationship witnesses
+
+Copy the [supplier relationship profile](../scripts/entity_sessions/supplier_relationships.yaml)
+to the working directory. This example binds a customer's local identifier to
+the exact pair of directory and jurisdiction recorded in the registry.
+
+```bash
+canon session rules init --out rules.yaml
+canon session init --goal "Inspect supplier links" --registry registry --work-dir review --registry-id suppliers --prefix ORG --zero-pad 4
+canon registry mint --registry registry --canonical-type organisation --with-alias aliases.json=LOCAL-7:CUSTOMER_KEY --scope dataset=buyer-book --scope jurisdiction=US
+cat > links.jsonl <<'JSONL'
+{"obs_id":"january","entity_type":"organisation","surface":"Red Cedar Supply","context":{"role":"supplier","customer_name":"Maple Stores","customer_key":"LOCAL-7","customer_directory":"buyer-book","customer_jurisdiction":"US","filing_date":"2025-01-03"},"source":{"channel":"file","id":"register-january","ancestry":{"status":"known","origin_source_ids":["buyer-register"]}}}
+{"obs_id":"missing-scope","entity_type":"organisation","surface":"Red Cedar Supply","context":{"role":"supplier","customer_name":"Maple Stores","customer_key":"LOCAL-7","customer_directory":"buyer-book"},"source":{"channel":"file","id":"register-march"}}
+JSONL
+canon session ingest review links.jsonl
+canon session solve review --rules rules.yaml --emit summary
+canon session explain review january --relationship-profile supplier_relationships.yaml
+canon session explain review missing-scope --relationship-profile supplier_relationships.yaml
+```
+
+The first `neighborhood.paths` entry names the registered customer, the
+registry snapshot, and the original January observation. The second lookup
+reports `missing_scope` and an unknown date. Keep a date as an observed
+instant unless the source records an actual interval. Observations in January
+and March do not establish participation in February. A declared interval has
+its own start and end fields in the profile.
+
+Each rule names its subject kind, relation, direction and optional role. The
+`when` map selects source rows using exact values from `context`, `attrs`,
+or `keys`. Use `observation_id` to retain a reference to a neighbor row
+whose identity is uncertain. A `scoped_key` uses a declared registry rule
+and all supplied scope dimensions. `canonical_id` uses a recorded ID in the
+registry bound to the named kind. Missing, ambiguous, superseded and
+restricted endpoints supply zero grounded paths for discovery. Inspecting
+an observation also shows recorded typed relations it participates in.
+Populate `subjects` with established registry IDs or scoped keys to see
+stored relations for those IDs, including links from earlier sessions.
+The relationship view reads the snapshots pinned by the solve and writes
+zero registry entries.
+
+The profile sets `max_posting_size`. An overloaded relationship posting is
+reported with its degree omissions before any candidate expansion.
+`max_paths` caps the displayed paths for the selected seed.
+
 ## What is still unresolved: the frontier
 
 `session frontier` states what the recorded solve still leaves open, as data. It

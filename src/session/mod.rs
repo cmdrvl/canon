@@ -2595,7 +2595,10 @@ fn session_relation_statement(fact: &DirectedRelationFact) -> Result<Option<Vec<
     .map_err(|error| relation_refusal(format!("Unable to compare relations: {error}"), false))
 }
 
-fn parse_relation_lines(bytes: &[u8], path: &Path) -> Result<Vec<DirectedRelationFact>, Refusal> {
+pub(crate) fn parse_relation_lines(
+    bytes: &[u8],
+    path: &Path,
+) -> Result<Vec<DirectedRelationFact>, Refusal> {
     let text = std::str::from_utf8(bytes).map_err(|error| {
         relation_refusal(
             format!(

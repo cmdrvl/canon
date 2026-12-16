@@ -37,6 +37,7 @@ pub(crate) const TIER_B_TYPES: &[&str] = &["same_slot", "attribute_agreement", "
 pub struct SessionExplainRequest {
     pub session: PathBuf,
     pub query: String,
+    pub relationship_profile: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,6 +53,8 @@ pub struct SessionExplainOutput {
     pub edges: Vec<SessionExplainEdge>,
     pub contradictions: Vec<SessionExplainContradiction>,
     pub relations: Vec<SessionExplainRelation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub neighborhood: Option<crate::entity::session_relationships::RelationshipNeighborhood>,
     pub to_move_up: Vec<SessionExplainNext>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub committed: Option<SessionExplainCommitted>,
@@ -218,7 +221,7 @@ pub fn explain(request: SessionExplainRequest) -> Result<SessionExplainOutput, R
     let solve = read_solve(&session)?;
     let observations_snapshot = open_stream(&session, SESSION_OBSERVATIONS_STREAM_ID)?;
     let observations = read_observations(&observations_snapshot)?;
-    let evidence = read_evidence(&session)?;
+    let (evidence, evidence_generation) = read_evidence(&session)?;
     let manifest = read_manifest(&session)?;
     let target = resolve_target(&request.query, &observations, &solve)?;
     let node = observations
@@ -227,7 +230,17 @@ pub fn explain(request: SessionExplainRequest) -> Result<SessionExplainOutput, R
         .cloned()
         .collect::<Vec<_>>();
     let node = (!node.is_empty()).then(|| node_view(&target.surface, &node));
-    let stale_reasons = stale_reasons(&session, &solve)?;
+    let mut stale_reasons = stale_reasons(&session, &solve)?;
+    if request.relationship_profile.is_some() {
+        if observations_snapshot.generation_id != solve.inputs.observations_generation {
+            stale_reasons.push("observations_generation".to_string());
+        }
+        if evidence_generation != solve.inputs.evidence_generation {
+            stale_reasons.push("evidence_generation".to_string());
+        }
+        stale_reasons.sort();
+        stale_reasons.dedup();
+    }
     if !stale_reasons.is_empty() {
         return Ok(SessionExplainOutput {
             version: SESSION_EXPLAIN_VERSION.to_string(),
@@ -239,6 +252,7 @@ pub fn explain(request: SessionExplainRequest) -> Result<SessionExplainOutput, R
             edges: Vec::new(),
             contradictions: Vec::new(),
             relations: Vec::new(),
+            neighborhood: None,
             to_move_up: Vec::new(),
             committed: None,
             next_command: Some(format!(
@@ -248,6 +262,32 @@ pub fn explain(request: SessionExplainRequest) -> Result<SessionExplainOutput, R
         });
     }
 
+    let neighborhood = request
+        .relationship_profile
+        .as_ref()
+        .map(|profile| {
+            let seed = observations
+                .iter()
+                .filter(|row| match target.target.kind.as_str() {
+                    "obs_id" => row.obs_id == target.target.value,
+                    "cluster" => solve.clusters.iter().any(|cluster| {
+                        cluster.cluster_id == target.target.value
+                            && cluster.surfaces.contains(&row.surface)
+                    }),
+                    _ => row.surface == target.surface,
+                })
+                .map(|row| row.obs_id.clone())
+                .collect();
+            crate::entity::session_relationships::inspect_relationships(
+                profile,
+                &observations_snapshot,
+                &manifest,
+                &solve,
+                &evidence,
+                &seed,
+            )
+        })
+        .transpose()?;
     let cluster = matching_cluster(&solve, &target.surface);
     let records = merge_evidence(&solve, evidence);
     let edges = build_edges(&target.surface, &records, &observations, &solve);
@@ -285,6 +325,7 @@ pub fn explain(request: SessionExplainRequest) -> Result<SessionExplainOutput, R
         edges,
         contradictions,
         relations,
+        neighborhood,
         to_move_up,
         committed,
         next_command: Some(format!(
@@ -795,9 +836,9 @@ pub(crate) fn read_observations(
     Ok(observations.into_values().collect())
 }
 
-fn read_evidence(session: &Path) -> Result<Vec<EvidenceRecord>, Refusal> {
+fn read_evidence(session: &Path) -> Result<(Vec<EvidenceRecord>, Option<String>), Refusal> {
     let Some(snapshot) = optional_stream(session, SESSION_EVIDENCE_STREAM_ID)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     let mut records = BTreeMap::new();
     for path in snapshot
@@ -829,7 +870,10 @@ fn read_evidence(session: &Path) -> Result<Vec<EvidenceRecord>, Refusal> {
             records.entry(record.evidence_id.clone()).or_insert(record);
         }
     }
-    Ok(records.into_values().collect())
+    Ok((
+        records.into_values().collect(),
+        Some(snapshot.generation_id),
+    ))
 }
 
 pub(crate) fn stale_reasons(

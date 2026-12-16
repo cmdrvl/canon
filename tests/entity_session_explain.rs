@@ -185,6 +185,540 @@ fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
+const RELATIONSHIP_PROFILE: &str =
+    include_str!("../scripts/entity_sessions/supplier_relationships.yaml");
+
+fn explain_neighborhood(session: &Path, seed: &str, profile: &Path) -> Value {
+    run_json(
+        &[
+            "session",
+            "explain",
+            session.to_str().unwrap(),
+            seed,
+            "--relationship-profile",
+            profile.to_str().unwrap(),
+        ],
+        0,
+    )["neighborhood"]
+        .clone()
+}
+
+#[test]
+fn relationship_profile_binds_scoped_keys_and_preserves_each_observed_instant() {
+    let temp = TempDir::new().unwrap();
+    let (session, registry, rules) = init(&temp);
+    let registry_path = registry.to_str().unwrap();
+    let mint = |directory: &str| {
+        run_json(
+            &[
+                "registry",
+                "mint",
+                "--registry",
+                registry_path,
+                "--canonical-type",
+                "organisation",
+                "--with-alias",
+                "aliases.json=LOCAL-7:CUSTOMER_KEY",
+                "--scope",
+                &format!("dataset={directory}"),
+                "--scope",
+                "jurisdiction=US",
+            ],
+            0,
+        )["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let north = mint("buyer-book");
+    let south = mint("other-book");
+    run_json(
+        &[
+            "registry",
+            "add-entry",
+            "--registry",
+            registry_path,
+            "--alias-file",
+            "aliases.json",
+            "--canonical-id",
+            &north,
+            "--input",
+            "LEGACY-7",
+            "--rule-id",
+            "CUSTOMER_KEY",
+            "--scope",
+            "dataset=buyer-book",
+            "--scope",
+            "jurisdiction=US",
+        ],
+        0,
+    );
+    let project = |id: &str, key: &str, name: &str, directory: &str, date: &str, origin: &str| {
+        json!({
+            "obs_id": id, "entity_type": "organisation", "surface": "Red Cedar Supply",
+            "context": {"role":"supplier", "customer_name":name, "customer_key":key,
+                        "customer_directory":directory, "customer_jurisdiction":"US", "filing_date":date},
+            "source": {"channel":"file", "id":id, "ancestry":{"status":"known","origin_source_ids":[origin]}},
+        })
+    };
+    let mut absent = project(
+        "absent",
+        "MISSING",
+        "Unregistered",
+        "buyer-book",
+        "2025-01-03",
+        "other-origin",
+    );
+    absent["context"]["customer_obs_id"] = json!("unbound-row");
+    let mut missing_scope = project(
+        "missing-scope",
+        "LOCAL-7",
+        "Maple Stores",
+        "buyer-book",
+        "",
+        "buyer-register",
+    );
+    missing_scope["context"]
+        .as_object_mut()
+        .unwrap()
+        .remove("customer_jurisdiction");
+    let mut restricted = project(
+        "restricted",
+        "LOCAL-7",
+        "Internal Customer",
+        "buyer-book",
+        "",
+        "private-register",
+    );
+    restricted["source"]["sensitivity"] = json!("restricted");
+    let mut restricted_ref = project(
+        "restricted-ref",
+        "LOCAL-7",
+        "Sensitive customer name",
+        "buyer-book",
+        "",
+        "buyer-register",
+    );
+    restricted_ref["context"]["customer_obs_id"] = json!("restricted");
+    let mut buyer = project(
+        "buyer",
+        "LOCAL-7",
+        "Maple Shops",
+        "other-book",
+        "",
+        "purchase-contract",
+    );
+    buyer["context"]["role"] = json!("buyer");
+    buyer["context"]["contract_start"] = json!("2025-03-01");
+    buyer["context"]["contract_end"] = json!("2025-04-01");
+    let mut conflicting = project(
+        "conflicting",
+        "LOCAL-7",
+        "Maple Stores",
+        "buyer-book",
+        "",
+        "buyer-register",
+    );
+    conflicting["context"]["customer_obs_id"] = json!("other-customer");
+    let mut other_customer = observation("other-customer", "supplier-filing", "Maple Shops");
+    other_customer["context"]["canonical_id"] = json!(south);
+    let rows = [
+        project(
+            "january",
+            "LOCAL-7",
+            "Maple Stores",
+            "buyer-book",
+            "2025-01-03",
+            "buyer-register",
+        ),
+        project(
+            "march",
+            "LEGACY-7",
+            "Maple Retail",
+            "buyer-book",
+            "2025-03-07",
+            "supplier-filing",
+        ),
+        project(
+            "april",
+            "LOCAL-7",
+            "Maple Shops",
+            "other-book",
+            "2025-04-08",
+            "supplier-filing",
+        ),
+        absent,
+        missing_scope,
+        restricted,
+        restricted_ref,
+        buyer,
+        conflicting,
+        other_customer,
+        observation("unbound-row", "another-source", "Unregistered"),
+    ];
+    let data = write_jsonl(&temp, "witnesses.jsonl", &rows);
+    ingest(&session, &data);
+    solve(&session, &rules);
+    let profile = temp.path().join("supplier_relationships.yaml");
+    fs::write(&profile, RELATIONSHIP_PROFILE).unwrap();
+    let registry_before = tree(&registry);
+    let session_before = tree(&session);
+    let neighborhood = explain_neighborhood(&session, "surface:Red Cedar Supply", &profile);
+    assert_eq!(neighborhood["restricted_observations"], 1, "{neighborhood}");
+    let paths = neighborhood["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 7, "{neighborhood}");
+    let path = |id: &str| {
+        paths
+            .iter()
+            .find(|path| path["observation_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(
+        path("january")["neighbor"]["canonical"]["canonical_id"],
+        north
+    );
+    assert_eq!(
+        path("march")["neighbor"]["canonical"]["canonical_id"],
+        north
+    );
+    assert_eq!(
+        path("april")["neighbor"]["canonical"]["canonical_id"],
+        south
+    );
+    assert_ne!(path("january")["witness_id"], path("march")["witness_id"]);
+    assert_eq!(
+        path("january")["validity"],
+        json!({"kind":"instant","at":"2025-01-03"})
+    );
+    assert_eq!(
+        path("march")["validity"],
+        json!({"kind":"instant","at":"2025-03-07"})
+    );
+    assert_eq!(
+        path("march")["provenance"]["ancestry"]["origin_source_ids"],
+        json!(["supplier-filing"])
+    );
+    assert_eq!(path("april")["direction"], "outgoing");
+    assert_eq!(path("april")["role"], "supplier");
+    assert_eq!(path("absent")["neighbor"]["status"], "absent");
+    assert_eq!(path("absent")["neighbor"]["observation_id"], "unbound-row");
+    assert_eq!(path("missing-scope")["neighbor"]["status"], "missing_scope");
+    assert_eq!(path("missing-scope")["validity"]["kind"], "unknown");
+    assert_eq!(path("conflicting")["neighbor"]["status"], "contradicted");
+    assert!(path("conflicting")["neighbor"].get("canonical").is_none());
+    assert_eq!(
+        path("restricted-ref")["neighbor"],
+        json!({"kind":"organisation","status":"restricted"})
+    );
+    assert_eq!(
+        explain_neighborhood(&session, "surface:Red Cedar Supply", &profile),
+        neighborhood
+    );
+    assert_eq!(tree(&registry), registry_before);
+    assert_eq!(tree(&session), session_before);
+
+    let shuffled = temp.path().join("shuffled");
+    run_json(
+        &[
+            "session",
+            "init",
+            "--goal",
+            "shuffled relationship inspection",
+            "--registry",
+            registry_path,
+            "--work-dir",
+            shuffled.to_str().unwrap(),
+        ],
+        0,
+    );
+    let reversed = rows.into_iter().rev().collect::<Vec<_>>();
+    ingest(&shuffled, &write_jsonl(&temp, "shuffled.jsonl", &reversed));
+    solve(&shuffled, &rules);
+    assert_eq!(
+        explain_neighborhood(&shuffled, "surface:Red Cedar Supply", &profile)["paths"],
+        neighborhood["paths"]
+    );
+
+    let duplicate = RELATIONSHIP_PROFILE.split_once("\nrules:\n").unwrap().1;
+    fs::write(&profile, format!("{RELATIONSHIP_PROFILE}\n{duplicate}")).unwrap();
+    assert_eq!(
+        explain_neighborhood(&session, "surface:Red Cedar Supply", &profile),
+        neighborhood
+    );
+
+    let buyer_rule = duplicate
+        .replace("direction: outgoing", "direction: incoming")
+        .replace("role: supplier", "role: buyer")
+        .replace(
+            "kind: instant, field: context.filing_date",
+            "kind: interval, start: context.contract_start, end: context.contract_end",
+        );
+    fs::write(&profile, format!("{RELATIONSHIP_PROFILE}\n{buyer_rule}")).unwrap();
+    let buyer = explain_neighborhood(&session, "buyer", &profile);
+    let path = &buyer["paths"][0];
+    assert_eq!(path["role"], "buyer", "{buyer}");
+    assert_eq!(path["direction"], "incoming");
+    assert_eq!(path["validity"]["kind"], "interval");
+    assert_eq!(path["validity"]["interval"]["start_at"], "2025-03-01");
+    assert_eq!(path["validity"]["interval"]["end_at"], "2025-04-01");
+
+    fs::write(
+        &profile,
+        RELATIONSHIP_PROFILE.replace("max_posting_size: 20", "max_posting_size: 1"),
+    )
+    .unwrap();
+    let bounded = explain_neighborhood(&session, "surface:Red Cedar Supply", &profile);
+    assert_eq!(bounded["oversized_postings"], 1);
+    assert_eq!(bounded["paths_omitted_by_degree"], 2);
+    assert_eq!(bounded["paths"].as_array().unwrap().len(), 5);
+
+    let _ = mint("new-directory");
+    let stale = run_json(
+        &[
+            "session",
+            "explain",
+            session.to_str().unwrap(),
+            "january",
+            "--relationship-profile",
+            profile.to_str().unwrap(),
+        ],
+        2,
+    );
+    assert!(
+        stale["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("current registry snapshots")
+    );
+    fs::write(&profile, RELATIONSHIP_PROFILE).unwrap();
+    solve(&session, &rules);
+    let repinned = explain_neighborhood(&session, "january", &profile);
+    let new_path = &repinned["paths"][0];
+    assert_eq!(new_path["witness_id"], path("january")["witness_id"]);
+    assert_ne!(
+        new_path["neighbor"]["canonical"]["snapshot_hash"],
+        path("january")["neighbor"]["canonical"]["snapshot_hash"]
+    );
+}
+
+#[test]
+fn relationship_inspection_abstains_on_an_ambiguous_scoped_key_and_a_superseded_id() {
+    let temp = TempDir::new().unwrap();
+    let (session, registry, rules) = init(&temp);
+    let path = registry.to_str().unwrap();
+    let mint = |alias: &str| {
+        run_json(
+            &[
+                "registry",
+                "mint",
+                "--registry",
+                path,
+                "--canonical-type",
+                "organisation",
+                "--with-alias",
+                alias,
+            ],
+            0,
+        )["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let old = mint("aliases.json=Old Customer:REVIEWED");
+    let current = mint("aliases.json=Current Customer:REVIEWED");
+    let another = mint("aliases.json=Another Customer:REVIEWED");
+    let correction = write_jsonl(
+        &temp,
+        "correction.jsonl",
+        &[json!({
+            "op":"supersede", "superseded":old, "successor":current, "succession":"merged_into",
+            "effective_date":"2025-03-02", "inputs":[], "reviewer":"human:fixture",
+            "evidence_ids":["evidence:blake3:aaaa"], "reason":"reviewed merger",
+            "source":{"channel":"filing","id":"merger-fixture"}
+        })],
+    );
+    run_json(
+        &[
+            "registry",
+            "correct",
+            "--registry",
+            path,
+            "--from",
+            correction.to_str().unwrap(),
+            "--bump",
+            "patch",
+        ],
+        0,
+    );
+    // An older registry can contain two competing entries for the same
+    // qualified lookup. Relationship binding must inspect both.
+    let alias_path = registry.join("aliases.json");
+    let mut aliases: Vec<Value> = serde_json::from_slice(&fs::read(&alias_path).unwrap()).unwrap();
+    for id in [&current, &another] {
+        aliases.push(json!({
+            "input":"SHARED", "canonical_id":id, "canonical_type":"organisation", "rule_id":"CUSTOMER_KEY",
+            "scope":{"dimensions":[
+                {"dimension":{"kind":"core","dimension":"dataset"},"binding":{"binding":"exact","value":"buyer-book"}},
+                {"dimension":{"kind":"core","dimension":"jurisdiction"},"binding":{"binding":"exact","value":"US"}}
+            ]}
+        }));
+    }
+    fs::write(&alias_path, serde_json::to_vec_pretty(&aliases).unwrap()).unwrap();
+    let metadata_path = registry.join("registry.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["entry_count"] = json!(aliases.len());
+    fs::write(metadata_path, serde_json::to_vec_pretty(&metadata).unwrap()).unwrap();
+
+    let mut row = observation("a", "filing", "Red Cedar Supply");
+    row["context"] = json!({"role":"supplier", "customer_key":"SHARED", "customer_directory":"buyer-book",
+                            "customer_jurisdiction":"US", "customer_canonical_id":old});
+    ingest(&session, &write_jsonl(&temp, "customer.jsonl", &[row]));
+    solve(&session, &rules);
+    let profile = temp.path().join("supplier_relationships.yaml");
+    fs::write(&profile, RELATIONSHIP_PROFILE).unwrap();
+    let ambiguous = explain_neighborhood(&session, "a", &profile);
+    assert_eq!(ambiguous["paths"][0]["neighbor"]["status"], "ambiguous");
+    assert!(ambiguous["paths"][0]["neighbor"].get("canonical").is_none());
+    fs::write(
+        &profile,
+        r#"max_posting_size: 20
+max_paths: 100
+rules:
+  - subject_kind: organisation
+    relation: supplied_by
+    direction: incoming
+    neighbor:
+      kind: organisation
+      binding: {mode: canonical_id, field: context.customer_canonical_id}
+"#,
+    )
+    .unwrap();
+    let superseded = explain_neighborhood(&session, "a", &profile);
+    assert_eq!(superseded["paths"][0]["direction"], "incoming");
+    assert_eq!(superseded["paths"][0]["neighbor"]["status"], "superseded");
+    assert!(
+        superseded["paths"][0]["neighbor"]
+            .get("canonical")
+            .is_none()
+    );
+}
+
+#[test]
+fn relationship_inspection_follows_typed_relation_direction_before_and_after_commit() {
+    let temp = TempDir::new().unwrap();
+    let (session, registry, rules) = init(&temp);
+    let registry_path = registry.to_str().unwrap();
+    let register = |name: &str| {
+        run_json(
+            &[
+                "registry",
+                "mint",
+                "--registry",
+                registry_path,
+                "--canonical-type",
+                "organisation",
+                "--with-alias",
+                &format!("aliases.json={name}:REVIEWED"),
+            ],
+            0,
+        )["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let parent = register("Maple Group");
+    let child = register("Cedar Operations");
+    let mut parent_row = observation("p", "register", "Maple Group");
+    parent_row["context"]["canonical_id"] = json!(parent);
+    let mut child_row = observation("c", "filing", "Cedar Operations");
+    child_row["context"]["canonical_id"] = json!(child);
+    let observation_path = write_jsonl(
+        &temp,
+        "entities.jsonl",
+        &[parent_row.clone(), child_row.clone()],
+    );
+    ingest(&session, &observation_path);
+    let assertions = write_jsonl(
+        &temp,
+        "subsidiary.jsonl",
+        &[json!({
+            "type":"related", "left":"p", "right":"c",
+            "basis":{"relation":"subsidiary_of","subject":"c"},
+            "source":{"channel":"file","id":"ownership-filing","lineage":"filing"},
+            "asserted_by":"agent:fixture"
+        })],
+    );
+    assert_evidence(&session, &assertions);
+    solve(&session, &rules);
+    let profile = temp.path().join("supplier_relationships.yaml");
+    fs::write(&profile, RELATIONSHIP_PROFILE).unwrap();
+    for (id, direction, neighbor) in [("c", "outgoing", &parent), ("p", "incoming", &child)] {
+        let neighborhood = explain_neighborhood(&session, id, &profile);
+        assert_eq!(
+            neighborhood["paths"].as_array().unwrap().len(),
+            1,
+            "{neighborhood}"
+        );
+        let path = &neighborhood["paths"][0];
+        assert_eq!(path["relation"], "subsidiary_of");
+        assert_eq!(path["direction"], direction);
+        assert_eq!(
+            path["neighbor"]["canonical"]["canonical_id"],
+            neighbor.as_str()
+        );
+        assert_eq!(path["validity"]["kind"], "unknown");
+        assert!(path["provenance"]["evidence_id"].is_string());
+    }
+
+    let commit = run_json(
+        &[
+            "session",
+            "commit",
+            session.to_str().unwrap(),
+            "--bump",
+            "patch",
+        ],
+        0,
+    );
+    assert_eq!(commit["relations_written"], 1, "{commit}");
+    let relation_bytes = fs::read(registry.join("relations.jsonl")).unwrap();
+    let later = temp.path().join("later");
+    run_json(
+        &[
+            "session",
+            "init",
+            "--goal",
+            "later relationship inspection",
+            "--registry",
+            registry_path,
+            "--work-dir",
+            later.to_str().unwrap(),
+        ],
+        0,
+    );
+    parent_row["surface"] = json!("Maple Grp");
+    let reverse = write_jsonl(&temp, "reversed.jsonl", &[child_row, parent_row]);
+    ingest(&later, &reverse);
+    solve(&later, &rules);
+    let neighborhood = explain_neighborhood(&later, "p", &profile);
+    assert_eq!(
+        neighborhood["paths"].as_array().unwrap().len(),
+        1,
+        "{neighborhood}"
+    );
+    let path = &neighborhood["paths"][0];
+    assert_eq!(path["relation"], "subsidiary_of");
+    assert_eq!(path["direction"], "incoming");
+    assert_eq!(path["neighbor"]["canonical"]["canonical_id"], child);
+    assert_eq!(path["subject"]["canonical_id"], parent);
+    assert!(path["provenance"]["relation_id"].is_string());
+    assert_eq!(path["validity"]["kind"], "unknown");
+    assert_eq!(
+        fs::read(registry.join("relations.jsonl")).unwrap(),
+        relation_bytes
+    );
+}
+
 #[test]
 fn explain_projects_recorded_edges_and_next_evidence() {
     let temp = TempDir::new().expect("tempdir");

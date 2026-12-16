@@ -72,7 +72,8 @@ const DISTINCT_TYPES: &[&str] = &[
     "disjoint_parcels",
     "grain_mismatch",
 ];
-const ROLE_RELATIONS: &[&str] = &["sponsor_of", "guarantor_of", "borrower_of", "trustee_of"];
+pub(super) const ROLE_RELATIONS: &[&str] =
+    &["sponsor_of", "guarantor_of", "borrower_of", "trustee_of"];
 const CROSS_ENTITY_TYPE_EVIDENCE_REASON: &str = "cross_entity_type_evidence";
 
 #[derive(Debug, Clone)]
@@ -3607,7 +3608,9 @@ fn commit_shared_names(
         .collect()
 }
 
-fn aggregate_registry_metadata(parts: &[(String, SessionSolveRegistry)]) -> SessionSolveRegistry {
+pub(super) fn aggregate_registry_metadata(
+    parts: &[(String, SessionSolveRegistry)],
+) -> SessionSolveRegistry {
     if let Some((_, only)) = parts.first().filter(|_| parts.len() == 1) {
         return only.clone();
     }
@@ -4086,7 +4089,7 @@ fn generated_pending_id(left_surface: &str, right_surface: &str) -> String {
     format!("OE-{}", &digest[..12])
 }
 
-fn registry_escrow_snapshot_hash(path: &Path) -> Result<String, Refusal> {
+pub(super) fn registry_escrow_snapshot_hash(path: &Path) -> Result<String, Refusal> {
     crate::entity::runtime::incumbent::escrow_snapshot_hash(path).map_err(|error| {
         solve_refusal(
             format!(
@@ -4227,7 +4230,11 @@ fn key_lookup_values(namespace: &str, value: &str) -> Vec<String> {
     values
 }
 
-fn registry_snapshot_hash(path: &Path, id: &str, version: &str) -> Result<String, Refusal> {
+pub(super) fn registry_snapshot_hash(
+    path: &Path,
+    id: &str,
+    version: &str,
+) -> Result<String, Refusal> {
     let mut files = Vec::new();
     collect_registry_files(path, path, &mut files)?;
     files.sort_by(|left, right| left.0.cmp(&right.0));
@@ -4880,7 +4887,7 @@ fn evidence_type(record: &crate::entity::evidence_ir::EvidenceRecord) -> String 
     }
 }
 
-fn relation_value(record: &crate::entity::evidence_ir::EvidenceRecord) -> String {
+pub(super) fn relation_value(record: &crate::entity::evidence_ir::EvidenceRecord) -> String {
     record
         .extensions
         .iter()
@@ -4894,7 +4901,7 @@ fn relation_value(record: &crate::entity::evidence_ir::EvidenceRecord) -> String
         .unwrap_or_else(|| record.reason_code.clone())
 }
 
-fn relation_subject_node(
+pub(super) fn relation_subject_node(
     record: &crate::entity::evidence_ir::EvidenceRecord,
     left_target_id: &str,
     right_target_id: &str,

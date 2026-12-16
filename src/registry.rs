@@ -384,6 +384,26 @@ pub fn load_registry(registry_dir: &Path) -> Result<Registry, Box<dyn Error>> {
     })
 }
 
+/// Read the exact entries without creating or updating the SQLite index.
+pub(crate) fn read_lookup_entries(
+    registry_dir: &Path,
+) -> Result<(RegistryMeta, Vec<crate::portable::snapshot::SnapshotEntry>), Box<dyn Error>> {
+    let (_, meta, files) = load_registry_definition(registry_dir)?;
+    let entries = files
+        .into_iter()
+        .flat_map(|file| file.entries)
+        .map(|entry| crate::portable::snapshot::SnapshotEntry {
+            input: entry.input,
+            canonical_id: entry.canonical_id,
+            canonical_type: entry.canonical_type,
+            rule_id: entry.rule_id,
+            namespace: entry.namespace,
+            scope: entry.scope,
+        })
+        .collect();
+    Ok((meta, entries))
+}
+
 pub fn diff_registries(
     old_dir: &Path,
     new_dir: &Path,

@@ -2097,6 +2097,13 @@ pub struct EntitySessionExplainCli {
     /// Observation id, exact surface, or cluster:<cluster_id>
     pub query: String,
 
+    /// Inspect dated relationship witnesses.
+    #[arg(
+        long,
+        long_help = "Inspect dated relationship witnesses with a YAML profile. The walkthrough includes copyable rows and commands at https://github.com/cmdrvl/canon/blob/main/docs/ENTITY_WORKBENCH_AGENT_GUIDE.md#inspect-relationship-witnesses"
+    )]
+    pub relationship_profile: Option<PathBuf>,
+
     /// Output mode
     #[arg(long, value_enum, default_value = "json")]
     pub emit: EntityEmitMode,

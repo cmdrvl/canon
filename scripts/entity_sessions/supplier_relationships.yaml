@@ -1,0 +1,24 @@
+max_posting_size: 20
+max_paths: 100
+subjects:
+  organisation:
+    mode: canonical_id
+    field: context.canonical_id
+rules:
+  - subject_kind: organisation
+    relation: supplies
+    direction: outgoing
+    role: supplier
+    when: {context.role: supplier}
+    neighbor:
+      kind: organisation
+      display: context.customer_name
+      observation_id: context.customer_obs_id
+      binding:
+        mode: scoped_key
+        field: context.customer_key
+        rule_id: CUSTOMER_KEY
+        scope:
+          dataset: context.customer_directory
+          jurisdiction: context.customer_jurisdiction
+    time: {kind: instant, field: context.filing_date}

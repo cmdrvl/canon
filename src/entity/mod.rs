@@ -58,6 +58,7 @@ pub mod session_explain;
 pub mod session_frontier;
 pub mod session_names;
 pub mod session_provenance;
+pub(crate) mod session_relationships;
 pub mod session_sample;
 pub mod session_slots;
 pub mod session_structure;

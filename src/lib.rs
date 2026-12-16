@@ -1419,12 +1419,13 @@ fn run_entity_session_explain_command(
     let result = entity::session_explain::explain(entity::session_explain::SessionExplainRequest {
         session: explain.session.clone(),
         query: explain.query.clone(),
+        relationship_profile: explain.relationship_profile.clone(),
     });
     match result {
         Ok(output) => {
             let summary_mode = matches!(explain.emit, EntityEmitMode::Summary);
             let rendered = if summary_mode {
-                format!(
+                let mut summary = format!(
                     "target={} stale={} cluster={} edges={} contradictions={} next={}",
                     output.target.value,
                     output.stale,
@@ -1436,7 +1437,11 @@ fn run_entity_session_explain_command(
                     output.edges.len(),
                     output.contradictions.len(),
                     output.next_command.as_deref().unwrap_or("none")
-                )
+                );
+                if let Some(neighborhood) = &output.neighborhood {
+                    summary.push_str(&format!(" {}", neighborhood.render_summary()));
+                }
+                summary
             } else {
                 serde_json::to_string(&output)?
             };
