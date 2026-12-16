@@ -113,13 +113,39 @@ pub const DEFAULT_DERIVE_STRATEGY: &str =
 #[derive(Debug, Clone)]
 pub struct SessionDeriveRequest {
     pub session: PathBuf,
-    /// `None` runs [`DEFAULT_DERIVE_PROFILE`].
+    /// Omit both profile selectors to run [`DEFAULT_DERIVE_PROFILE`].
     pub profile: Option<String>,
+    pub builtin_profile: Option<crate::cli::EntitySessionBuiltinProfileCli>,
     /// `None` runs [`DEFAULT_DERIVE_STRATEGY`].
     pub strategy: Option<PathBuf>,
     /// Registry aliases are candidates for the session's surfaces (day two).
     /// `false` is `--no-registry-candidates`.
     pub registry_candidates: bool,
+}
+
+const ORGANIZATION_REVIEW_PROFILE: &str =
+    include_str!("../../scripts/entity_sessions/organization_name_review.yaml");
+
+const ORGANIZATION_REVIEW_EXAMPLE: &str = concat!(
+    r#"{"obs_id":"original","entity_type":"organisation","surface":"J S Cedar LLC","source":{"channel":"file","id":"sample-a","lineage":"sample-a"}}"#,
+    "\n",
+    r#"{"obs_id":"variant","entity_type":"organisation","surface":"JS Cedar, LLC","source":{"channel":"file","id":"sample-b","lineage":"sample-b"}}"#,
+    "\n",
+    r#"{"obs_id":"holdings","entity_type":"organisation","surface":"JS Cedar Holdings LLC","source":{"channel":"file","id":"sample-c","lineage":"sample-c"}}"#,
+    "\n",
+);
+
+pub(crate) fn builtin_profile_example(
+    selection: crate::cli::EntitySessionBuiltinProfileCli,
+) -> Value {
+    match selection {
+        crate::cli::EntitySessionBuiltinProfileCli::OrganizationNameReview => json!({
+            "version": "canon.entity.session.profile-example.v1",
+            "profile": "organization-name-review",
+            "profile_yaml": ORGANIZATION_REVIEW_PROFILE,
+            "observations_jsonl": ORGANIZATION_REVIEW_EXAMPLE,
+        }),
+    }
 }
 
 /// What the registry contributed, measured from the block stage's own
@@ -805,9 +831,14 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
             })?;
         Ok(path)
     };
-    let profile = match &request.profile {
-        Some(profile) => profile.clone(),
-        None => write_default("profile.yaml", DEFAULT_DERIVE_PROFILE)?
+    let profile = match (&request.profile, request.builtin_profile) {
+        (Some(profile), _) => profile.clone(),
+        (None, Some(crate::cli::EntitySessionBuiltinProfileCli::OrganizationNameReview)) => {
+            write_default("organization-name-review.yaml", ORGANIZATION_REVIEW_PROFILE)?
+                .to_string_lossy()
+                .into_owned()
+        }
+        (None, None) => write_default("profile.yaml", DEFAULT_DERIVE_PROFILE)?
             .to_string_lossy()
             .into_owned(),
     };

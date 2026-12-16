@@ -2048,6 +2048,115 @@ fn organization_review_preserves_markers_before_dotted_legal_forms() {
 }
 
 #[test]
+fn included_organization_profile_runs_from_an_installed_binary() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("clean install");
+    fs::create_dir(&root).unwrap();
+    let executable = root.join(format!("canon{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_canon"), &executable).unwrap();
+    let command = |args: &[&str], exit: i32| {
+        let output = Command::new(&executable)
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
+        output
+    };
+    let json = |args: &[&str]| serde_json::from_slice::<Value>(&command(args, 0).stdout).unwrap();
+    let name = "organization-name-review";
+    let help = command(&["session", "derive", "--help"], 0);
+    assert!(String::from_utf8_lossy(&help.stdout).contains(name));
+    let typo = command(
+        &[
+            "session",
+            "derive",
+            "--show-profile",
+            "organisation-name-review",
+        ],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&typo.stderr).contains(name));
+    let example = json(&["session", "derive", "--show-profile", name]);
+    let profile = example["profile_yaml"].as_str().unwrap();
+    let observations = example["observations_jsonl"].as_str().unwrap();
+    assert_eq!(
+        profile,
+        include_str!("../scripts/entity_sessions/organization_name_review.yaml")
+    );
+    assert!(include_str!("../docs/ENTITY_WORKBENCH_AGENT_GUIDE.md").contains(observations));
+    fs::write(root.join("observations.jsonl"), observations).unwrap();
+    // A custom filename can be identical to an included profile selector.
+    fs::write(root.join(name), profile).unwrap();
+    json(&["session", "rules", "init", "--out", "rules.yaml"]);
+    let mut hashes = Vec::new();
+    for (index, selector) in [
+        vec![],
+        vec!["--builtin-profile", name],
+        vec!["--profile", name],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let registry = format!("registry {index}");
+        let session = format!("session {index}");
+        json(&[
+            "session",
+            "init",
+            "--goal",
+            "try included profile",
+            "--registry",
+            &registry,
+            "--work-dir",
+            &session,
+            "--registry-id",
+            "example",
+            "--prefix",
+            "ORG",
+            "--zero-pad",
+            "4",
+        ]);
+        json(&["session", "ingest", &session, "observations.jsonl"]);
+        let mut args = vec!["session", "derive", &session];
+        args.extend(selector);
+        let derive = json(&args);
+        hashes.push(derive["profile_hash"].clone());
+        if index == 0 {
+            assert_eq!(derive["profile"], "canon_session_default");
+            continue;
+        }
+        assert_eq!(derive["profile"], "canon_organization_name_review");
+        let solve = json(&["session", "solve", &session, "--rules", "rules.yaml"]);
+        assert_eq!(solve["summary"]["accepted_tier_a"], 0, "{solve}");
+        assert_eq!(solve["summary"]["accepted_tier_b"], 0, "{solve}");
+        let explained = json(&["session", "explain", &session, "original"]).to_string();
+        assert!(
+            explained.contains("name_similar") && explained.contains("JS Cedar, LLC"),
+            "{explained}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(registry).join("aliases.json"))
+                .unwrap()
+                .trim(),
+            "[]"
+        );
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    assert_eq!(hashes[1], hashes[2]);
+    fs::write(
+        root.join("missing.jsonl"),
+        "{\"obs_id\":\"missing\",\"entity_type\":\"organisation\",\"source\":{\"channel\":\"file\",\"id\":\"sample\"}}\n",
+    ).unwrap();
+    let invalid = command(&["session", "ingest", "session 1", "missing.jsonl"], 1);
+    let invalid: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(invalid["accepted"], 0);
+    assert!(
+        invalid["rejected"][0].to_string().contains("surface"),
+        "{invalid}"
+    );
+}
+
+#[test]
 fn organization_review_profile_never_promotes_bracketed_names_without_review() {
     let case = init(RULES);
     case.ingest(&[

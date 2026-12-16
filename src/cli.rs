@@ -2175,12 +2175,21 @@ pub struct EntitySessionFrontierReleaseCli {
 #[derive(Args, Debug, Clone)]
 pub struct EntitySessionDeriveCli {
     /// Session work directory
-    pub session: PathBuf,
+    #[arg(required_unless_present = "show_profile")]
+    pub session: Option<PathBuf>,
 
     /// Entity profile (YAML or package JSON) declaring the operators to run.
-    /// Omit it to run the built-in name profile
-    #[arg(long)]
+    /// Omit both profile options to run the default name profile
+    #[arg(long, conflicts_with = "builtin_profile")]
     pub profile: Option<String>,
+
+    /// Use a profile included with the installed binary
+    #[arg(long, value_enum)]
+    pub builtin_profile: Option<EntitySessionBuiltinProfileCli>,
+
+    /// Print an included profile and sample input as JSON without opening a session
+    #[arg(long, value_enum, conflicts_with_all = ["session", "profile", "builtin_profile", "strategy", "no_registry_candidates"])]
+    pub show_profile: Option<EntitySessionBuiltinProfileCli>,
 
     /// Entity strategy YAML (blocking and budget configuration). Omit it to
     /// run the built-in strategy
@@ -2194,6 +2203,12 @@ pub struct EntitySessionDeriveCli {
     /// Output mode
     #[arg(long, value_enum, default_value = "json")]
     pub emit: EntityEmitMode,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EntitySessionBuiltinProfileCli {
+    /// Find organization spelling variants for review using n-grams and Jaro-Winkler
+    OrganizationNameReview,
 }
 
 #[derive(Debug, Clone, ValueEnum)]

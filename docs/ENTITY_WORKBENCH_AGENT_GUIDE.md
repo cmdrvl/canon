@@ -970,6 +970,53 @@ view records `initialisms_folded` when it changes a name. Keep a separate raw
 view for the filed spelling. A comparison on this view is candidate evidence;
 promotion still follows the declared evidence and review rules.
 
+### Try the included organization profile
+
+Run `canon session derive --help` for the available profile names, and
+`canon session derive --show-profile organization-name-review` for the
+included version, operators and sample input. The JSON contains
+`profile_yaml` and `observations_jsonl`. Use `--builtin-profile` to select an
+included profile, or `--profile` to load a local YAML file.
+
+From an empty scratch directory, compare two sessions before committing any
+aliases. These commands use only the installed binary and shell tools.
+
+```bash
+cat > observations.jsonl <<'JSONL'
+{"obs_id":"original","entity_type":"organisation","surface":"J S Cedar LLC","source":{"channel":"file","id":"sample-a","lineage":"sample-a"}}
+{"obs_id":"variant","entity_type":"organisation","surface":"JS Cedar, LLC","source":{"channel":"file","id":"sample-b","lineage":"sample-b"}}
+{"obs_id":"holdings","entity_type":"organisation","surface":"JS Cedar Holdings LLC","source":{"channel":"file","id":"sample-c","lineage":"sample-c"}}
+JSONL
+canon session rules init --out rules.yaml
+canon session init --goal "Default comparison" --registry "default registry" --work-dir "default session" --registry-id default --prefix ORG --zero-pad 4
+canon session init --goal "Organization review" --registry "review registry" --work-dir "review session" --registry-id review --prefix ORG --zero-pad 4
+canon session ingest "default session" observations.jsonl
+canon session ingest "review session" observations.jsonl
+canon session derive "default session" --emit summary
+canon session derive "review session" --builtin-profile organization-name-review --emit summary
+canon session solve "review session" --rules rules.yaml --emit summary
+canon session explain "review session" original --emit json
+```
+
+The organization profile compares the initialism spellings in the first two
+rows and records `name_similar`. The explain output gives the comparison
+basis. The solve summary shows zero accepted identities. The Holdings row
+remains separate. To establish identity, supply independent eligible evidence
+through `session assert` and solve again. Commit is a separate command that
+writes accepted decisions to the bound registry.
+
+For your own data, provide an observation ID, organization type, surface and
+source record for each observation. Keep source ancestry when available and
+include LEI only when supported by the source. If derive skips a row, inspect
+the JSON `rejected_observations` section for the missing or invalid field.
+The JSON derive output identifies the effective profile and its hash. An unknown
+profile name is rejected by the CLI and help lists the available values.
+
+Omit both profile selectors when deriving a fresh session to return to the
+default. Use a fresh work directory with the intended registry because
+changing profiles on an existing session leaves previously appended evidence
+in that session.
+
 ### Candidate retrieval budgets
 
 Candidate budgets belong to the strategy file under `block:`, not to the

@@ -75,7 +75,7 @@
       "canon session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]",
       "canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]",
       "canon session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]",
-      "canon session derive <SESSION> [--profile <PROFILE.yaml>] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary]",
+      "canon session derive <SESSION> [--profile <PROFILE.yaml> | --builtin-profile organization-name-review] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary] | canon session derive --show-profile organization-name-review",
       "canon session sample <SESSION> [--stratum tier_a|tier_b|tier_c|standalone|neighbourhood] [--count <N>] [--seed <SEED>] [--entity-type <TYPE>] [--blind] [--seed-entity <SURFACE_OR_ID>] [--score <LABELS.jsonl>] [--emit jsonl|json|summary]",
       "canon entity prepare <ROWS> --profile <PROFILE> --registry <REGISTRY_DIR> --work-dir <DIR>",
       "canon entity index build <ROWS> [--profile <PROFILE>] --strategy <STRATEGY.yaml> --registry <REGISTRY_DIR> [--work-dir <DIR>] [--emit json|summary]",
@@ -7894,8 +7894,8 @@
     },
     {
       "name": "session derive",
-      "usage": "canon session derive <SESSION> [--profile <PROFILE.yaml>] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary]",
-      "description": "Run Canon's existing entity operators (exact_view, anchor_match, isin_cusip_arithmetic, string_similarity, tfidf_cosine, two_token_reversal, date_transposed_digits, anchor_conflict, attribute_conflict, protected_token_conflict) over the session's observations with a declared profile and strategy (or, when both are omitted, the built-in name profile: legal-form-insensitive name equality, person names, and stated alternates and member lists) and append what they find as canon.evidence.v1 records through the assert path: declared strip_footnote_marks removes only terminal source markers such as (14), (a)(b), #, ^, ~, *, †, or superscript digits and records footnote_marks; declared strip_security_tail removes only a table-recognized terminal security phrase after a separator (for example Class A Common Units, Series B Preferred, Warrants, Revolver, or First Lien Term Loan), records security_tail:<descriptor>, and keeps removed_tail on the normalized view; exact_view becomes name_equivalent, declared preserve_legal_form views retain distinct legal forms and record applied legal_form:<canonical> steps such as legal_form:inc, declared preserve_legal_form_with_bare views additionally equate a bare name with exactly one unprotected trailing form and record legal_form:bare_equivalence while refusing ambiguous multi-form buckets, anchors become same_key, conflicts become distinct, similarity becomes name_similar or value_similar and is never eligible for tier A or B; a view declaring name_structure parses dba/fka/aka alternates and member lists out of one surface (no split on bare commas or ambiguous and/&) and derive then appends asserted_alias cited to the observation itself, related co_borrower_of between a list and its members (never name_equivalent), and name_equivalent between lists with equal member sets, reporting a structure block; an 'X, a division of Y' phrase (also a unit of, a business unit of, an operating division of) is related part_of from X to an observation equal to Y, never an alias, counted in part_of_records; idempotent",
+      "usage": "canon session derive <SESSION> [--profile <PROFILE.yaml> | --builtin-profile organization-name-review] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary] | canon session derive --show-profile organization-name-review",
+      "description": "Use --show-profile organization-name-review without a session to print the included YAML and example observations as JSON. Select it with --builtin-profile organization-name-review when deriving a session. Run Canon's existing entity operators (exact_view, anchor_match, isin_cusip_arithmetic, string_similarity, tfidf_cosine, two_token_reversal, date_transposed_digits, anchor_conflict, attribute_conflict, protected_token_conflict) over the session's observations with a declared profile and strategy (or, when both are omitted, the built-in name profile: legal-form-insensitive name equality, person names, and stated alternates and member lists) and append what they find as canon.evidence.v1 records through the assert path: declared strip_footnote_marks removes only terminal source markers such as (14), (a)(b), #, ^, ~, *, †, or superscript digits and records footnote_marks; declared strip_security_tail removes only a table-recognized terminal security phrase after a separator (for example Class A Common Units, Series B Preferred, Warrants, Revolver, or First Lien Term Loan), records security_tail:<descriptor>, and keeps removed_tail on the normalized view; exact_view becomes name_equivalent, declared preserve_legal_form views retain distinct legal forms and record applied legal_form:<canonical> steps such as legal_form:inc, declared preserve_legal_form_with_bare views additionally equate a bare name with exactly one unprotected trailing form and record legal_form:bare_equivalence while refusing ambiguous multi-form buckets, anchors become same_key, conflicts become distinct, similarity becomes name_similar or value_similar and is never eligible for tier A or B; a view declaring name_structure parses dba/fka/aka alternates and member lists out of one surface (no split on bare commas or ambiguous and/&) and derive then appends asserted_alias cited to the observation itself, related co_borrower_of between a list and its members (never name_equivalent), and name_equivalent between lists with equal member sets, reporting a structure block; an 'X, a division of Y' phrase (also a unit of, a business unit of, an operating division of) is related part_of from X to an observation equal to Y, never an alias, counted in part_of_records; idempotent",
       "output_mode": "mixed",
       "output_schema": "canon.entity.session.derive.v1",
       "status": "implemented",
@@ -7940,15 +7940,27 @@
         {
           "name": "session",
           "type": "directory_path",
-          "required": true,
+          "required": false,
           "position": 0,
-          "description": "Session work directory"
+          "description": "Session work directory, required unless --show-profile is supplied"
         },
         {
           "name": "profile",
           "flag": "--profile",
           "type": "string",
-          "description": "Entity profile declaring the normalised views and the support and cannot-link operators to run. Omitted: the built-in name profile (canon_session_default)"
+          "description": "Entity profile file declaring the normalised views and evidence operators. Omit both profile selectors for the default name profile (canon_session_default)"
+        },
+        {
+          "name": "builtin_profile",
+          "flag": "--builtin-profile",
+          "type": "string",
+          "description": "Use the included organization-name-review profile"
+        },
+        {
+          "name": "show_profile",
+          "flag": "--show-profile",
+          "type": "string",
+          "description": "Print the included organization-name-review profile and sample as JSON without opening a session"
         },
         {
           "name": "strategy",
@@ -7970,7 +7982,7 @@
           "description": "Output mode: json or summary"
         }
       ],
-      "next_command": "canon session derive <SESSION> [--profile <PROFILE.yaml>] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary]",
+      "next_command": "canon session derive <SESSION> [--profile <PROFILE.yaml> | --builtin-profile organization-name-review] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary] | canon session derive --show-profile organization-name-review",
       "recovery": {
         "next_command": "Run canon session init for the session, then rerun this assert",
         "refusal_exit_code": 2

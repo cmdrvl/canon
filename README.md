@@ -262,13 +262,17 @@ What else a session gives you:
   observations' names (case, punctuation, legal form, person-name order, stated
   alternates such as "dba") and appends what it finds as evidence. A profile
   and strategy file replace the built-in comparison when you need more.
-- **Organization candidates.** `canon session derive <SESSION> --profile
-  scripts/entity_sessions/organization_name_review.yaml` uses bounded n-gram
+- **Organization candidates.** `canon session derive <SESSION>
+  --builtin-profile organization-name-review` uses bounded n-gram
   retrieval, optional initialism folding, and RapidFuzz Jaro-Winkler scores.
   Similarity is recorded as `name_similar` evidence and requires review before
   registry promotion. The profile retains raw and legal-name views and checks
   declared key and protected-token conflicts.
-  After solving, `python3 scripts/entity_sessions/review_candidates.py <SESSION>
+  Run `canon session derive --show-profile organization-name-review` to inspect
+  the included YAML and sample observations offline. The
+  [installed walkthrough](docs/ENTITY_WORKBENCH_AGENT_GUIDE.md#try-the-included-organization-profile)
+  compares it with the default profile and shows how to inspect the evidence.
+  From a source checkout, after solving, `python3 scripts/entity_sessions/review_candidates.py <SESSION>
   --limit 10` prints a bounded set of unresolved comparisons from different
   name families, with any measured score, evidence basis and source row for each.
   When the observations include address, city, state and ZIP, exact nonempty

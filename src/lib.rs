@@ -1349,9 +1349,18 @@ fn run_entity_session_frontier_release_command(
 fn run_entity_session_derive_command(
     derive: &crate::cli::EntitySessionDeriveCli,
 ) -> Result<u8, Box<dyn Error>> {
+    if let Some(profile) = derive.show_profile {
+        let example = entity::session_derive::builtin_profile_example(profile);
+        println!("{}", serde_json::to_string(&example)?);
+        return Ok(0);
+    }
     let result = entity::session_derive::derive(entity::session_derive::SessionDeriveRequest {
-        session: derive.session.clone(),
+        session: derive
+            .session
+            .clone()
+            .ok_or("session derive requires a session path")?,
         profile: derive.profile.clone(),
+        builtin_profile: derive.builtin_profile,
         strategy: derive.strategy.clone(),
         registry_candidates: !derive.no_registry_candidates,
     });
