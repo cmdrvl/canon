@@ -46,6 +46,9 @@ Nothing is guessed at lookup time. Matching that needs judgement happens in a
 session, before the registry changes, and every ID a session creates records the
 evidence and rules that produced it.
 
+See the [identity resolution roadmap](#identity-resolution-roadmap) for how
+resolving one entity could help uncover others.
+
 ## Lookup
 
 ```bash
@@ -285,6 +288,59 @@ and `rules validate`. The
   true entities.
 - Not shown: accuracy on real data, behaviour with model-driven workers, or
   performance at 150,000 observations. The workers in the test are scripted.
+
+## Identity resolution roadmap
+
+**Can two messy rows from unfamiliar datasets describe the same real-world
+entity?** Canon should find connections a careful analyst would uncover by
+following the surrounding evidence, explain why they matter, and remember
+proved identities. When the evidence is ambiguous, it should show the competing
+possibilities and what would settle them.
+
+Today, sessions can follow shared identifiers across records, compare names,
+and combine declared attributes and roles under explicit rules. The next goal
+is **collective entity resolution**. Each identity proved in a session should
+help discover other candidates through the relationships around it.
+
+For example, suppose two records give entirely different company names but
+list the same specialist supplier and distributor under different spellings.
+Once independent identifiers resolve those counterparties, Canon should bring
+the two records to an analyst's attention and show the dated source rows
+behind both connections. Siblings can share those relationships. Canon should
+keep them separate unless independent evidence establishes they are the same
+legal entity.
+
+### Planned work
+
+1. **Protect independent corroboration.** Fix the case where a similarity
+   score supplies a missing source for acceptance. Trace decisions to eligible
+   facts so copies of a filing, several comparisons of one name, or a conclusion
+   fed back into its own proof cannot count as independent support.
+2. **Find more candidates.** Compare established string matching techniques
+   under equal budgets. Let users add contextual clues such as occupying the
+   same role on the same contract. Measure what each method finds on its own.
+3. **Follow relationships.** Search for shared counterparties even when names
+   and literal fields have no overlap. Account for role, direction and time.
+   Give a rare connection more weight than a service provider shared by
+   thousands of companies. Revisit affected records when a new identity is
+   proved, within explicit work limits.
+4. **Make discovery easy to try.** Offer an opt-in walkthrough from an installed
+   binary. Show how to supply observations, compare results with the default
+   workflow, inspect a candidate and return to defaults. Existing registries
+   should need no migration. Lookup stays exact.
+
+**How we'll judge progress.** On previously unseen groups of related entities,
+hold candidate and review budgets fixed. Count true matches gained and lost
+when graph discovery is added to names and attributes. Check independently
+accepted aliases by exact lookup and again in a later session. Require better
+discovery without lower precision among accepted links, new known false merges
+anywhere in a cluster, or violations of explicit exclusions. Report unresolved
+cases, runtime and memory alongside the gains.
+
+The work is tracked in Beads under `bd-qwpd` and `bd-qwpd.5`. Longer-term
+questions include how to calibrate the strength of evidence from reviewed
+examples, choose among competing matches across a whole dataset, and distinguish
+a rename from a merger or a change of ownership.
 
 ## Commands
 
