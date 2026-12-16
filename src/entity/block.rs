@@ -538,6 +538,12 @@ pub struct BlockCandidateHit {
     pub score_units: u32,
 }
 
+impl BlockCandidateHit {
+    pub(crate) fn is_context_retrieval(&self) -> bool {
+        self.operator_id.starts_with("context_key:")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockCandidateGenerationDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]

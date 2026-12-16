@@ -2681,6 +2681,272 @@ fn real_bdc_gold_sets_name_structure_counts_markers_and_lists() {
 
 const SLOT_SUPPORT: &str = "    - op: exact_view\n      view: core\n    - op: same_slot\n      params:\n        slot_fields: \"deal_id,loan_id,role\"";
 
+const CONTEXT_PROFILE: &str =
+    include_str!("../scripts/entity_sessions/organization_context_review.yaml");
+
+fn scoped_org(id: &str, name: &str, origin: &str, contract: &str, period: &str) -> Value {
+    json!({
+        "obs_id": id,
+        "surface": name,
+        "entity_type": "organisation",
+        "context": {"role": "signatory", "contract": contract, "period": period},
+        "source": {
+            "channel": "file", "id": id,
+            "ancestry": {"status": "known", "origin_source_ids": [origin]},
+        }
+    })
+}
+
+fn discovery(case: &Case) -> Value {
+    run_json(
+        &[
+            "session",
+            "frontier",
+            p(&case.session),
+            "--include-candidates",
+        ],
+        0,
+    )["discovery"]
+        .clone()
+}
+
+#[test]
+fn contextual_retrieval_survives_hot_offices_and_requires_separate_acceptance() {
+    let case = init(ATTRIBUTE_RULES);
+    let mut rows = vec![
+        scoped_org("a", "Quartz Works LLC", "register", "C-17", "2025-Q1"),
+        scoped_org("b", "Glyph Inc", "filing", "C-17", "2025-Q1"),
+        scoped_org("next", "Mercury Textiles", "filing", "C-17", "2025-Q2"),
+        scoped_org("missing", "Dahlia Orchard", "register", "C-17", ""),
+        scoped_org("unknown", "Hyacinth Glass", "filing", "C-17", "N/A"),
+        scoped_org("office-a", "Opal Footwear", "catalog", "N/A", "2025-Q1"),
+        scoped_org("office-b", "Zyzyz LLC", "ledger", "N/A", "2025-Q1"),
+        scoped_org("veto-a", "Wren Canvas", "register", "C-40", "2025-Q1"),
+        scoped_org("veto-b", "Jupiter Farms", "filing", "C-40", "2025-Q1"),
+        scoped_org(
+            "lex-a",
+            "Aster Naval Services LLC",
+            "register",
+            "N/A",
+            "2025-Q1",
+        ),
+        scoped_org(
+            "lex-b",
+            "Aster Naval Service LLC",
+            "filing",
+            "N/A",
+            "2025-Q1",
+        ),
+    ];
+    for row in &mut rows[..5] {
+        row["attrs"] = json!({"street": "10 Common Street", "postal": "02110"});
+    }
+    for row in &mut rows[5..7] {
+        row["attrs"] = json!({"street": "15 Shared Street", "postal": "02110"});
+    }
+    rows[7]["keys"] = json!({"lei": "5493001KJTIIGC8Y1R12"});
+    rows[8]["keys"] = json!({"lei": "529900T8BM49AURSDO55"});
+    case.ingest(&rows);
+
+    let qualified_name_support = CONTEXT_PROFILE.replace(
+        "  support:\n",
+        "  support:\n    - op: categorical_match\n      params: {field: postal}\n",
+    );
+    let baseline = qualified_name_support
+        .lines()
+        .filter(|line| !line.contains("op: context_key"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let baseline_result = case.derive(&baseline, 0);
+    case.solve();
+    let baseline_candidates = discovery(&case);
+    assert_eq!(
+        baseline_candidates["eligible_pairs"], 1,
+        "{baseline_candidates}"
+    );
+    assert_eq!(
+        baseline_candidates["candidates"][0]["endpoints"],
+        json!(["lex-a", "lex-b"])
+    );
+
+    let derived = case.derive(&qualified_name_support, 0);
+    assert_eq!(derived["rejected_assertions"], 0, "{derived}");
+    assert_eq!(count(&derived, "context_candidate"), 3, "{derived}");
+    assert_eq!(count(&derived, "distinct"), 1, "{derived}");
+    for kind in ["attribute_agreement", "name_equivalent", "same_key"] {
+        assert_eq!(
+            count(&derived, kind),
+            count(&baseline_result, kind),
+            "{derived}"
+        );
+    }
+    assert_eq!(
+        count(&derived, "name_similar"),
+        count(&baseline_result, "name_similar")
+    );
+    let stats = derived["context_retrieval"].as_array().unwrap();
+    let role = stats
+        .iter()
+        .find(|s| s["operator_id"] == "context_key:role+contract+period")
+        .unwrap();
+    assert_eq!(role["missing_or_placeholder_surfaces"], 6, "{role}");
+    let office = stats
+        .iter()
+        .find(|s| s["operator_id"] == "context_key:street+postal")
+        .unwrap();
+    assert_eq!(office["large_posting_suppressed_count"], 1, "{office}");
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+    let found = discovery(&case);
+    assert_eq!(found["eligible_pairs"], 3, "{found}");
+    let found_rows = found["candidates"].as_array().unwrap();
+    let role_match = found_rows
+        .iter()
+        .find(|row| row["endpoints"] == json!(["a", "b"]))
+        .unwrap();
+    assert_eq!(
+        role_match["basis"]["tuple"],
+        json!({"role":"SIGNATORY","contract":"C-17","period":"2025-Q1"})
+    );
+    assert_eq!(role_match["score_units"], Value::Null);
+    assert_eq!(role_match["missing"], "needs_independent_corroboration");
+    assert!(
+        found_rows
+            .iter()
+            .any(|row| row["endpoints"] == json!(["office-a", "office-b"]))
+    );
+    assert!(
+        found_rows
+            .iter()
+            .any(|row| row["endpoints"] == json!(["lex-a", "lex-b"]))
+    );
+
+    assert_lines(
+        &case,
+        "independent-evidence.jsonl",
+        &[json!({
+            "type": "asserted_alias", "left": "a", "right": "b",
+            "basis": {"reason": "reviewed rename record"},
+            "source": {"channel": "human", "id": "reviewer"},
+            "asserted_by": "human:reviewer",
+        })],
+    );
+    case.solve();
+    let committed = case.commit("0.1.1", 0);
+    assert_eq!(
+        committed["minted"].as_array().unwrap().len(),
+        1,
+        "{committed}"
+    );
+    let inputs = registry_inputs(&case);
+    let accepted = inputs
+        .iter()
+        .find(|(surface, _)| surface == "Quartz Works LLC")
+        .unwrap();
+    assert!(inputs.contains(&("Glyph Inc".to_string(), accepted.1.clone())));
+    assert!(
+        !inputs
+            .iter()
+            .any(|(surface, _)| surface == "Opal Footwear" || surface == "Zyzyz LLC")
+    );
+
+    let tape = case.root.join("day-two.csv");
+    fs::write(&tape, "company\nQuartz Works LLC\nGlyph Inc\n").unwrap();
+    let replay = run_json(
+        &[
+            p(&tape),
+            "--column",
+            "company",
+            "--registry",
+            p(&case.root.join("registry")),
+            "--no-witness",
+            "--explicit",
+            "--plain-json-values",
+        ],
+        0,
+    );
+    let mappings = replay["mappings"].as_array().unwrap();
+    assert_eq!(mappings.len(), 2);
+    assert!(
+        mappings
+            .iter()
+            .all(|mapping| mapping["canonical_id"] == accepted.1),
+        "{replay}"
+    );
+}
+
+#[test]
+fn same_slot_can_use_ancestry_without_counting_a_copied_record() {
+    let case = init(ATTRIBUTE_RULES);
+    let legacy_case = case.second("lineage-only");
+    let rows = [
+        scoped_org("a", "Quartz Works LLC", "register", "C-17", "2025-Q1"),
+        scoped_org("b", "Birch Trading Inc", "filing", "C-17", "2025-Q1"),
+        scoped_org("c", "Cedar Company", "vendor", "C-18", "2025-Q1"),
+        scoped_org("d", "Douglas Company", "vendor", "C-18", "2025-Q1"),
+    ];
+    case.ingest(&rows);
+    legacy_case.ingest(&rows);
+    let legacy = CONTEXT_PROFILE
+        .replace(
+            "    - {op: ngram_topk, view: core, k: 10, candidate_cap: 10}",
+            "    - {op: composite_key, views: [contract, period]}",
+        )
+        .replace(
+            "  support:\n",
+            "  support:\n    - op: categorical_match\n      params: {field: role}\n    - op: same_slot\n      params:\n        slot_fields: role,contract,period\n",
+        );
+    let ancestry = legacy.replace(
+        "        slot_fields: role,contract,period",
+        "        slot_fields: role,contract,period\n        origin_policy: independent_ancestry",
+    );
+    let historic = legacy_case.derive(&legacy, 0);
+    assert_eq!(count(&historic, "same_slot"), 0);
+    assert_eq!(count(&historic, "attribute_agreement"), 2);
+    let derived = case.derive(&ancestry, 0);
+    assert_eq!(count(&derived, "same_slot"), 1, "{derived}");
+    assert_eq!(count(&derived, "attribute_agreement"), 1, "{derived}");
+    assert_eq!(derived["slots"]["shared_slots"], 2, "{derived}");
+    assert_eq!(case.solve()["summary"]["accepted_tier_b"], 0);
+}
+
+#[test]
+fn context_blocks_charge_the_shared_strategy_budget_before_expansion() {
+    let case = init(ATTRIBUTE_RULES);
+    case.ingest(&[
+        scoped_org("a", "Quartz Works LLC", "register", "C-17", "2025-Q1"),
+        scoped_org("b", "Birch Trading Inc", "filing", "C-17", "2025-Q1"),
+        scoped_org("c", "Cedar Company", "register", "C-18", "2025-Q1"),
+        scoped_org("d", "Douglas Company", "filing", "C-18", "2025-Q1"),
+    ]);
+    let profile = CONTEXT_PROFILE
+        .lines()
+        .filter(|line| !line.contains("op: ngram_topk"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(
+        &case.strategy,
+        "block:\n  preflight: false\n  max_candidates_per_run: 1\n",
+    )
+    .unwrap();
+    let result = case.derive(&profile, 2);
+    assert_eq!(
+        result["refusal"]["detail"]["policy_id"], "block.max_candidates_per_run",
+        "{result}"
+    );
+    assert_eq!(result["refusal"]["detail"]["observed"], 2, "{result}");
+    assert_eq!(
+        result["refusal"]["detail"]["partial_candidate_artifact_written"], false,
+        "{result}"
+    );
+    assert!(
+        !case
+            .session
+            .join("derive-work/stages/block/candidates.jsonl")
+            .exists()
+    );
+}
+
 fn in_slot(obs_id: &str, lineage: &str, surface: &str, loan_id: &str) -> Value {
     let mut row = observation(obs_id, lineage, surface, json!({}));
     row["context"] = json!({"deal_id": "DEAL-1", "loan_id": loan_id});

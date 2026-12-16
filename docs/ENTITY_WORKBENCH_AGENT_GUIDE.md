@@ -1020,6 +1020,50 @@ the session has no eligible unresolved comparisons. After upgrading an
 older session, rerun solve to build its discovery list. Check
 `discovery.omitted_pairs` for candidates outside the current review budget.
 
+### Find alternate names from a shared role or composite attribute
+
+Copy the [organization context review profile](../scripts/entity_sessions/organization_context_review.yaml)
+into your working directory as `organization_context_review.yaml`. It adds
+two optional retrieval tuples alongside the name comparisons. The role tuple
+requires a contract, role and reporting period. The address tuple requires a
+street and postal code. Choose the scope and period that make sense in your
+data. For example, a register's `agreement_ref` and a filing's `contract_id`
+can both map to `context.contract` when they use the same identifier namespace.
+
+```bash
+jq -nc '{name:"Quartz Works LLC",agreement_ref:"C-17",capacity:"signatory",as_of_quarter:"2025-Q1"} | {obs_id:"register-row",entity_type:"organisation",surface:.name,context:{contract:.agreement_ref,role:.capacity,period:.as_of_quarter},source:{channel:"file",id:"register",ancestry:{status:"known",origin_source_ids:["register"]}}}' > scoped.jsonl
+jq -nc '{legal_name:"Glyph Inc",contract_id:"C-17",role:"signatory",reporting_period:"2025-Q1"} | {obs_id:"filing-row",entity_type:"organisation",surface:.legal_name,context:{contract:.contract_id,role:.role,period:.reporting_period},source:{channel:"file",id:"filing",ancestry:{status:"known",origin_source_ids:["filing"]}}}' >> scoped.jsonl
+jq -nc '{obs_id:"missing-period",entity_type:"organisation",surface:"Fern Textile Co",context:{role:"signatory",contract:"C-17"},source:{channel:"file",id:"filing"}}' >> scoped.jsonl
+canon session rules init --out rules.yaml
+canon session init --goal "Scoped role review" --registry registry --work-dir review --registry-id review --prefix ORG --zero-pad 4
+canon session ingest review scoped.jsonl
+canon session derive review --builtin-profile organization-name-review
+canon session solve review --rules rules.yaml --emit summary
+canon session frontier review --include-candidates
+canon session derive review --profile organization_context_review.yaml
+canon session solve review --rules rules.yaml --emit summary
+canon session frontier review --include-candidates
+```
+
+The first comparison yields no candidate for the register and filing rows.
+The second shows the pair with `basis.tuple` and
+`needs_independent_corroboration`. It reports the missing period under
+`context_retrieval[].missing_or_placeholder_surfaces`. If a tuple exceeds
+its `max_bucket_size`, derive reports it in
+`large_posting_suppressed_count` and skips pairing that bucket. The existing
+strategy limits still bound total candidate generation. Resolve the candidate
+with separate eligible evidence and rerun solve before committing aliases.
+
+If the sources can independently attest who occupied a role, declare
+`same_slot` in `evidence.support` with `params.slot_fields:
+"role,contract,period"` and `params.origin_policy: independent_ancestry`.
+Keep copied reports tied to their original sources in `source.ancestry`.
+An explicitly shared slot gives one evidence type under the declared solve
+rules. Agreement on the same slot fields adds no second evidence type.
+A contextual tuple used for retrieval gives zero.
+
+### Prepare organization observations
+
 For your own data, provide an observation ID, organization type, surface and
 source record for each observation. Keep source ancestry when available and
 include LEI only when supported by the source. If derive skips a row, inspect

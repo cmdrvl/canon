@@ -277,6 +277,9 @@ What else a session gives you:
   name families, with any measured score, evidence basis and source row for each.
   When the observations include address, city, state and ZIP, exact nonempty
   location agreements help order the worklist. They never establish identity.
+  A [context review profile](docs/ENTITY_WORKBENCH_AGENT_GUIDE.md#find-alternate-names-from-a-shared-role-or-composite-attribute)
+  can also find candidates through a scoped role or shared address when the
+  names share little text.
 - **Places as well as names.** Parcel, address and footprint evidence types use
   the same solver.
 

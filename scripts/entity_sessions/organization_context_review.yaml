@@ -1,0 +1,53 @@
+# Optional review candidates from scoped roles and composite attributes.
+profile: canon_organization_context_review
+version: 0.1.0
+entity_type: organisation
+identity_semantics: same_legal_entity
+canonical_type: org
+required_fields: [source_row_id, surface]
+normalized_views:
+  core: {operators: [fold_initialisms, legal_basename]}
+  row_key: {operators: [ascii_trim_upper]}
+  role: {operators: [ascii_trim_upper]}
+  contract: {operators: [ascii_trim_upper]}
+  period: {operators: [ascii_trim_upper]}
+  street: {operators: [ascii_trim_upper]}
+  postal: {operators: [ascii_trim_upper]}
+prepare:
+  primary_surface_fields: [surface]
+  canonical_surface_normalized_view: core
+  normalized_view_fields:
+    core: surface
+    row_key: source_row_id
+    role: context_role
+    contract: context_contract
+    period: context_period
+    street: street
+    postal: postal
+  surface_key_fields: [row_key]
+  anchor_fields: {lei: lei}
+  nullable_fields: [lei]
+  provenance_fields: [source_row_id, origin]
+blocking:
+  operators:
+    - {op: ngram_topk, view: core, k: 10, candidate_cap: 10}
+    - {op: context_key, views: [role, contract, period], max_bucket_size: 8}
+    - {op: context_key, views: [street, postal], max_bucket_size: 4}
+evidence:
+  support:
+    - op: string_similarity
+      view: core
+      params: {metric: jaro_winkler, min_score_units: "8000"}
+  cannot_link:
+    - op: anchor_conflict
+      params: {field: lei, score_units: "10000"}
+  relation_hints:
+    - op: cross_profile_alignment
+      params: {merge_authorized: "false", review_policy: relation_hint_only}
+patch_namespaces:
+  aliases: canon_organization_context_review.aliases
+  distinct: canon_organization_context_review.distinct
+  relations: canon_organization_context_review.relations
+solve:
+  hard_cannot_link: contradiction
+  standalone_surfaces: include

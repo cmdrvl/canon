@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::session::{RawObservationSource, merge_origin_components, observation_origins};
 use crate::{Refusal, RefusalCode, entity::profile::EntityProfileDocument, keys::is_placeholder};
 
 pub const SAME_SLOT_OPERATOR: &str = "same_slot";
@@ -30,8 +31,14 @@ pub struct SlotStats {
     pub oversized_slots_skipped: usize,
 }
 
-/// The slot field lists the profile declares, one per `same_slot` operator.
-pub fn slot_rules(profile: &EntityProfileDocument) -> Result<Vec<Vec<String>>, Refusal> {
+#[derive(Debug)]
+pub struct SlotRule {
+    pub(super) fields: Vec<String>,
+    pub(super) ancestry_aware: bool,
+}
+
+/// The slot rules the profile declares, one per `same_slot` operator.
+pub fn slot_rules(profile: &EntityProfileDocument) -> Result<Vec<SlotRule>, Refusal> {
     profile
         .evidence
         .support
@@ -54,7 +61,23 @@ pub fn slot_rules(profile: &EntityProfileDocument) -> Result<Vec<Vec<String>>, R
                     ),
                 });
             }
-            Ok(fields.into_iter().map(str::to_string).collect())
+            let ancestry_aware = match spec.params.get("origin_policy").map(String::as_str) {
+                None => false,
+                Some("independent_ancestry") => true,
+                Some(value) => return Err(Refusal {
+                    code: RefusalCode::EParse,
+                    message: "Invalid same_slot origin policy".to_string(),
+                    detail: json!({"operator": SAME_SLOT_OPERATOR, "field": "params.origin_policy", "value": value, "writes_performed": false}),
+                    next_command: Some(
+                        "Use independent_ancestry or omit params.origin_policy, then rerun derive"
+                            .to_string(),
+                    ),
+                }),
+            };
+            Ok(SlotRule {
+                fields: fields.into_iter().map(str::to_string).collect(),
+                ancestry_aware,
+            })
         })
         .collect()
 }
@@ -75,34 +98,46 @@ fn slot_part(observation: &Value, field: &str) -> Option<String> {
 struct Holder<'a> {
     obs_id: &'a str,
     surface: &'a str,
-    lineage: &'a str,
+    origins: BTreeSet<String>,
 }
 
 /// The `same_slot` assertion lines for `observations` under one field list.
 pub fn slot_assertions<'a>(
     observations: impl IntoIterator<Item = &'a Value>,
-    fields: &[String],
+    config: &SlotRule,
     namespace: &str,
     profile_hash: &str,
     stats: &mut SlotStats,
 ) -> Vec<Value> {
+    let fields = &config.fields;
     let rule = format!("{SAME_SLOT_OPERATOR}:{}", fields.join("+"));
     let mut slots = BTreeMap::<(&str, Vec<String>), Vec<Holder<'a>>>::new();
     for observation in observations {
         let text = |name: &str| observation.get(name).and_then(Value::as_str);
-        let lineage = observation
-            .get("source")
-            .and_then(|source| source.get("lineage"))
-            .and_then(Value::as_str)
-            .filter(|lineage| !lineage.trim().is_empty());
-        let (Some(obs_id), Some(surface), Some(entity_type), Some(lineage)) = (
+        let (Some(obs_id), Some(surface), Some(entity_type), Some(source)) = (
             text("obs_id"),
             text("surface"),
             text("entity_type"),
-            lineage,
+            observation.get("source"),
         ) else {
             continue;
         };
+        let origins = if config.ancestry_aware {
+            serde_json::from_value::<RawObservationSource>(source.clone())
+                .ok()
+                .map(|source| observation_origins(&source).into_iter().flatten().collect())
+                .unwrap_or_default()
+        } else {
+            source
+                .get("lineage")
+                .and_then(Value::as_str)
+                .filter(|lineage| !lineage.trim().is_empty())
+                .map(|lineage| BTreeSet::from([lineage.to_string()]))
+                .unwrap_or_default()
+        };
+        if origins.is_empty() {
+            continue;
+        }
         let Some(values) = fields
             .iter()
             .map(|field| slot_part(observation, field))
@@ -116,7 +151,7 @@ pub fn slot_assertions<'a>(
             .push(Holder {
                 obs_id,
                 surface,
-                lineage,
+                origins,
             });
     }
 
@@ -131,6 +166,15 @@ pub fn slot_assertions<'a>(
             continue;
         }
         holders.sort_by_key(|holder| holder.obs_id);
+        let mut components = BTreeSet::new();
+        for holder in &holders {
+            merge_origin_components(&mut components, BTreeSet::from([holder.origins.clone()]));
+        }
+        let component_by_origin = components
+            .iter()
+            .enumerate()
+            .flat_map(|(index, origins)| origins.iter().map(move |origin| (origin, index)))
+            .collect::<BTreeMap<_, _>>();
         let slot_value = fields
             .iter()
             .cloned()
@@ -140,7 +184,8 @@ pub fn slot_assertions<'a>(
         let mut paired = BTreeSet::new();
         for (index, left) in holders.iter().enumerate() {
             for right in &holders[index + 1..] {
-                if left.lineage == right.lineage
+                if component_by_origin[left.origins.first().expect("nonempty origins")]
+                    == component_by_origin[right.origins.first().expect("nonempty origins")]
                     || left.surface == right.surface
                     || !paired.insert((left.obs_id, right.obs_id))
                 {
@@ -155,7 +200,11 @@ pub fn slot_assertions<'a>(
                         "slot_fields": fields,
                         "slot_value": slot_value,
                         "applies_to": "observation",
-                        "explanation": "two lineages state the same slot",
+                        "explanation": if config.ancestry_aware {
+                            "independent origins state the same slot"
+                        } else {
+                            "two lineages state the same slot"
+                        },
                     },
                     "source": {"channel": "canon", "id": format!("derive:{rule}")},
                     "asserted_by": format!("canon:{namespace}:{rule}@{profile_hash}"),
@@ -182,9 +231,12 @@ mod tests {
     }
 
     fn run(rows: &[Value]) -> (Vec<Value>, SlotStats) {
-        let fields = ["deal_id", "loan_id", "role"].map(str::to_string);
+        let config = SlotRule {
+            fields: ["deal_id", "loan_id", "role"].map(str::to_string).to_vec(),
+            ancestry_aware: false,
+        };
         let mut stats = SlotStats::default();
-        let lines = slot_assertions(rows, &fields, "p", "h", &mut stats);
+        let lines = slot_assertions(rows, &config, "p", "h", &mut stats);
         (lines, stats)
     }
 

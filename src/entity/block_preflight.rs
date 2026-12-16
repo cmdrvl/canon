@@ -710,7 +710,7 @@ fn declared_top_blocks(
                         .into_iter()
                         .collect()
                 }
-                Operator::CompositeKey { views } => {
+                Operator::CompositeKey { views } | Operator::ContextKey { views, .. } => {
                     key(profile, surface, views).into_iter().collect()
                 }
                 Operator::ExactAnchor { field } => surface

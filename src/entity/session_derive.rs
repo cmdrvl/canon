@@ -14,6 +14,10 @@
 use crate::{
     Refusal, RefusalCode,
     entity::{
+        block::{
+            BlockCandidateGenerationDiagnostics, BlockCandidateRecord,
+            BlockOperatorCandidateDiagnostics, declared::Operator,
+        },
         block_artifact::ExactBucketAssertion,
         edge::EdgeEvidenceRecord,
         prepare::{PreparedSurfaceRecord, load_prepare_profile_with_hash},
@@ -169,6 +173,13 @@ pub struct SessionDeriveRejection {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContextRetrievalStats {
+    #[serde(flatten)]
+    pub candidates: BlockOperatorCandidateDiagnostics,
+    pub missing_or_placeholder_surfaces: usize,
+}
+
 /// The view operator that turns the series-number veto on.
 pub const FUND_SERIES_OPERATOR: &str = "fund_series";
 
@@ -219,6 +230,9 @@ pub struct SessionDeriveOutput {
     /// Shared slots, when the profile declares `same_slot`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slots: Option<SlotStats>,
+    /// Yield and oversized tuple counts for declared candidate-only operators.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub context_retrieval: Vec<ContextRetrievalStats>,
     /// Series numbers (a profile view with the `fund_series` operator): names
     /// that end in one, and the `distinct` records between two names that
     /// differ only in it.
@@ -1089,6 +1103,134 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
     fn push(line: Value, lines: &mut BTreeMap<String, Value>) {
         lines.insert(line.to_string(), line);
     }
+    // Slot rules operate on observation records, independently of blocking.
+    let mut slot_stats = None;
+    let mut scoped_slot_fields = BTreeMap::<String, BTreeMap<String, BTreeSet<&str>>>::new();
+    for rule in &slot_rules {
+        let stats = slot_stats.get_or_insert_with(SlotStats::default);
+        let nameable = observations.iter().filter(|observation| {
+            name_views.is_empty()
+                || observation
+                    .get("surface")
+                    .and_then(Value::as_str)
+                    .is_none_or(|surface| !classify_observation("", surface).1)
+        });
+        for slot_line in slot_assertions(
+            nameable,
+            rule,
+            document.profile.as_str(),
+            &profile_hash,
+            stats,
+        ) {
+            if rule.ancestry_aware
+                && let (Some(left), Some(right)) =
+                    (slot_line["left"].as_str(), slot_line["right"].as_str())
+            {
+                scoped_slot_fields
+                    .entry(left.to_owned())
+                    .or_default()
+                    .entry(right.to_owned())
+                    .or_default()
+                    .extend(rule.fields.iter().map(String::as_str));
+            }
+            push(slot_line, &mut lines);
+        }
+    }
+    let candidate_records: Vec<BlockCandidateRecord> = read_jsonl(
+        &stage_dir.join(&layout.candidate_records_path),
+        "candidate records",
+    )?;
+    let context_operators = document
+        .blocking
+        .iter()
+        .flat_map(|blocking| &blocking.operators)
+        .filter_map(|operator| match operator {
+            Operator::ContextKey { views, .. } => Some((operator.id(), views)),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    for candidate in candidate_records
+        .iter()
+        .filter(|_| !context_operators.is_empty())
+    {
+        let (Some(left), Some(right)) = (
+            by_surface.get(&candidate.left_surface_id),
+            by_surface.get(&candidate.right_surface_id),
+        ) else {
+            continue;
+        };
+        if left.entity_type != right.entity_type || left.obs_id == right.obs_id {
+            continue;
+        }
+        for hit in &candidate.block_hits {
+            let Some(views) = context_operators.get(&hit.operator_id) else {
+                continue;
+            };
+            let operator_id = &hit.operator_id;
+            let tuple = views
+                .iter()
+                .map(|view| (view.clone(), json!(view_value(left.record, view))))
+                .collect::<Map<_, _>>();
+            let (left_id, right_id) = if left.obs_id <= right.obs_id {
+                (&left.obs_id, &right.obs_id)
+            } else {
+                (&right.obs_id, &left.obs_id)
+            };
+            push(
+                json!({
+                    "type": "context_candidate",
+                    "left": left_id,
+                    "right": right_id,
+                    "basis": {
+                        "rule": operator_id,
+                        "tuple": tuple,
+                        "applies_to": "observation",
+                        "explanation": "declared contextual tuple matches",
+                    },
+                    "source": {"channel": "canon", "id": format!("derive:{operator_id}")},
+                    "asserted_by": format!("canon:{document_id}:{operator_id}@{profile_hash}", document_id = document.profile),
+                }),
+                &mut lines,
+            );
+        }
+    }
+    let context_retrieval = if context_operators.is_empty() {
+        Vec::new()
+    } else {
+        let path = stage_dir.join(&layout.candidate_diagnostics_path);
+        let bytes = fs::read(&path).map_err(|error| {
+            explain_refusal(
+                format!("Unable to read derive candidate diagnostics: {error}"),
+                json!({"path": path, "writes_performed": false}),
+                "Rerun canon session derive",
+            )
+        })?;
+        serde_json::from_slice::<BlockCandidateGenerationDiagnostics>(&bytes)
+            .map_err(|error| {
+                explain_refusal(
+                    format!("Unable to decode derive candidate diagnostics: {error}"),
+                    json!({"path": path, "writes_performed": false}),
+                    "Rerun canon session derive",
+                )
+            })?
+            .operator_diagnostics
+            .into_iter()
+            .filter_map(|candidates| {
+                let views = context_operators.get(&candidates.operator_id)?;
+                let missing_or_placeholder_surfaces = by_surface
+                    .values()
+                    .filter(|info| !info.is_registry())
+                    .filter(|info| {
+                        crate::entity::block::declared::key(document, info.record, views).is_none()
+                    })
+                    .count();
+                Some(ContextRetrievalStats {
+                    candidates,
+                    missing_or_placeholder_surfaces,
+                })
+            })
+            .collect()
+    };
     for record in &edge_records {
         let (Some(left), Some(right)) = (
             by_surface.get(&record.left_surface_id),
@@ -1151,6 +1293,33 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
                 assertion["basis"]["score_units"] = json!(hit.score_units.as_u32());
             }
             push(assertion, &mut lines);
+        }
+        let mut pair = [&left.obs_id, &right.obs_id];
+        pair.sort();
+        if let Some(slot_fields) = scoped_slot_fields
+            .get(pair[0])
+            .and_then(|right_fields| right_fields.get(pair[1]))
+        {
+            agreeing.retain(|hit| {
+                let Some((_, view)) = hit.operator_id.split_once(':') else {
+                    return true;
+                };
+                let column = document
+                    .prepare
+                    .as_ref()
+                    .and_then(|prepare| {
+                        prepare
+                            .normalized_view_fields
+                            .get(view)
+                            .or_else(|| prepare.anchor_fields.get(view))
+                    })
+                    .map_or(view, String::as_str);
+                let field = column
+                    .strip_prefix("context_")
+                    .or_else(|| column.strip_prefix("attr_"))
+                    .unwrap_or(column);
+                !slot_fields.contains(field)
+            });
         }
         if !agreeing.is_empty() {
             push(
@@ -1425,39 +1594,12 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
         }
     }
 
-    // Slots are read from the observations, not from block's candidate pairs.
-    let mut slot_stats = None;
-    for fields in &slot_rules {
-        let stats = slot_stats.get_or_insert_with(SlotStats::default);
-        let nameable = observations.iter().filter(|observation| {
-            name_views.is_empty()
-                || observation
-                    .get("surface")
-                    .and_then(Value::as_str)
-                    .is_none_or(|surface| !classify_observation("", surface).1)
-        });
-        for slot_line in slot_assertions(
-            nameable,
-            fields,
-            document.profile.as_str(),
-            &profile_hash,
-            stats,
-        ) {
-            push(slot_line, &mut lines);
-        }
-    }
-
     // What the registry contributed, measured from the candidates block wrote.
     let registry_surfaces = by_surface
         .iter()
         .filter(|(_, info)| info.is_registry())
         .map(|(id, _)| id.clone())
         .collect::<BTreeSet<_>>();
-    let candidate_records: Vec<crate::entity::block::BlockCandidateRecord> = read_jsonl(
-        &stage_dir.join(&layout.candidate_records_path),
-        "candidate records",
-    )
-    .unwrap_or_default();
     let registry_stats = RegistryCandidateStats {
         enabled: request.registry_candidates,
         rows: candidate_rows.len(),
@@ -1571,6 +1713,7 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
         names: name_stats,
         structure: structure_stats,
         slots: slot_stats,
+        context_retrieval,
         fund_series: series_stats,
         exact_bucket_ranges_skipped,
         relation_hints_not_executed,

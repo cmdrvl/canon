@@ -365,7 +365,7 @@ struct RawObservation {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-struct RawObservationSource {
+pub(super) struct RawObservationSource {
     #[serde(default)]
     lineage: Option<String>,
     #[serde(default)]
@@ -736,8 +736,11 @@ fn compute_solve(
         }
         reviews.record(&record, &left_node, &right_node);
         let (left, right) = ordered_pair(&left_node, &right_node);
-        if evidence_type == "name_similar" {
+        if matches!(evidence_type.as_str(), "name_similar" | "context_candidate") {
             discovery_edges.push((record.evidence_id.clone(), (left.clone(), right.clone())));
+        }
+        if evidence_type == "context_candidate" {
+            continue;
         }
         let facts = edge_facts
             .entry((left.clone(), right.clone()))
@@ -3316,7 +3319,7 @@ fn read_observations(snapshot: &EntityPublicationSnapshot) -> Result<Vec<Observa
     Ok(observations.into_values().collect())
 }
 
-fn observation_origins(source: &RawObservationSource) -> BTreeSet<BTreeSet<String>> {
+pub(super) fn observation_origins(source: &RawObservationSource) -> BTreeSet<BTreeSet<String>> {
     if let Some(ancestry) = &source.ancestry {
         if ancestry.status == "known" {
             let origins = ancestry
@@ -5190,7 +5193,7 @@ fn record_origin_components(
         .unwrap_or_default()
 }
 
-fn merge_origin_components(
+pub(super) fn merge_origin_components(
     destination: &mut BTreeSet<BTreeSet<String>>,
     incoming: BTreeSet<BTreeSet<String>>,
 ) {

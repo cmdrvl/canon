@@ -3222,6 +3222,13 @@ fn compile_short_assertion(
             None,
             None,
         ),
+        // Context-only retrieval has no effect on the session identity vocabulary.
+        "context_candidate" => (
+            EvidenceKind::ContextOnly,
+            assertion_type.clone(),
+            None,
+            None,
+        ),
         // Place support: same-grain pair evidence. The rule table, not this
         // type, decides which tier it counts toward.
         kind if place::is_place_support_type(kind) => {
@@ -3324,7 +3331,7 @@ fn compile_short_assertion(
                 line_number,
                 "unknown_type",
                 format!("unknown session evidence type {assertion_type}"),
-                "type: same_key, same_slot, attribute_agreement, name_equivalent, asserted_alias, name_similar, value_similar, distinct, related, or a place type (same_parcel_id, same_apn, address_canonical_match, point_in_parcel, footprint_overlap, deed_chain_link, assessor_corroboration, conflicting_authoritative_apn, disjoint_parcels, grain_mismatch)",
+                "type: same_key, same_slot, attribute_agreement, name_equivalent, asserted_alias, name_similar, value_similar, context_candidate, distinct, related, or a place type (same_parcel_id, same_apn, address_canonical_match, point_in_parcel, footprint_overlap, deed_chain_link, assessor_corroboration, conflicting_authoritative_apn, disjoint_parcels, grain_mismatch)",
             ));
         }
     };

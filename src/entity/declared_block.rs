@@ -34,6 +34,11 @@ pub enum Operator {
     CompositeKey {
         views: Vec<String>,
     },
+    /// Bounded tuple retrieval for review without generating support hits.
+    ContextKey {
+        views: Vec<String>,
+        max_bucket_size: usize,
+    },
     NgramTopk {
         view: String,
         k: usize,
@@ -67,6 +72,7 @@ impl Operator {
             Self::ExactView { view } => format!("exact_view:{view}"),
             Self::ExactAnchor { field } => format!("exact_anchor:{field}"),
             Self::CompositeKey { views } => format!("composite_key:{}", views.join("+")),
+            Self::ContextKey { views, .. } => format!("context_key:{}", views.join("+")),
             Self::NgramTopk { view, .. } => format!("ngram_topk:{view}"),
             Self::RareTokenOverlap { view, .. } => format!("rare_token_overlap:{view}"),
         }
@@ -78,7 +84,7 @@ impl Operator {
             Self::ExactIdentity { view } => vec![view],
             Self::ExactView { view } => vec![view],
             Self::ExactAnchor { .. } => vec![],
-            Self::CompositeKey { views } => views.iter().collect(),
+            Self::CompositeKey { views } | Self::ContextKey { views, .. } => views.iter().collect(),
             Self::NgramTopk {
                 view, partition_by, ..
             } => std::iter::once(view).chain(partition_by).collect(),
@@ -158,7 +164,7 @@ impl Blocking {
                 {
                     return Err(invalid(operator, &format!("undeclared anchor: {field}")));
                 }
-                Operator::CompositeKey { views }
+                Operator::CompositeKey { views } | Operator::ContextKey { views, .. }
                     if views.is_empty()
                         || views.iter().collect::<BTreeSet<_>>().len() != views.len() =>
                 {
@@ -166,6 +172,11 @@ impl Blocking {
                         operator,
                         "composite views must be nonempty and unique",
                     ));
+                }
+                Operator::ContextKey {
+                    max_bucket_size, ..
+                } if *max_bucket_size < 2 => {
+                    return Err(invalid(operator, "max_bucket_size must be at least two"));
                 }
                 Operator::NgramTopk {
                     k,
@@ -285,7 +296,7 @@ pub fn generate(
                 Operator::ExactView { view } => key(profile, surface, std::slice::from_ref(view))
                     .into_iter()
                     .collect(),
-                Operator::CompositeKey { views } => {
+                Operator::CompositeKey { views } | Operator::ContextKey { views, .. } => {
                     key(profile, surface, views).into_iter().collect()
                 }
                 Operator::NgramTopk { partition_by, .. }
@@ -299,7 +310,41 @@ pub fn generate(
         }
         let mut diagnostic = OperatorDiagnosticAccumulator::new(&id);
         let mut seen_pairs = BTreeSet::new();
+        let context_only = matches!(operator, Operator::ContextKey { .. });
         for members in groups.into_values() {
+            if let Operator::ContextKey {
+                max_bucket_size, ..
+            } = operator
+                && members.len() > *max_bucket_size
+            {
+                diagnostic.large_posting_suppressed_count += 1;
+                continue;
+            }
+            if context_only {
+                // Charge the whole tuple before expanding it. Registry pairs
+                // are excluded, exactly as they are during enumeration.
+                let mut session_suffix = 0;
+                for (suffix_size, member) in members.iter().rev().enumerate() {
+                    let registry = registry_surfaces.contains(&member.surface_id);
+                    let pairs = if registry {
+                        session_suffix
+                    } else {
+                        suffix_size
+                    };
+                    if pairs > 0 {
+                        budget.push(BlockCandidateBudgetObservation::new(
+                            &member.surface_id,
+                            &id,
+                            usize_to_u64(pairs),
+                            0,
+                        ));
+                    }
+                    session_suffix += usize::from(!registry);
+                }
+                if budget.breached() {
+                    continue;
+                }
+            }
             match operator {
                 Operator::AliasPatchMatch { .. } => unreachable!("handled above"),
                 Operator::ExactIdentity { .. } => {
@@ -307,7 +352,8 @@ pub fn generate(
                 }
                 Operator::ExactView { .. }
                 | Operator::ExactAnchor { .. }
-                | Operator::CompositeKey { .. } => {
+                | Operator::CompositeKey { .. }
+                | Operator::ContextKey { .. } => {
                     for (left_index, left) in members.iter().enumerate() {
                         for right in members.iter().skip(left_index + 1) {
                             if registry_surfaces.contains(&left.surface_id)
@@ -315,18 +361,21 @@ pub fn generate(
                             {
                                 continue;
                             }
-                            if !seen_pairs.insert((&left.surface_id, &right.surface_id)) {
+                            if matches!(operator, Operator::ExactAnchor { .. })
+                                && !seen_pairs.insert((&left.surface_id, &right.surface_id))
+                            {
                                 continue;
                             }
-                            // Check before materializing each new pair; never truncate.
-                            budget.push(BlockCandidateBudgetObservation::new(
-                                &left.surface_id,
-                                &id,
-                                1,
-                                0,
-                            ));
-                            if budget.breached() {
-                                continue;
+                            if !context_only {
+                                budget.push(BlockCandidateBudgetObservation::new(
+                                    &left.surface_id,
+                                    &id,
+                                    1,
+                                    0,
+                                ));
+                                if budget.breached() {
+                                    continue;
+                                }
                             }
                             accumulator.add_hit(
                                 &left.surface_id,

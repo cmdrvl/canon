@@ -4011,7 +4011,15 @@ fn edge_record_for_candidate(
     candidate: &crate::entity::block::BlockCandidateRecord,
     context: &EdgeSupportScoringContext<'_>,
 ) -> Result<EdgeEvidenceRecord, Refusal> {
-    let mut hits = support_hits_for_candidate(candidate, context)?;
+    let mut hits = if candidate
+        .block_hits
+        .iter()
+        .all(|hit| hit.is_context_retrieval())
+    {
+        Vec::new()
+    } else {
+        support_hits_for_candidate(candidate, context)?
+    };
     hits.extend(cannot_link_hits_for_candidate(candidate, context)?);
     if hits.is_empty() {
         relation_hint_edge(
