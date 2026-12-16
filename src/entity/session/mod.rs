@@ -317,7 +317,6 @@ struct TargetInfo {
     node_key: String,
     entity_type: String,
     surface: String,
-    lineages: BTreeSet<String>,
     origin_components: BTreeSet<BTreeSet<String>>,
     alias_endpoint: bool,
 }
@@ -327,8 +326,8 @@ struct EdgeFacts {
     left: String,
     right: String,
     evidence_types: BTreeSet<String>,
-    lineages: BTreeSet<String>,
-    origin_components: BTreeSet<BTreeSet<String>>,
+    tier_b_origins: BTreeSet<BTreeSet<String>>,
+    tier_b_evidence_ids: BTreeSet<String>,
     evidence_ids: BTreeSet<String>,
     obs_ids: BTreeSet<String>,
     hits: Vec<EdgeEvidenceHit>,
@@ -381,11 +380,20 @@ struct RawAncestry {
 
 pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal> {
     let session = absolute_session_path(&request.session)?;
-    let manifest = read_manifest(&session)?;
     let (rules, rules_hash) = parse_rules(&request.rules)?;
+    let artifact = compute_solve(&session, rules, rules_hash)?;
+    publish_solve(&session, artifact, &request.rules)
+}
+
+fn compute_solve(
+    session: &Path,
+    rules: SessionRules,
+    rules_hash: String,
+) -> Result<SessionSolveArtifact, Refusal> {
+    let manifest = read_manifest(session)?;
     let observations_snapshot =
-        open_required_stream(&session, SESSION_OBSERVATIONS_STREAM_ID, "observations")?;
-    let evidence_snapshot = open_optional_stream(&session, SESSION_EVIDENCE_STREAM_ID)?;
+        open_required_stream(session, SESSION_OBSERVATIONS_STREAM_ID, "observations")?;
+    let evidence_snapshot = open_optional_stream(session, SESSION_EVIDENCE_STREAM_ID)?;
     let role_relations = read_role_relations(&observations_snapshot, &rules.role_relations)?;
     let observations = read_observations(&observations_snapshot)?;
     // Each stream's raw shards are released once parsed; only its generation is
@@ -713,32 +721,6 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         if evidence_type.is_empty() {
             continue;
         }
-        let mut lineage_ids = BTreeSet::new();
-        lineage_ids.extend(left_target.lineages.iter().cloned());
-        lineage_ids.extend(right_target.lineages.iter().cloned());
-        if let Some(lineage) = record_lineage(&record) {
-            lineage_ids.insert(lineage);
-        }
-        let mut origin_components = BTreeSet::new();
-        origin_components.extend(left_target.origin_components.iter().cloned());
-        origin_components.extend(right_target.origin_components.iter().cloned());
-        origin_components.extend(record_origin_components(&record));
-        // `basis.applies_to: surface` (derived evidence): the record names one
-        // observation per surface, but the finding holds for the surface, so
-        // every observation of both nodes counts toward lineages and origins.
-        if basis_string(&record, "applies_to") == Some("surface") {
-            for node_key in [&left_node, &right_node] {
-                let Some(node) = nodes.get(node_key) else {
-                    continue;
-                };
-                for observation_id in &node.observation_ids {
-                    if let Some(observation) = observations_by_id.get(observation_id) {
-                        lineage_ids.extend(observation.lineages.iter().cloned());
-                        origin_components.extend(observation.origin_components.iter().cloned());
-                    }
-                }
-            }
-        }
         if left_node == right_node {
             if DISTINCT_TYPES.contains(&evidence_type.as_str()) {
                 same_node_distinct.insert(left_node.clone());
@@ -755,8 +737,29 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
                 ..EdgeFacts::default()
             });
         facts.evidence_types.insert(evidence_type.clone());
-        facts.lineages.extend(lineage_ids);
-        merge_origin_components(&mut facts.origin_components, origin_components);
+        if rules.tier_b_types.contains(&evidence_type) {
+            let mut origin_components = BTreeSet::new();
+            origin_components.extend(left_target.origin_components.iter().cloned());
+            origin_components.extend(right_target.origin_components.iter().cloned());
+            origin_components.extend(record_origin_components(&record));
+            // `basis.applies_to: surface` (derived evidence): the record names one
+            // observation per surface, but the finding holds for the surface, so
+            // every observation of both nodes counts toward origins.
+            if basis_string(&record, "applies_to") == Some("surface") {
+                for node_key in [&left_node, &right_node] {
+                    let Some(node) = nodes.get(node_key) else {
+                        continue;
+                    };
+                    for observation_id in &node.observation_ids {
+                        if let Some(observation) = observations_by_id.get(observation_id) {
+                            origin_components.extend(observation.origin_components.iter().cloned());
+                        }
+                    }
+                }
+            }
+            merge_origin_components(&mut facts.tier_b_origins, origin_components);
+            facts.tier_b_evidence_ids.insert(record.evidence_id.clone());
+        }
         facts.evidence_ids.insert(record.evidence_id.clone());
         facts.obs_ids.insert(left_target_id.to_string());
         facts.obs_ids.insert(right_target_id.to_string());
@@ -1144,7 +1147,14 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
                     edge_facts
                         .get(entry.0)
                         .into_iter()
-                        .flat_map(|facts| facts.evidence_ids.iter().cloned())
+                        .flat_map(|facts| {
+                            if *entry.1 == EdgeTier::B {
+                                &facts.tier_b_evidence_ids
+                            } else {
+                                &facts.evidence_ids
+                            }
+                        })
+                        .cloned()
                 })
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -1244,15 +1254,25 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
             .filter(|kind| is_positive_type(kind))
             .cloned()
             .collect::<Vec<_>>();
+        let eligible_count = evidence_types
+            .iter()
+            .filter(|kind| rules.tier_b_types.contains(kind))
+            .count();
+        let alternatives_with_required_types = || {
+            rules.tier_b_alternatives.iter().filter(|alternative| {
+                alternative
+                    .required_evidence_types
+                    .iter()
+                    .all(|kind| evidence_types.contains(kind))
+            })
+        };
         let missing = if facts.ambiguous_suffix_match {
             "unambiguous_incumbent_after_strip_legal_suffix"
-        } else if rules
-            .required_evidence_types
-            .iter()
-            .any(|kind| !evidence_types.contains(kind))
-        {
+        } else if alternatives_with_required_types().next().is_none() {
             "required_evidence_type"
-        } else if evidence_types.len() < rules.min_distinct_evidence_types {
+        } else if !alternatives_with_required_types()
+            .any(|alternative| eligible_count >= alternative.min_evidence_types)
+        {
             "second_evidence_type"
         } else {
             "second_lineage"
@@ -1284,7 +1304,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
                 .map(|node| node.surface.clone())
                 .unwrap_or_default(),
             evidence_types,
-            lineage_count: independent_origin_count(facts),
+            lineage_count: facts.tier_b_origins.len(),
             missing: missing.to_string(),
             known_pending: pending_match.is_some(),
             escrow_id,
@@ -1443,10 +1463,18 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         shared_names,
         ambiguous_keys: settle::ambiguous_key_rows(ambiguities),
     };
-    // The artifact is complete: release the working graph before serializing and
-    // publishing it.
-    drop((edge_facts, tiered_edges, graph, nodes, observations_by_id));
-    drop((unit_evidence, scoped_alias_records));
+    Ok(artifact)
+}
+
+fn solve_policy_fingerprint() -> String {
+    hash_bytes(b"canon.entity.session.solve.v1:eligible-tier-b-origins")
+}
+
+fn publish_solve(
+    session: &Path,
+    artifact: SessionSolveArtifact,
+    rules_path: &Path,
+) -> Result<SessionSolveOutput, Refusal> {
     let bytes = serde_json::to_vec(&artifact).map_err(|error| {
         solve_refusal(
             format!("Failed to serialize session solve artifact: {error}"),
@@ -1456,19 +1484,19 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
     })?;
     let mut upstream_artifacts = vec![EntityPublicationUpstreamRef {
         version: SESSION_OBSERVATIONS_STREAM_ID.to_string(),
-        content_hash: observations_generation,
+        content_hash: artifact.inputs.observations_generation.clone(),
     }];
-    if let Some(generation_id) = evidence_generation {
+    if let Some(generation_id) = &artifact.inputs.evidence_generation {
         upstream_artifacts.push(EntityPublicationUpstreamRef {
             version: SESSION_EVIDENCE_STREAM_ID.to_string(),
-            content_hash: generation_id,
+            content_hash: generation_id.clone(),
         });
     }
     let request = EntityPublicationRequest {
         stream_id: SESSION_SOLVE_STREAM_ID.to_string(),
-        supersedes_generation_id: open_optional_stream(&session, SESSION_SOLVE_STREAM_ID)?
+        supersedes_generation_id: open_optional_stream(session, SESSION_SOLVE_STREAM_ID)?
             .map(|snapshot| snapshot.generation_id),
-        request_fingerprint: hash_bytes(SESSION_SOLVE_VERSION.as_bytes()),
+        request_fingerprint: solve_policy_fingerprint(),
         cache_mode: "disabled".to_string(),
         cache_status: "cold_start".to_string(),
         cache_receipt_hash: hash_bytes(b"canon.entity.session.solve.receipt.v1"),
@@ -1483,7 +1511,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
             )];
             // The rule table text the solve ran under, so an evidence closure
             // can carry the text whose hash is `rules_hash`.
-            if let Ok(rules_text) = fs::read(&request.rules) {
+            if let Ok(rules_text) = fs::read(rules_path) {
                 files.push(EntityPublicationFileInput::new(
                     "solve/rules.yaml",
                     SESSION_PUBLICATION_STAGE,
@@ -1495,7 +1523,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         },
         omit_logical_paths: Vec::new(),
     };
-    let receipt = publish_stream_patch(&session, request).map_err(|error| {
+    let receipt = publish_stream_patch(session, request).map_err(|error| {
         solve_refusal(
             format!("Unable to publish session solve: {error}"),
             json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": error.writes_performed}),
@@ -1600,7 +1628,7 @@ pub fn commit(
         current_registries.insert(binding.kind.clone(), (loaded_registry, registry_snapshot));
     }
     let current_metadata = aggregate_registry_metadata(&current_metadata_parts);
-    let mut partial_commit = false;
+    let mut committed_registry_count = 0;
     for binding in &manifest.registries {
         let (loaded, _) = current_registries.get(&binding.kind).ok_or_else(|| {
             solve_refusal(
@@ -1612,10 +1640,10 @@ pub fn commit(
         if session::already_committed(&session, &solve_hash, &loaded.meta.id, &loaded.meta.version)?
             .is_some()
         {
-            partial_commit = true;
-            break;
+            committed_registry_count += 1;
         }
     }
+    let partial_commit = committed_registry_count > 0;
     if current_metadata != artifact.inputs.registry && !partial_commit {
         return Err(stale_solve_refusal(
             "registry",
@@ -1630,6 +1658,38 @@ pub fn commit(
                 current_metadata.id, current_metadata.version, current_metadata.snapshot_hash
             ),
         ));
+    }
+    if committed_registry_count < manifest.registries.len()
+        && artifact.summary.accepted_tier_b > 0
+        && solve_snapshot.manifest.request_fingerprint != solve_policy_fingerprint()
+    {
+        // A saved solve may predate the eligibility fix. Check its Tier B
+        // decisions against the same inputs without publishing a new solve.
+        let rules_path = Path::new("solve/rules.yaml");
+        let rules_text = solve_snapshot
+            .read_logical_file("solve/rules.yaml")
+            .and_then(|bytes| std::str::from_utf8(bytes).ok());
+        let (rules, rules_hash) = rules_text
+            .map(|text| rules::parse_rules_text(rules_path, text))
+            .transpose()?
+            .ok_or_else(legacy_tier_b_refusal)?;
+        if rules_hash != artifact.inputs.rules_hash {
+            return Err(legacy_tier_b_refusal());
+        }
+        let checked = compute_solve(&session, rules, rules_hash)?;
+        let checked_clusters = checked
+            .clusters
+            .iter()
+            .map(|cluster| (&cluster.cluster_id, cluster))
+            .collect::<BTreeMap<_, _>>();
+        if checked.inputs != artifact.inputs
+            || artifact.clusters.iter().any(|cluster| {
+                cluster.tier.as_deref() == Some("B")
+                    && checked_clusters.get(&cluster.cluster_id) != Some(&cluster)
+            })
+        {
+            return Err(legacy_tier_b_refusal());
+        }
     }
     let known_kinds = manifest
         .registries
@@ -2941,6 +3001,14 @@ fn commit_skip_reasons(cluster: &SessionSolveCluster) -> Vec<String> {
     reasons
 }
 
+fn legacy_tier_b_refusal() -> Refusal {
+    solve_refusal(
+        "Saved Tier B decisions need to be recomputed under the current evidence eligibility rules",
+        json!({"reason": "stale_solve", "field": "tier_b_eligibility", "writes_performed": false}),
+        "Run canon session solve with the original rules, then rerun canon session commit",
+    )
+}
+
 fn stale_solve_refusal(field: &str, expected: &str, actual: &str) -> Refusal {
     solve_refusal(
         format!("Session solve is stale for {field}"),
@@ -3117,7 +3185,8 @@ fn read_observations(snapshot: &EntityPublicationSnapshot) -> Result<Vec<Observa
                         .map(|value| (canonical_key_namespace(&namespace), value))
                 })
                 .collect::<BTreeMap<_, _>>();
-            let (lineages, origin_components) = observation_origins(&raw.source);
+            let origin_components = observation_origins(&raw.source);
+            let lineages = origin_components.iter().flatten().cloned().collect();
             let node_key = format!("{entity_type}\u{0}{surface}");
             let role = raw
                 .context
@@ -3147,9 +3216,7 @@ fn read_observations(snapshot: &EntityPublicationSnapshot) -> Result<Vec<Observa
     Ok(observations.into_values().collect())
 }
 
-fn observation_origins(
-    source: &RawObservationSource,
-) -> (BTreeSet<String>, BTreeSet<BTreeSet<String>>) {
+fn observation_origins(source: &RawObservationSource) -> BTreeSet<BTreeSet<String>> {
     if let Some(ancestry) = &source.ancestry {
         if ancestry.status == "known" {
             let origins = ancestry
@@ -3159,23 +3226,17 @@ fn observation_origins(
                 .filter(|origin| !origin.is_empty())
                 .collect::<BTreeSet<_>>();
             if !origins.is_empty() {
-                return (origins.clone(), BTreeSet::from([origins]));
+                return BTreeSet::from([origins]);
             }
         }
-        return (BTreeSet::new(), BTreeSet::new());
+        return BTreeSet::new();
     }
     source
         .lineage
         .as_deref()
         .map(ascii_trim)
         .filter(|value| !value.is_empty())
-        .map(|value| {
-            let lineage = value.to_string();
-            (
-                BTreeSet::from([lineage.clone()]),
-                BTreeSet::from([BTreeSet::from([lineage])]),
-            )
-        })
+        .map(|lineage| BTreeSet::from([BTreeSet::from([lineage.to_string()])]))
         .unwrap_or_default()
 }
 
@@ -4232,17 +4293,6 @@ fn derive_same_key_edges(
                         ..EdgeFacts::default()
                     });
                 facts.evidence_types.insert("same_key".to_string());
-                facts.lineages.extend(anchor.lineages.iter().cloned());
-                facts.lineages.extend(member.lineages.iter().cloned());
-                merge_origin_components(
-                    &mut facts.origin_components,
-                    anchor
-                        .origin_components
-                        .iter()
-                        .chain(member.origin_components.iter())
-                        .cloned()
-                        .collect(),
-                );
                 facts.authoritative_same_key |= key_rule.authoritative;
                 facts.evidence_ids.insert(evidence_id);
                 facts.obs_ids.insert(anchor.obs_id.clone());
@@ -4297,11 +4347,6 @@ fn derive_registry_key_edges(
                     ..EdgeFacts::default()
                 });
             facts.evidence_types.insert("same_key".to_string());
-            facts.lineages.extend(observation.lineages.iter().cloned());
-            merge_origin_components(
-                &mut facts.origin_components,
-                observation.origin_components.clone(),
-            );
             facts.authoritative_same_key = true;
             facts.evidence_ids.insert(evidence_id);
             facts.obs_ids.insert(observation.obs_id.clone());
@@ -4583,7 +4628,6 @@ fn resolve_target(
             node_key: observation.node_key.clone(),
             entity_type: observation.entity_type.clone(),
             surface: observation.surface.clone(),
-            lineages: observation.lineages.clone(),
             origin_components: observation.origin_components.clone(),
             alias_endpoint: false,
         });
@@ -4592,7 +4636,6 @@ fn resolve_target(
         node_key: endpoint.node_key.clone(),
         entity_type: endpoint.entity_type.clone(),
         surface: endpoint.surface.clone(),
-        lineages: BTreeSet::new(),
         origin_components: BTreeSet::new(),
         alias_endpoint: endpoint.alias_endpoint,
     })
@@ -5066,14 +5109,6 @@ fn merge_origin_components(
     }
 }
 
-fn independent_origin_count(facts: &EdgeFacts) -> usize {
-    if facts.origin_components.is_empty() {
-        facts.lineages.len()
-    } else {
-        facts.origin_components.len()
-    }
-}
-
 fn hit_for_type(
     evidence_type: &str,
     record: &crate::entity::evidence_ir::EvidenceRecord,
@@ -5128,7 +5163,7 @@ fn tier_for(facts: &EdgeFacts, rules: &SessionRules) -> Option<EdgeTier> {
             .iter()
             .filter(|kind| rules.tier_b_types.contains(kind))
             .collect::<BTreeSet<_>>();
-        let independent_origins = independent_origin_count(facts);
+        let independent_origins = facts.tier_b_origins.len();
         let tier_b = rules.tier_b_alternatives.iter().any(|alternative| {
             alternative
                 .required_evidence_types
@@ -5330,7 +5365,10 @@ mod tests {
         EdgeFacts {
             positive: true,
             evidence_types: types.iter().map(|value| (*value).to_string()).collect(),
-            lineages: lineages.iter().map(|value| (*value).to_string()).collect(),
+            tier_b_origins: lineages
+                .iter()
+                .map(|value| BTreeSet::from([(*value).to_string()]))
+                .collect(),
             authoritative_same_key: types.contains(&"same_key"),
             ..EdgeFacts::default()
         }

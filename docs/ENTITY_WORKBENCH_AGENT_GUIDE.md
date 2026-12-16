@@ -131,7 +131,9 @@ The solve reads the committed observation and evidence generations, performs
 exact registry lookup for incumbents, and publishes `solve/solve.json` in the
 `entity-session-solve` stream. A shared authoritative key or asserted alias is
 tier A. Tier B needs the declared number of distinct eligible evidence types
-and independent source lineages; missing corroboration stays review. `distinct`
+and independent source lineages from that eligible evidence. An ineligible
+similarity assertion contributes neither an evidence type nor a lineage.
+Missing corroboration stays in review. `distinct`
 is a contradiction, `related` is reported as context and never joins a
 cluster, and a node with no positive evidence remains standalone. Solve exit 0
 means the deterministic artifact completed even when it reports review or
@@ -178,6 +180,11 @@ Every minted row carries a stable `outcome_ref` and `closure_hash`. A changed
 observation, evidence, solve, or registry snapshot is refused as stale before
 any registry write. Repeating the same solve against its committed version is
 an `already_committed` no-op.
+
+If commit reports that a saved Tier B solve needs recomputing, run
+`canon session solve` with the original rule table, then review the updated
+result before committing. Previously committed IDs remain available in their
+versioned registries.
 
 To accrete into an existing registry, initialize the next session with the
 same `--registry` directory rather than seeding a second copy:

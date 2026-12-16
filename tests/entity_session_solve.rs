@@ -340,6 +340,101 @@ fn solve(session: &Path, rules: &Path) -> Value {
     json_stdout(&output)
 }
 
+#[test]
+fn only_eligible_evidence_can_supply_or_connect_tier_b_origins() {
+    let temp = TempDir::new().unwrap();
+    for (label, excluded_kind, rules_text) in [
+        ("default", "name_similar", RULES.to_string()),
+        ("value", "value_similar", RULES.to_string()),
+        (
+            "custom",
+            "attribute_agreement",
+            RULES.replace(
+                "[same_slot, attribute_agreement, name_equivalent]",
+                "[same_slot, name_equivalent]",
+            ).replace(
+                "  min_distinct_lineages: 2",
+                "  any_of:\n    - {required_evidence_types: [same_slot, name_equivalent], min_independent_origins: 2}",
+            ),
+        ),
+    ] {
+        let session = init_session(&temp, label);
+        let registry = temp.path().join(format!("{label}-registry"));
+        let rules = temp.path().join(format!("{label}-rules.yaml"));
+        fs::write(&rules, rules_text).unwrap();
+        let observations = write_observations(
+            &temp,
+            label,
+            &[
+                observation("a", "A", "Hearth LLC", None, None),
+                observation("b", "A", "HEARTH, LLC.", None, None),
+            ],
+        );
+        ingest(&session, &observations);
+        let with_ancestry = |record: String, kind: &str, status: &str, origins: &[&str]| {
+            let mut value: Value = serde_json::from_str(&record).unwrap();
+            value["type"] = json!(kind);
+            value["source"]["ancestry"] = json!({"status": status, "origin_source_ids": origins});
+            value.to_string()
+        };
+        assert_evidence(
+            &session,
+            &write_evidence(
+                &temp,
+                label,
+                &[
+                    same_slot("a", "b", Some("A")),
+                    name_equivalent("a", "b", Some("A")),
+                    with_ancestry(name_equivalent("a", "b", Some("B")), excluded_kind, "known", &["B"]),
+                    with_ancestry(same_slot("a", "b", Some("C")), "same_slot", "unknown", &[]),
+                ],
+            ),
+        );
+        let review = solve(&session, &rules);
+        assert_eq!(review["summary"]["accepted_tier_b"], 0, "{label}: {review}");
+        assert_eq!(review["review"][0]["lineage_count"], 1, "{label}: {review}");
+        assert_eq!(review["review"][0]["missing"], "second_lineage");
+        let commit = || {
+            canon_command()
+                .args(["session", "commit", session.to_str().unwrap(), "--bump", "patch"])
+                .assert()
+        };
+        let output = commit().success();
+        assert!(json_stdout(&output)["minted"].as_array().unwrap().is_empty());
+        assert!(json_stdout(&output)["attached"].as_array().unwrap().is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(registry.join("aliases.json")).unwrap()).unwrap(),
+            json!([])
+        );
+
+        assert_evidence(
+            &session,
+            &write_evidence(
+                &temp,
+                label,
+                &[
+                    with_ancestry(name_equivalent("a", "b", None), excluded_kind, "known", &["A", "B"]),
+                    name_equivalent("a", "b", Some("B")),
+                ],
+            ),
+        );
+        let accepted = solve(&session, &rules);
+        assert_eq!(accepted["summary"]["accepted_tier_b"], 1, "{label}: {accepted}");
+        let output = commit().success();
+        assert_eq!(json_stdout(&output)["minted"].as_array().unwrap().len(), 1);
+        let input = temp.path().join("lookup.csv");
+        fs::write(&input, "name\nHearth LLC\n\"HEARTH, LLC.\"\n").unwrap();
+        let lookup = canon_command()
+            .args([input.to_str().unwrap(), "--registry", registry.to_str().unwrap(), "--column", "name", "--no-witness"])
+            .assert()
+            .success();
+        let result = json_stdout(&lookup);
+        let rows = result["mappings"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{label}: {result}");
+        assert_eq!(rows[0]["canonical_id"], rows[1]["canonical_id"]);
+    }
+}
+
 fn published_solve_bytes(session: &Path) -> Vec<u8> {
     open_current_stream_generation(session, SESSION_SOLVE_STREAM_ID)
         .expect("solve generation")
