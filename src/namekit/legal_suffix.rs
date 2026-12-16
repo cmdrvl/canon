@@ -578,6 +578,23 @@ pub fn legal_suffix_entries() -> &'static [LegalSuffixEntry] {
     LEGAL_SUFFIX_ENTRIES
 }
 
+/// Recognize a dotted spelling of a compact legal form at a token boundary.
+pub(super) fn starts_with_dotted_legal_form(chars: &[char]) -> bool {
+    if chars.get(1) != Some(&'.') {
+        return false;
+    }
+    let token: String = chars
+        .iter()
+        .take_while(|c| c.is_alphanumeric() || **c == '.')
+        .copied()
+        .collect();
+    let compact = token.replace('.', "");
+    compact.len() > 1
+        && LEGAL_SUFFIX_ENTRIES
+            .iter()
+            .any(|entry| entry.normalized_term.eq_ignore_ascii_case(&compact))
+}
+
 pub fn analyze_legal_suffixes(input: &str, profile: LegalSuffixProfile) -> LegalSuffixAnalysis {
     let mut tokens = normalize_tokens(input);
     let original_tokens = tokens.clone();

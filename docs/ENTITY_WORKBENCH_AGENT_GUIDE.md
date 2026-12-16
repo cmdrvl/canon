@@ -964,6 +964,8 @@ For organization comparisons, `fold_initialisms` is an optional normalized-view
 operator before `legal_basename`, for example `operators: [fold_initialisms,
 legal_basename]`. It folds runs such as `J.S.` and `J S` to `JS` while leaving
 ampersands, hyphens, and single class or series letters intact. The prepared
+view keeps a marker such as the A in `Series A L.P.` separate from the dotted
+legal form, so `legal_basename` can remove the suffix on its own. The prepared
 view records `initialisms_folded` when it changes a name. Keep a separate raw
 view for the filed spelling. A comparison on this view is candidate evidence;
 promotion still follows the declared evidence and review rules.

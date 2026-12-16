@@ -1946,6 +1946,108 @@ fn organization_review_profile_finds_variants_and_preserves_distinctions() {
 }
 
 #[test]
+fn organization_review_preserves_markers_before_dotted_legal_forms() {
+    let case = init(RULES);
+    let variants = [
+        (
+            "J S Oak Class A L.P.",
+            "JS Oak Class A LP",
+            "js oak class a",
+        ),
+        (
+            "J S Oak Class B L.P.",
+            "JS Oak Class B LP",
+            "js oak class b",
+        ),
+        (
+            "Oak Fund Series I L.L.C.",
+            "Oak Fund Series I LLC",
+            "oak fund series i",
+        ),
+        (
+            "Oak Fund Series II L.L.C.",
+            "Oak Fund Series II LLC",
+            "oak fund series ii",
+        ),
+    ];
+    let observations = variants
+        .iter()
+        .enumerate()
+        .flat_map(|(index, (dotted, compact, _))| {
+            [
+                observation(&format!("d{index}"), "filing-a", dotted, json!({})),
+                observation(&format!("c{index}"), "filing-b", compact, json!({})),
+            ]
+        })
+        .collect::<Vec<_>>();
+    case.ingest(&observations);
+    let profile = include_str!("../scripts/entity_sessions/organization_name_review.yaml");
+    case.derive(profile, 0);
+    let work = case.session.join("derive-work");
+    let surfaces = fs::read_to_string(work.join("stages/prepare/surfaces.jsonl")).unwrap();
+    let views = surfaces
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let assertions = fs::read_to_string(work.join("assertions.jsonl")).unwrap();
+    let edges = assertions
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    for (index, (dotted, compact, core)) in variants.into_iter().enumerate() {
+        for raw in [dotted, compact] {
+            let view = &views
+                .iter()
+                .find(|row| row["primary_surface"] == raw)
+                .unwrap()["normalized_views"];
+            assert_eq!(view["core"]["value"], core, "{raw}: {view}");
+            assert_eq!(view["raw"]["value"], raw);
+            if raw == dotted {
+                assert!(
+                    view["core"]["reason_codes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|reason| reason == "initialisms_folded"),
+                    "{view}"
+                );
+            }
+        }
+        let (a, b) = (format!("d{index}"), format!("c{index}"));
+        let pair = edges
+            .iter()
+            .filter(|edge| {
+                (edge["left"] == a && edge["right"] == b)
+                    || (edge["left"] == b && edge["right"] == a)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            pair.iter().any(|edge| edge["type"] == "name_similar"),
+            "{a}: {edges:?}"
+        );
+        assert!(
+            pair.iter().all(|edge| edge["type"] != "distinct"),
+            "{a}: {pair:?}"
+        );
+    }
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+    let output = canon()
+        .args(["session", "commit", p(&case.session), "--bump", "patch"])
+        .output()
+        .unwrap();
+    assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+    let commit: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(commit["minted"].as_array().unwrap().is_empty(), "{commit}");
+    assert!(
+        commit["attached"].as_array().unwrap().is_empty(),
+        "{commit}"
+    );
+}
+
+#[test]
 fn organization_review_profile_never_promotes_bracketed_names_without_review() {
     let case = init(RULES);
     case.ingest(&[

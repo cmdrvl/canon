@@ -154,6 +154,14 @@ fn initialism_at(chars: &[char], start: usize) -> Option<(usize, String)> {
         {
             break;
         }
+        // Keep a standalone marker before a dotted legal form separate.
+        // Otherwise "Series A L.P." folds to "Series ALP" and the legal
+        // basename can no longer recognize LP.
+        if chars[end..next].iter().any(|c| matches!(c, ' ' | '\t'))
+            && super::legal_suffix::starts_with_dotted_legal_form(&chars[next..])
+        {
+            break;
+        }
         folded.push(chars[next]);
         end = next + 1;
     }
