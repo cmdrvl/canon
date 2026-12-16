@@ -1,12 +1,5 @@
-mod namekit {
-    pub use canon::namekit::*;
-}
-
-#[path = "../src/namekit/normalize.rs"]
-mod normalize_impl;
-
 use canon::namekit::ReasonCode;
-use normalize_impl::{
+use canon::namekit::normalize::{
     NormalizationView, normalize_normality, normalize_openrefine_fingerprint, normalize_text,
 };
 use serde::Deserialize;
