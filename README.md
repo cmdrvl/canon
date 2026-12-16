@@ -268,6 +268,8 @@ What else a session gives you:
   After solving, `python3 scripts/entity_sessions/review_candidates.py <SESSION>
   --limit 10` prints a bounded set of unresolved comparisons from different
   name families, with any measured score, evidence basis and source row for each.
+  When the observations include address, city, state and ZIP, exact nonempty
+  location agreements help order the worklist. They never establish identity.
 - **Places as well as names.** Parcel, address and footprint evidence types use
   the same solver.
 

@@ -73,8 +73,29 @@ def pending_pairs(session, frontier, rows):
 
 
 def rank(item):
-    return (-int("frontier" in item), -(item["score_units"] or 0),
+    signals = item.get("rank_signals", {})
+    return (-int("frontier" in item),
+            -int(signals.get("same_zip5", False)),
+            -int(signals.get("same_address", False)),
+            -int(signals.get("same_city_state", False)),
+            int(signals.get("different_state", False)),
+            -(item["score_units"] or 0),
             item["left"], item["right"])
+
+
+def location_signals(left, right):
+    """Optional review-order signals, never evidence or an identity veto."""
+    def value(row, field):
+        return (row.get(field) or "").strip().casefold()
+
+    def same(field):
+        a, b = value(left, field), value(right, field)
+        return bool(a and b and a == b)
+
+    state_a, state_b = value(left, "state"), value(right, "state")
+    return dict(same_zip5=same("zip5"), same_address=same("address"),
+                same_city_state=same("city") and same("state"),
+                different_state=bool(state_a and state_b and state_a != state_b))
 
 
 def diverse_order(candidates):
@@ -107,6 +128,8 @@ def worklist(session, binary, limit):
     frontier = canon_json(binary, "session", "frontier", session, "--emit", "json")
     rows = read_rows(session)
     candidates = pending_pairs(session, frontier, rows)
+    for item in candidates:
+        item["rank_signals"] = location_signals(rows[item["left"]], rows[item["right"]])
     explanation = {}
 
     def explain(obs_id):
@@ -136,6 +159,7 @@ def worklist(session, binary, limit):
                        source_row_id=rows[right]["source_row_id"],
                        source=rows[right].get("doc_id", "")),
             score_units=item["score_units"], basis=item["basis"],
+            rank_signals=item["rank_signals"],
             frontier=item.get("frontier"),
         ))
         if len(selected) == limit:

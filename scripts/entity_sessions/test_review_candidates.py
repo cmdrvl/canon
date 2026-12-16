@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from review_candidates import diverse_order, pending_pairs
+from review_candidates import diverse_order, location_signals, pending_pairs
 
 
 class ReviewCandidatesTests(unittest.TestCase):
@@ -47,6 +47,31 @@ class ReviewCandidatesTests(unittest.TestCase):
                 dict(left="x", right="y", score_units=None, frontier={"id": "f"})]
         self.assertEqual([(item["left"], item["right"]) for item in diverse_order(rows)],
                          [("x", "y"), ("a", "b")])
+
+    def test_location_orders_review_without_vetoing_different_states(self):
+        rows = [
+            dict(left="a", right="b", score_units=10000,
+                 rank_signals=location_signals(
+                     dict(state="NY", zip5="10001"), dict(state="CA", zip5="94105"))),
+            dict(left="x", right="y", score_units=8500,
+                 rank_signals=location_signals(
+                     dict(address="10 Main St", city="Reno", state="NV", zip5="89501"),
+                     dict(address="10 MAIN ST", city="RENO", state="nv", zip5="89501"))),
+        ]
+        self.assertEqual([(item["left"], item["right"]) for item in diverse_order(rows)],
+                         [("x", "y"), ("a", "b")])
+        self.assertTrue(rows[0]["rank_signals"]["different_state"])
+        self.assertEqual(len(list(diverse_order(rows))), 2)
+
+    def test_missing_location_does_not_count_as_agreement(self):
+        self.assertEqual(location_signals(dict(zip5="", address=None, state=""),
+                                          dict(zip5="", address="", state="")),
+                         dict(same_zip5=False, same_address=False,
+                              same_city_state=False, different_state=False))
+        rows = [dict(left="a", right="b", score_units=9700),
+                dict(left="x", right="y", score_units=9600)]
+        self.assertEqual([(item["left"], item["right"]) for item in diverse_order(rows)],
+                         [("a", "b"), ("x", "y")])
 
     def test_frontier_uses_observation_ids_and_preserves_measured_score(self):
         with tempfile.TemporaryDirectory() as directory:
