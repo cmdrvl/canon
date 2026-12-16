@@ -4369,5 +4369,5 @@
     "writes_files": true,
     "writes_witness": true
   },
-  "tool_version": "0.22.0"
+  "tool_version": "0.23.0"
 }

@@ -352,6 +352,8 @@ when Geo executor behaviour changes; a release does not touch it.
 - **Primary branch:** `main`
 - Bump `Cargo.toml` semver appropriately on release
 - Sync `Cargo.lock` before release workflows that use `--locked`
+- Match `operator.all.json`'s `tool_version` to the crate version and regenerate
+  `operator.json` from the rebuilt binary before pushing a release.
 
 ---
 
