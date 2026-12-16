@@ -960,11 +960,15 @@ or `Trust`, and it never treats a mid-name token such as `Co` in `Co-Invest`
 as a suffix.
 
 The separately declared `strip_footnote_marks` step removes only terminal source
-markers such as `(14)`, `(a)(b)`, `#`, `^`, `~`, `*`, `†`, and superscript digits.
-The separately declared `strip_security_tail` step is table-driven and removes
-only a recognized terminal security phrase after ` - `, `, `, or a terminal
-parenthesized separator. It records a `security_tail:<descriptor>` step and
-keeps the removed fragment as `removed_tail`; it does not strip `Fund III`,
+markers such as `(14)`, `(a)(b)`, `#`, `^`, `~`, `*`, `†`, `@`, `&`, `<`,
+and superscript digits. A terminal `+` requires a preceding footnote marker or
+an attached recognized legal form, so `Beta+` keeps its plus.
+The separately declared `strip_security_tail` step is table-driven. It removes
+a recognized terminal security phrase after ` - ` or `, `, or in a terminal
+parenthetical. A complete recognized debt tranche can also follow a recognized
+legal form directly, with spaces or mixed comma and dash separators. The step
+records a `security_tail:<descriptor>` reason and keeps the removed fragment as
+`removed_tail`. It leaves `Fund III`,
 `Class A` without a complete instrument phrase, `Series 2021-1 Trust`, or an
 unseparated name beginning with `Warrants`.
 

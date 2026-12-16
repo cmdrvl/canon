@@ -814,6 +814,12 @@ fn longest_suffix_entry(tokens: &[String]) -> Option<LegalSuffixEntry> {
         .max_by_key(|entry| entry.match_token_count())
 }
 
+pub(super) fn has_terminal_legal_form(input: &str) -> bool {
+    let tokens = normalize_tokens(input);
+    longest_suffix_entry(&tokens)
+        .is_some_and(|entry| !entry.protected_token && entry.match_token_count() < tokens.len())
+}
+
 fn suffix_matches(tokens: &[String], entry: LegalSuffixEntry) -> bool {
     let entry_tokens = normalized_entry_tokens(entry.term);
     if entry_tokens.len() > tokens.len() {

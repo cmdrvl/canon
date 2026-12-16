@@ -1,15 +1,16 @@
 //! Table-driven cleanup for source footnote marks and security descriptions.
 //!
 //! These transforms are deliberately narrower than general punctuation
-//! normalization. A suffix is removed only when it is a recognized terminal
-//! fragment after a declared separator; text in the issuer name remains intact.
+//! normalization. Bare debt descriptions require a recognized legal form at
+//! the end of the issuer name.
 
+use super::legal_suffix::has_terminal_legal_form;
 use serde::Serialize;
 
-pub const NAMEKIT_FOOTNOTE_MARKS_VERSION: &str = "canon_namekit_footnote_marks.v0";
-pub const NAMEKIT_SECURITY_TAIL_VERSION: &str = "canon_namekit_security_tail.v0";
+pub const NAMEKIT_FOOTNOTE_MARKS_VERSION: &str = "canon_namekit_footnote_marks.v1";
+pub const NAMEKIT_SECURITY_TAIL_VERSION: &str = "canon_namekit_security_tail.v1";
 
-const FOOTNOTE_MARKS: &[char] = &['#', '^', '~', '*', '†', '‡', '§'];
+const FOOTNOTE_MARKS: &[char] = &['#', '^', '~', '*', '†', '‡', '§', '@', '&', '<'];
 const SUPERSCRIPT_DIGITS: &[char] = &['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
 const SUPERSCRIPT_LETTERS: &[char] = &[
     'ᵃ', 'ᵇ', 'ᶜ', 'ᵈ', 'ᵉ', 'ᶠ', 'ᵍ', 'ʰ', 'ⁱ', 'ʲ', 'ᵏ', 'ˡ', 'ᵐ', 'ⁿ', 'ᵒ', 'ᵖ', 'ʳ', 'ˢ', 'ᵗ',
@@ -52,7 +53,9 @@ pub fn strip_footnote_marks(input: &str) -> StripNormalization {
 
         let mut removed_mark = false;
         while let Some((start, character)) = input[..end].char_indices().next_back() {
-            if FOOTNOTE_MARKS.contains(&character) || SUPERSCRIPT_DIGITS.contains(&character) {
+            if is_footnote_mark(character)
+                || (character == '+' && plus_follows_footnote_or_legal_form(&input[..start]))
+            {
                 end = start;
                 changed = true;
                 removed_mark = true;
@@ -83,6 +86,17 @@ pub fn strip_footnote_marks(input: &str) -> StripNormalization {
     }
 }
 
+fn is_footnote_mark(character: char) -> bool {
+    FOOTNOTE_MARKS.contains(&character) || SUPERSCRIPT_DIGITS.contains(&character)
+}
+
+fn plus_follows_footnote_or_legal_form(prefix: &str) -> bool {
+    prefix.chars().next_back().is_some_and(is_footnote_mark)
+        || parenthesized_footnote_start(prefix).is_some()
+        || (prefix.ends_with(|c: char| c.is_alphanumeric() || c == '.')
+            && has_terminal_legal_form(prefix))
+}
+
 /// Byte offset of a terminal parenthesized footnote marker, if `input` ends in one.
 fn parenthesized_footnote_start(input: &str) -> Option<usize> {
     PARENTHESES.iter().find_map(|&(open, close)| {
@@ -105,9 +119,8 @@ fn is_parenthesized_footnote(content: &str) -> bool {
         })
 }
 
-/// Remove one recognized terminal security/instrument description after a
-/// separator. The table intentionally requires a complete instrument phrase:
-/// `Class A` and `Series B` alone remain meaningful issuer text.
+/// Remove one recognized terminal instrument description. A debt tranche can
+/// also follow an issuer's legal form directly.
 pub fn strip_security_tail(input: &str) -> StripNormalization {
     let mut candidates = Vec::new();
     for separator in [" - ", ", "] {
@@ -127,7 +140,15 @@ pub fn strip_security_tail(input: &str) -> StripNormalization {
         }
     }
 
-    let Some((index, suffix_start, step)) = candidates.into_iter().max_by_key(|item| item.0) else {
+    let delimited = candidates.into_iter().max_by_key(|item| item.0);
+    let post_legal = post_legal_debt_tail(input)
+        .filter(|&(index, _)| delimited.as_ref().is_none_or(|existing| index < existing.0))
+        .map(|(index, start)| {
+            let step = security_tail_step(&input[start..])
+                .unwrap_or_else(|| "security_tail:debt_tranche".to_string());
+            (index, start, step)
+        });
+    let Some((index, suffix_start, step)) = post_legal.or(delimited) else {
         return StripNormalization::unchanged(input);
     };
     StripNormalization {
@@ -141,6 +162,128 @@ pub fn strip_security_tail(input: &str) -> StripNormalization {
         ),
         step: Some(step),
     }
+}
+
+fn is_debt_separator(character: char) -> bool {
+    character.is_whitespace() || matches!(character, ',' | '-')
+}
+
+fn post_legal_debt_tail(input: &str) -> Option<(usize, usize)> {
+    // Collect tokens with their byte offsets so the explanation can keep the
+    // original punctuation and casing.
+    let mut tokens = Vec::new();
+    let mut offset = 0;
+    for token in input.split(is_debt_separator) {
+        if !token.is_empty() {
+            tokens.push((offset, token.to_ascii_lowercase()));
+        }
+        offset += token.len();
+        if let Some(separator) = input[offset..].chars().next() {
+            offset += separator.len_utf8();
+        }
+    }
+
+    for end in [tokens.len(), tokens.len().saturating_sub(1)] {
+        if end < tokens.len() && !is_tranche_designation(&tokens[end].1) {
+            continue;
+        }
+        if let Some(head) = DEBT_HEADS
+            .iter()
+            .find_map(|phrase| phrase_start(&tokens, end, phrase))
+        {
+            let start = debt_modifier_start(&tokens, head);
+            let suffix_start = tokens[start].0;
+            let issuer = input[..suffix_start].trim_end_matches(is_debt_separator);
+            if has_terminal_legal_form(issuer) {
+                return Some((issuer.len(), suffix_start));
+            }
+        }
+    }
+    None
+}
+
+const DEBT_HEADS: &[&[&str]] = &[
+    &["revolving", "credit", "facility"],
+    &["revolving", "credit", "loan"],
+    &["revolving", "credit"],
+    &["revolving", "loan"],
+    &["term", "loan"],
+    &["revolver"],
+    &["ddtl"],
+];
+
+const DEBT_MODIFIERS: &[&[&str]] = &[
+    &["first", "lien"],
+    &["second", "lien"],
+    &["1st", "lien"],
+    &["2nd", "lien"],
+    &["last", "out"],
+    &["senior", "secured"],
+    &["delayed", "draw"],
+    &["delay", "draw"],
+    &["incremental"],
+    &["initial"],
+];
+
+fn phrase_start(tokens: &[(usize, String)], end: usize, phrase: &[&str]) -> Option<usize> {
+    let start = end.checked_sub(phrase.len())?;
+    tokens[start..end]
+        .iter()
+        .map(|(_, token)| token.as_str())
+        .eq(phrase.iter().copied())
+        .then_some(start)
+}
+
+fn debt_modifier_start(tokens: &[(usize, String)], mut end: usize) -> usize {
+    while let Some(start) = amendment_start(tokens, end).or_else(|| {
+        DEBT_MODIFIERS
+            .iter()
+            .find_map(|phrase| phrase_start(tokens, end, phrase))
+    }) {
+        end = start;
+    }
+    end
+}
+
+fn amendment_start(tokens: &[(usize, String)], end: usize) -> Option<usize> {
+    if let Some((start, number, label, amendment)) = end.checked_sub(3).map(|start| {
+        (
+            start,
+            &tokens[start + 2].1,
+            &tokens[start + 1].1,
+            &tokens[start].1,
+        )
+    }) && amendment == "amendment"
+        && matches!(label.as_str(), "no" | "no.")
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Some(start);
+    }
+    let start = end.checked_sub(2)?;
+    let ordinal = tokens[start].1.as_str();
+    let named_ordinal = matches!(
+        ordinal,
+        "first"
+            | "second"
+            | "third"
+            | "fourth"
+            | "fifth"
+            | "sixth"
+            | "seventh"
+            | "eighth"
+            | "ninth"
+            | "tenth"
+    );
+    let numbered_ordinal = ["st", "nd", "rd", "th"].iter().any(|suffix| {
+        ordinal.strip_suffix(suffix).is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    });
+    (tokens[start + 1].1 == "amendment" && (named_ordinal || numbered_ordinal)).then_some(start)
+}
+
+fn is_tranche_designation(token: &str) -> bool {
+    token.len() == 1 && token.as_bytes()[0].is_ascii_alphanumeric()
 }
 
 const FIXED_SECURITY_TAILS: &[(&str, &str)] = &[
@@ -283,6 +426,87 @@ mod tests {
             assert_eq!(result.normalized, expected, "{raw}");
             assert_eq!(result.step.as_deref(), Some(step));
             assert!(result.removed.is_some(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn strips_bdc_footnotes_but_preserves_brand_punctuation() {
+        for (raw, expected, removed) in [
+            ("Proofpoint, Inc.#&@", "Proofpoint, Inc.", "#&@"),
+            ("BradyPLUS Holdings@", "BradyPLUS Holdings", "@"),
+            (
+                "AOT Packaging Products Acquisitionco, LLC #@",
+                "AOT Packaging Products Acquisitionco, LLC",
+                "#@",
+            ),
+            (
+                "Accelya Lux Finco S.A.R.L.<+",
+                "Accelya Lux Finco S.A.R.L.",
+                "<+",
+            ),
+            ("J.S. Held Holdings, LLC#+", "J.S. Held Holdings, LLC", "#+"),
+            ("A & B, Inc.+", "A & B, Inc.", "+"),
+            ("Beta+@", "Beta+", "@"),
+        ] {
+            let result = strip_footnote_marks(raw);
+            assert_eq!(result.raw, raw);
+            assert_eq!(result.normalized, expected, "{raw}");
+            assert_eq!(result.removed.as_deref(), Some(removed), "{raw}");
+        }
+        for raw in ["Beta+", "Disney+", "Beta++", "Acme Holdings+", "A & B, LLC"] {
+            assert_eq!(strip_footnote_marks(raw).normalized, raw, "{raw}");
+        }
+    }
+
+    #[test]
+    fn strips_complete_bare_debt_tails_after_a_legal_form() {
+        for (raw, issuer, tail) in [
+            (
+                "Anaplan, Inc. Fourth Amendment Term Loan",
+                "Anaplan, Inc.",
+                "Fourth Amendment Term Loan",
+            ),
+            (
+                "Vortex Companies, LLC Amendment No. 4 Incremental Delay Draw Term Loan",
+                "Vortex Companies, LLC",
+                "Amendment No. 4 Incremental Delay Draw Term Loan",
+            ),
+            (
+                "Florida Food Products, LLC First Lien, Term Loan A",
+                "Florida Food Products, LLC",
+                "First Lien, Term Loan A",
+            ),
+            (
+                "DYNAMIC COMMUNITIES, LLC, First Lien - Term Loan A",
+                "DYNAMIC COMMUNITIES, LLC",
+                "First Lien - Term Loan A",
+            ),
+            (
+                "Tank Holding Corp Revolver",
+                "Tank Holding Corp",
+                "Revolver",
+            ),
+            (
+                "Accelya Lux Finco S.A.R.L.\u{a0}Delayed Draw Term Loan",
+                "Accelya Lux Finco S.A.R.L.",
+                "Delayed Draw Term Loan",
+            ),
+        ] {
+            let result = strip_security_tail(raw);
+            assert_eq!(result.raw, raw);
+            assert_eq!(result.normalized, issuer, "{raw}");
+            assert_eq!(result.removed.as_deref(), Some(tail), "{raw}");
+        }
+        for raw in [
+            "Last Out Delayed Draw Term Loan",
+            "Blue Owl Credit Income Corp.",
+            "Acme Holdings Revolver",
+            "Acme LLC Class A",
+            "Acme LLC Second Lien",
+            "Acme LLC and Partner Term Loan",
+            "Acme LLC Term Loan Management",
+        ] {
+            assert_eq!(strip_security_tail(raw).normalized, raw, "{raw}");
         }
     }
 

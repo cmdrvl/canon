@@ -472,6 +472,84 @@ fn security_tails_and_footnotes_are_declared_steps_with_audit_attributes() {
 }
 
 #[test]
+fn borrower_cleanup_recovers_name_evidence_without_granting_identity() {
+    let rules = RULES.replace(
+        "min_distinct_evidence_types: 1",
+        "min_distinct_evidence_types: 2",
+    );
+    let case = init(&rules);
+    let dirty = "Florida Food Products, LLC First Lien, Term Loan A#&@";
+    case.ingest(&[
+        observation("raw", "filer-a", dirty, json!({})),
+        observation("issuer", "filer-b", "Florida Food Products, LLC", json!({})),
+        observation(
+            "holdco",
+            "filer-c",
+            "Florida Food Products Holdco, LLC Revolver",
+            json!({}),
+        ),
+        observation("brand_raw", "filer-d", "BradyPLUS Holdings@", json!({})),
+        observation("brand_clean", "filer-e", "BradyPLUS Holdings", json!({})),
+    ]);
+    // The consuming BDC profile uses this cleanup sequence on its exact view.
+    let profile = profile(EXACT_SUPPORT, NO_CANNOT, EXACT_BLOCK, "").replace(
+        "operators: [legal_basename]",
+        "operators: [strip_footnote_marks, strip_security_tail, legal_basename]",
+    );
+    assert_eq!(count(&case.derive(&profile, 0), "name_equivalent"), 2);
+
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+    let evidence = stored_basis(&case, "raw");
+    assert_eq!(evidence.len(), 1, "{evidence:?}");
+    let basis = &evidence[0]["basis"];
+    let steps = basis["steps"].as_array().unwrap();
+    assert!(steps.iter().any(|step| step == "footnote_marks"));
+    assert!(
+        steps
+            .iter()
+            .any(|step| step == "security_tail:debt_tranche")
+    );
+    assert_eq!(
+        basis["left_removed_tail"]
+            .as_str()
+            .or_else(|| basis["right_removed_tail"].as_str()),
+        Some("First Lien, Term Loan A")
+    );
+    assert!(stored_basis(&case, "holdco").is_empty());
+    let surfaces = fs::read_to_string(
+        case.session
+            .join("derive-work/stages/prepare/surfaces.jsonl"),
+    )
+    .unwrap();
+    assert!(surfaces.contains(dirty));
+    let prepare: Value = serde_json::from_slice(
+        &fs::read(case.session.join("derive-work/stages/prepare/prepare.json")).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        prepare["metadata"]["namekit"]["content_hash"]
+            .as_str()
+            .unwrap(),
+        format!("blake3:{}", blake3::hash(b"namekit.v0")),
+        "cleanup must invalidate index entries prepared before the rules changed"
+    );
+
+    let output = canon()
+        .args(["session", "commit", p(&case.session), "--bump", "patch"])
+        .output()
+        .unwrap();
+    assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+    let commit: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(commit["minted"].as_array().unwrap().is_empty(), "{commit}");
+    assert!(
+        commit["attached"].as_array().unwrap().is_empty(),
+        "{commit}"
+    );
+}
+
+#[test]
 fn bare_legal_form_equivalence_is_declared_and_does_not_bridge_forms() {
     let case = init(RULES);
     case.ingest(&[

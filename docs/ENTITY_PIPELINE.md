@@ -209,11 +209,13 @@ $ canon entity explain result.json --canon-id IC-00042
 
 Normalization views may declare the terminal-only `strip_footnote_marks` and
 table-driven `strip_security_tail` steps before legal-form equivalence.
-Footnotes such as `(14)`, `(a)(b)`, `#`, `^`, `~`, `*`, `†`, and superscript
-digits are removed only at the end of a source name. Security tails are removed
-only when a complete recognized phrase follows a separator; the removed tail
-is retained as evidence metadata, while meaningful text such as `Fund III` and
-`Class A` without a complete instrument phrase remains part of the name.
+Footnotes such as `(14)`, `(a)(b)`, `#`, `^`, `~`, `*`, `†`, `@`, `&`,
+`<`, and superscript digits are removed only at the end of a source name.
+A terminal `+` requires a preceding footnote marker or an attached recognized
+legal form. A complete recognized debt tranche can follow a legal form
+directly, as in `Anaplan, Inc. Fourth Amendment Term Loan`. Canon retains the
+removed tranche as evidence metadata. `Beta+`, `Fund III`, and `Class A`
+without a complete instrument phrase remain part of the name.
 
 A normalization view may declare the `name_structure` operator. `canon session derive` then parses `X (dba Y)`, `X f/k/a Y`, `X aka Y` and member lists (`;`, ` / `, newline, or ` and ` / ` & ` only when every side ends in a legal form) out of one surface: a stated alternate becomes `asserted_alias` to an observation equal to the alternate or the primary, a list is `multi_party` and `related` (`co_borrower_of`) to its members and never `name_equivalent` with one, and `Johnson and Johnson` or `Smith, Jones and Partners LLP` stay one name.
 

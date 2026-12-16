@@ -35,7 +35,10 @@ use crate::namekit::{
         NamekitNormalization, fold_initialisms, normalize_normality,
         normalize_openrefine_fingerprint,
     },
-    security_tail::{strip_footnote_marks, strip_security_tail},
+    security_tail::{
+        NAMEKIT_FOOTNOTE_MARKS_VERSION, NAMEKIT_SECURITY_TAIL_VERSION, strip_footnote_marks,
+        strip_security_tail,
+    },
     tokenize::{NamekitTokenization, tokenize_sorted_unique},
 };
 use crate::{InputFormat, InputValues, Mapping, Refusal, Registry, lookup, registry, witness};
@@ -754,8 +757,13 @@ pub fn run_prepare_v1_with_target_rows_per_chunk(
     );
     let surfaces_relative = PathBuf::from("prepare").join("surfaces.jsonl");
     let surfaces_path = surfaces_relative.to_string_lossy().into_owned();
-    let metadata =
-        prepare_artifact_metadata_v1(&contract, &registry_snapshot, &input, request.work_dir)?;
+    let metadata = prepare_artifact_metadata_v1(
+        &contract,
+        &registry_snapshot,
+        &input,
+        request.work_dir,
+        prepare_namekit_reference(&contract, &loaded_profile.document),
+    )?;
 
     let mut artifact = json!({
         "version": CANON_ENTITY_PREPARE_VERSION_V1,
@@ -820,7 +828,12 @@ pub fn run_prepare_with_target_rows_per_chunk(
         row_count: diagnostics.input.row_count,
         content_hash: diagnostics.input.content_hash.clone(),
     };
-    let metadata = prepare_artifact_metadata(&contract, &registry_snapshot, &input)?;
+    let metadata = prepare_artifact_metadata(
+        &contract,
+        &registry_snapshot,
+        &input,
+        prepare_namekit_reference(&contract, &loaded_profile.document),
+    )?;
 
     let prepare_dir = request.work_dir.join("prepare");
     fs::create_dir_all(&prepare_dir).map_err(|error| {
@@ -864,6 +877,7 @@ fn prepare_artifact_metadata(
     contract: &PrepareInputContract,
     registry_snapshot: &PrepareRegistrySnapshot,
     input: &PrepareInputReference,
+    namekit: EntityNamekitReference,
 ) -> Result<EntityArtifactMetadata, Refusal> {
     let contract_bytes = serde_json::to_vec(contract).map_err(|error| {
         EntityRefusalKind::ArtifactContract.to_refusal(
@@ -896,10 +910,7 @@ fn prepare_artifact_metadata(
             content_hash: witness::hash_bytes(contract.profile.patch_namespaces.aliases.as_bytes()),
             paths: Vec::new(),
         }),
-        namekit: Some(EntityNamekitReference {
-            version: PREPARE_NAMEKIT_VERSION.to_string(),
-            content_hash: witness::hash_bytes(PREPARE_NAMEKIT_VERSION.as_bytes()),
-        }),
+        namekit: Some(namekit),
         artifact_content_hash: String::new(),
     })
 }
@@ -909,6 +920,7 @@ fn prepare_artifact_metadata_v1(
     registry_snapshot: &PrepareRegistrySnapshot,
     input: &PrepareInputReference,
     work_dir: &Path,
+    namekit: EntityNamekitReference,
 ) -> Result<EntityArtifactMetadataV1, Refusal> {
     let field_contract_hash = prepare_field_contract_hash(contract)?;
     let v1_contract = entity_v1_contract_for_stage(EntityArtifactStageV1::Prepare)?;
@@ -938,12 +950,34 @@ fn prepare_artifact_metadata_v1(
             content_hash: witness::hash_bytes(contract.profile.patch_namespaces.aliases.as_bytes()),
             paths: Vec::new(),
         }),
-        namekit: Some(EntityNamekitReference {
-            version: PREPARE_NAMEKIT_VERSION.to_string(),
-            content_hash: witness::hash_bytes(PREPARE_NAMEKIT_VERSION.as_bytes()),
-        }),
+        namekit: Some(namekit),
         artifact_content_hash: String::new(),
     })
+}
+
+fn prepare_namekit_reference(
+    contract: &PrepareInputContract,
+    profile: &EntityProfileDocument,
+) -> EntityNamekitReference {
+    // A normalization upgrade can change postings with the same input and profile hashes.
+    let mut operator_versions = contract
+        .mapping
+        .normalized_view_fields
+        .keys()
+        .filter_map(|name| profile.normalized_views.get(name))
+        .flat_map(|view| &view.operators)
+        .filter_map(|operator| match operator.as_str() {
+            "strip_footnote_marks" => Some(NAMEKIT_FOOTNOTE_MARKS_VERSION),
+            "strip_security_tail" => Some(NAMEKIT_SECURITY_TAIL_VERSION),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    operator_versions.insert(PREPARE_NAMEKIT_VERSION);
+    let content = operator_versions.into_iter().collect::<Vec<_>>().join("\n");
+    EntityNamekitReference {
+        version: PREPARE_NAMEKIT_VERSION.to_string(),
+        content_hash: witness::hash_bytes(content.as_bytes()),
+    }
 }
 
 fn prepare_field_contract_hash(contract: &PrepareInputContract) -> Result<String, Refusal> {
