@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.23.0 — 2026-12-16
+
+### Added
+
+- `canon session solve --relationship-profile` finds review candidates through
+  shared, dated relationships to scoped registry identities. Profiles bound
+  posting size, comparison work, and review slots. The frontier shows the
+  candidate and its witness IDs, and `session explain --relationship-profile`
+  reads the original source paths and registry bindings.
+- `canon session derive --builtin-profile organization-name-review` adds
+  opt-in name comparisons for organizations, including dotted or spaced
+  initials. Declared context profiles can also retrieve candidates that fill
+  the same scoped role or share composite attributes.
+- `canon session frontier --include-candidates` and frontier claims can
+  surface those review candidates. They still require independent
+  corroboration before acceptance.
+
+### Fixed
+
+- Tier B counts source origins from eligible support only. Multiple
+  comparisons over one string contribute no additional origins.
+- A recorded relationship or cannot-link prevents a false merge through
+  intermediate aliases. A review-only edge to an incumbent can no longer
+  inherit acceptance from another edge. Class and series markers survive
+  legal-name normalization.
+
 ## 0.22.0 — 2026-12-14
 
 Changed:
