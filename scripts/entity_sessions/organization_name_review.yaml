@@ -1,8 +1,8 @@
 # Organization-name candidate retrieval for evidence sessions.
-# Similarity creates name_similar evidence, which never accepts a match.
+# Name comparisons create review evidence, never an automatic alias.
 # A Holdings difference remains unresolved until independent evidence decides it.
 profile: canon_organization_name_review
-version: 0.1.0
+version: 0.2.0
 entity_type: organisation
 identity_semantics: same_legal_entity
 canonical_type: org
@@ -16,8 +16,6 @@ normalized_views:
     operators: [legal_basename]
   row_key:
     operators: [ascii_trim_upper]
-  structure:
-    operators: [name_structure]
   series:
     operators: [fund_series]
 prepare:
@@ -28,7 +26,6 @@ prepare:
     legal: surface
     core: surface
     row_key: source_row_id
-    structure: surface
     series: surface
   surface_key_fields: [row_key]
   anchor_fields: {lei: lei}
@@ -36,19 +33,15 @@ prepare:
   provenance_fields: [source_row_id, origin]
 blocking:
   operators:
-    - op: exact_identity
-      view: core
     - op: ngram_topk
       view: core
       k: 10
       candidate_cap: 10
 evidence:
   support:
-    - op: exact_view
-      view: core
     - op: string_similarity
       view: core
-      params: {metric: jaro_winkler, min_score_units: "9000"}
+      params: {metric: jaro_winkler, min_score_units: "8000"}
   cannot_link:
     - op: anchor_conflict
       params: {field: lei, score_units: "10000"}

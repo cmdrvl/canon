@@ -1885,6 +1885,7 @@ fn organization_review_profile_finds_variants_and_preserves_distinctions() {
     let profile = include_str!("../scripts/entity_sessions/organization_name_review.yaml");
     let derived = case.derive(profile, 0);
     assert!(count(&derived, "name_similar") > 0, "{derived}");
+    assert_eq!(count(&derived, "name_equivalent"), 0, "{derived}");
     let held = records_of(&case, "j1", "name_similar");
     assert!(
         held.iter().any(|record| {
@@ -1913,6 +1914,77 @@ fn organization_review_profile_finds_variants_and_preserves_distinctions() {
     assert!(candidates.contains("ngram_topk"), "{candidates}");
     assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
     assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+}
+
+#[test]
+fn organization_review_profile_never_promotes_bracketed_names_without_review() {
+    let case = init(RULES);
+    case.ingest(&[
+        observation("r1", "filing-a", "Cedar Systems Inc", json!({})),
+        observation(
+            "r2",
+            "filing-b",
+            "Cedar Systems, Inc. (fka River Tech, Inc.)",
+            json!({}),
+        ),
+        observation("b1", "filing-c", "Orion Buyer LLC", json!({})),
+        observation(
+            "b2",
+            "filing-d",
+            "Orion Buyer, LLC (dba Pine Software)",
+            json!({}),
+        ),
+    ]);
+    let derived = case.derive(
+        include_str!("../scripts/entity_sessions/organization_name_review.yaml"),
+        0,
+    );
+    assert_eq!(count(&derived, "name_equivalent"), 0, "{derived}");
+    let assertions = fs::read_to_string(case.session.join("derive-work/assertions.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    for (left, right) in [("r1", "r2"), ("b1", "b2")] {
+        assert!(
+            assertions
+                .iter()
+                .any(|record| record["type"] == "name_similar"
+                    && record["left"] == left
+                    && record["right"] == right),
+            "missing review comparison for {left} and {right}"
+        );
+    }
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+    let committed = run_json(
+        &["session", "commit", p(&case.session), "--bump", "patch"],
+        1,
+    );
+    assert_eq!(committed["outcome"], "nothing_to_commit", "{committed}");
+    let aliases: Vec<Value> =
+        serde_json::from_slice(&fs::read(case.root.join("registry/aliases.json")).unwrap())
+            .unwrap();
+    for (left, right) in [
+        (
+            "Cedar Systems Inc",
+            "Cedar Systems, Inc. (fka River Tech, Inc.)",
+        ),
+        ("Orion Buyer LLC", "Orion Buyer, LLC (dba Pine Software)"),
+    ] {
+        let ids = |name: &str| {
+            aliases
+                .iter()
+                .filter(|entry| entry["input"] == name)
+                .map(|entry| entry["canonical_id"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            ids(left).is_empty() || ids(left) != ids(right),
+            "{aliases:?}"
+        );
+    }
 }
 
 #[test]
@@ -2008,19 +2080,14 @@ fn organization_review_profile_conflicting_lei_blocks_transitive_alias() {
     let derived = case.derive(profile, 0);
     assert!(count(&derived, "distinct") >= 1, "{derived}");
     let solved = case.solve();
-    assert_eq!(solved["summary"]["contradiction"], 1, "{solved}");
-    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
-    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
-    assert_eq!(
-        solved["clusters"][0]["outcome"], "contradiction",
+    assert_eq!(solved["summary"]["contradiction"], 0, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_a"], 2, "{solved}");
+    assert!(
+        cluster_sets(&solved).contains(&vec!["ACME CAPITAL".into(), "Acme Capital LLC".into()]),
         "{solved}"
     );
     assert!(
-        solved["clusters"][0]["conflict_reasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "key_conflict"),
+        cluster_sets(&solved).contains(&vec!["Acme Capital Inc".into()]),
         "{solved}"
     );
     let committed = run_json(
