@@ -180,6 +180,79 @@ fn openfigi_search_captures_pages_replays_and_marks_truncation() {
 }
 
 #[test]
+#[ignore = "requires the retained public Cohort 171 captures in CANON_OPENFIGI_COHORT171_DIR"]
+fn openfigi_search_replays_real_cohort171_edge_cases() {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CANON_OPENFIGI_COHORT171_DIR").expect("retained capture directory"),
+    );
+    let replay = Command::new(env!("CARGO_BIN_EXE_canon"))
+        .args(["registry", "search", "--seed"])
+        .arg(root.join("seed.jsonl"))
+        .args(["--seed-column", "query", "--cache"])
+        .arg(root.join("cache"))
+        .args([
+            "--replay",
+            "--provider-config",
+            "currency=USD",
+            "--provider-config",
+            "marketSecDes=Corp",
+            "--provider-config",
+            "max_pages=3",
+        ])
+        .env_remove("OPENFIGI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(replay.stdout, fs::read(root.join("search.json")).unwrap());
+    let replay: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    let sets = replay["candidate_sets"].as_array().unwrap();
+    assert_eq!(sets.len(), 3);
+    let records = |query: &str| {
+        let set = sets.iter().find(|set| set["query"] == query).unwrap();
+        assert_eq!(set["status"], "complete", "{set}");
+        set["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| &candidate["record"])
+            .collect::<Vec<_>>()
+    };
+    let ccblue = records("CCBlue Bidco");
+    let pik = ccblue
+        .iter()
+        .find(|record| record["figi"] == "BBG01KV77QZ1")
+        .unwrap();
+    assert_eq!(pik["name"], Value::Null);
+    assert_eq!(pik["securityType"], "PIK TERM");
+    assert_eq!(pik["ticker"], "CCBBID L 12/21/28 1");
+
+    let datavant = records("CT Technologies Intermediate Holdings");
+    let same_maturity = datavant
+        .iter()
+        .filter(|record| {
+            record["ticker"]
+                .as_str()
+                .is_some_and(|ticker| ticker.contains("09/02/31"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(same_maturity.len(), 4);
+    assert!(
+        same_maturity
+            .iter()
+            .any(|record| record["securityType"] == "TERM")
+    );
+    assert!(
+        same_maturity
+            .iter()
+            .any(|record| record["securityType"] == "DELAY-DRAW TERM")
+    );
+
+    let ppt = records("PPT Purchaser");
+    assert_eq!(ppt.len(), 1);
+    assert_eq!(ppt[0]["securityDescription"], "VICPUR Float 12/22/32");
+}
+
+#[test]
 fn operator_json_provider_catalog_matches_cli() {
     // Drift guard: the static manifest's `providers` must equal the live catalog
     // the CLI emits, so agents reading either surface get identical answers.
