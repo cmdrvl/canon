@@ -1,0 +1,72 @@
+# Organization-name candidate retrieval for evidence sessions.
+# Similarity creates name_similar evidence, which never accepts a match.
+# A Holdings difference remains unresolved until independent evidence decides it.
+profile: canon_organization_name_review
+version: 0.1.0
+entity_type: organisation
+identity_semantics: same_legal_entity
+canonical_type: org
+required_fields: [source_row_id, surface]
+normalized_views:
+  raw:
+    operators: [identity]
+  legal:
+    operators: [legal_name_preserved]
+  core:
+    operators: [legal_basename]
+  row_key:
+    operators: [ascii_trim_upper]
+  structure:
+    operators: [name_structure]
+  series:
+    operators: [fund_series]
+prepare:
+  primary_surface_fields: [surface]
+  canonical_surface_normalized_view: core
+  normalized_view_fields:
+    raw: surface
+    legal: surface
+    core: surface
+    row_key: source_row_id
+    structure: surface
+    series: surface
+  surface_key_fields: [row_key]
+  anchor_fields: {lei: lei}
+  nullable_fields: [lei]
+  provenance_fields: [source_row_id, origin]
+blocking:
+  operators:
+    - op: exact_identity
+      view: core
+    - op: ngram_topk
+      view: core
+      k: 10
+      candidate_cap: 10
+evidence:
+  support:
+    - op: exact_view
+      view: core
+    - op: string_similarity
+      view: core
+      params: {metric: jaro_winkler, min_score_units: "9000"}
+  cannot_link:
+    - op: anchor_conflict
+      params: {field: lei, score_units: "10000"}
+    - op: protected_token_conflict
+      view: core
+      params:
+        protect: digits,roman
+        protected_tokens: holdco,bidco,spv,parent,subsidiary,sponsor
+        score_units: "10000"
+  relation_hints:
+    - op: cross_profile_alignment
+      params:
+        merge_authorized: "false"
+        review_policy: relation_hint_only
+patch_namespaces:
+  aliases: canon_organization_name_review.aliases
+  distinct: canon_organization_name_review.distinct
+  relations: canon_organization_name_review.relations
+solve:
+  hard_cannot_link: contradiction
+  standalone_surfaces: include

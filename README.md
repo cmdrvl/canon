@@ -259,6 +259,11 @@ What else a session gives you:
   observations' names (case, punctuation, legal form, person-name order, stated
   alternates such as "dba") and appends what it finds as evidence. A profile
   and strategy file replace the built-in comparison when you need more.
+- **Organization candidates.** `canon session derive <SESSION> --profile
+  scripts/entity_sessions/organization_name_review.yaml` uses bounded n-gram
+  retrieval and RapidFuzz Jaro-Winkler scores. Similarity is recorded as
+  `name_similar` evidence and does not accept a match. The profile retains raw and legal-name views and checks declared
+  key and protected-token conflicts.
 - **Places as well as names.** Parcel, address and footprint evidence types use
   the same solver.
 

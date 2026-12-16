@@ -1869,6 +1869,235 @@ fn cluster_sets(solved: &Value) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn organization_review_profile_finds_variants_and_preserves_distinctions() {
+    let case = init(RULES);
+    case.ingest(&[
+        observation("j1", "filing-a", "J S Held LLC", json!({})),
+        observation("j2", "filing-b", "JS Held, LLC", json!({})),
+        observation("jh", "filing-c", "J.S. Held Holdings, LLC", json!({})),
+        observation("r1", "filing-a", "Recorded Books Inc (RB Media)", json!({})),
+        observation("r2", "filing-b", "Recorded Books Inc.", json!({})),
+        observation("a1", "filing-a", "A & B Partners LLC", json!({})),
+        observation("a2", "filing-b", "AB Partners LLC", json!({})),
+        observation("c1", "filing-a", "Acme Class A Fund", json!({})),
+        observation("c2", "filing-b", "Acme Class B Fund", json!({})),
+    ]);
+    let profile = include_str!("../scripts/entity_sessions/organization_name_review.yaml");
+    let derived = case.derive(profile, 0);
+    assert!(count(&derived, "name_similar") > 0, "{derived}");
+    let held = records_of(&case, "j1", "name_similar");
+    assert!(
+        held.iter().any(|record| {
+            record["basis"]["left_value"] == "J S Held LLC"
+                && record["basis"]["right_value"] == "JS Held, LLC"
+        }),
+        "{held:?}"
+    );
+    let held_evidence = records_of(&case, "j1", "name_equivalent");
+    assert!(
+        held_evidence
+            .iter()
+            .all(|record| { record["basis"]["right_value"] != "J.S. Held Holdings, LLC" }),
+        "{held_evidence:?}"
+    );
+    let solved = case.solve();
+    let sets = cluster_sets(&solved);
+    assert!(sets.iter().all(|members| members.len() == 1), "{sets:?}");
+    // The held company and the bracketed trade name remain visible in
+    // candidates, while similarity alone grants neither a shared ID.
+    let candidates = fs::read_to_string(
+        case.session
+            .join("derive-work/stages/block/candidates.jsonl"),
+    )
+    .unwrap();
+    assert!(candidates.contains("ngram_topk"), "{candidates}");
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+}
+
+#[test]
+fn organization_review_profile_attaches_reviewed_alias_but_not_holdings_name() {
+    let case = init(RULES);
+    let registry = case.root.join("registry");
+    let minted = run_json(
+        &[
+            "registry",
+            "mint",
+            "--registry",
+            p(&registry),
+            "--canonical-type",
+            "organisation",
+            "--with-alias",
+            "aliases.json=BDO USA, P.A.:REVIEWED",
+        ],
+        0,
+    );
+    let incumbent = minted["canonical_id"].as_str().unwrap();
+    case.ingest(&[
+        observation("a", "filing-a", "BDO USA, P.A.", json!({})),
+        observation("b", "filing-b", "BDO USA, P.C.", json!({})),
+        observation("h", "filing-c", "BDO USA Holdings, LLC", json!({})),
+    ]);
+    let profile = include_str!("../scripts/entity_sessions/organization_name_review.yaml");
+    case.derive(profile, 0);
+    assert_lines(
+        &case,
+        "reviewed-alias.jsonl",
+        &[json!({
+            "type": "asserted_alias",
+            "left": "a",
+            "right": "b",
+            "basis": {"reason": "reviewed corporate alias"},
+            "source": {"channel": "human", "id": "reviewer", "lineage": "reviewer"},
+            "asserted_by": "human:reviewer"
+        })],
+    );
+    let solved = case.solve();
+    let clusters = cluster_sets(&solved);
+    assert!(
+        clusters.contains(&vec!["BDO USA, P.A.".into(), "BDO USA, P.C.".into()]),
+        "{solved}"
+    );
+    assert!(
+        clusters.contains(&vec!["BDO USA Holdings, LLC".into()]),
+        "{solved}"
+    );
+    let committed = run_json(
+        &["session", "commit", p(&case.session), "--bump", "patch"],
+        0,
+    );
+    assert_eq!(committed["outcome"], "committed", "{committed}");
+    let aliases: Vec<Value> =
+        serde_json::from_slice(&fs::read(registry.join("aliases.json")).unwrap()).unwrap();
+    assert!(
+        aliases
+            .iter()
+            .any(|row| { row["input"] == "BDO USA, P.C." && row["canonical_id"] == incumbent })
+    );
+    assert!(
+        !aliases
+            .iter()
+            .any(|row| row["input"] == "BDO USA Holdings, LLC")
+    );
+}
+
+#[test]
+fn organization_review_profile_conflicting_lei_blocks_transitive_alias() {
+    let case = init(RULES);
+    case.ingest(&[
+        observation(
+            "a",
+            "filing-a",
+            "Acme Capital LLC",
+            json!({"lei": "04EEB871XLHVNY4RZJ65"}),
+        ),
+        observation(
+            "b",
+            "filing-b",
+            "Acme Capital Inc",
+            json!({"lei": "549300WNOVFRGYOAEB12"}),
+        ),
+        observation(
+            "c",
+            "filing-c",
+            "ACME CAPITAL",
+            json!({"lei": "04EEB871XLHVNY4RZJ65"}),
+        ),
+    ]);
+    let profile = include_str!("../scripts/entity_sessions/organization_name_review.yaml");
+    let derived = case.derive(profile, 0);
+    assert!(count(&derived, "distinct") >= 1, "{derived}");
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["contradiction"], 1, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+    assert_eq!(
+        solved["clusters"][0]["outcome"], "contradiction",
+        "{solved}"
+    );
+    assert!(
+        solved["clusters"][0]["conflict_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "key_conflict"),
+        "{solved}"
+    );
+    let committed = run_json(
+        &["session", "commit", p(&case.session), "--bump", "patch"],
+        0,
+    );
+    let aliases: Vec<Value> =
+        serde_json::from_slice(&fs::read(case.root.join("registry/aliases.json")).unwrap())
+            .unwrap();
+    let ids = |name: &str| {
+        aliases
+            .iter()
+            .filter(|row| row["input"] == name)
+            .map(|row| row["canonical_id"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        ids("Acme Capital Inc").is_empty()
+            || ids("Acme Capital LLC").is_empty()
+            || ids("Acme Capital Inc") != ids("Acme Capital LLC"),
+        "{committed}"
+    );
+}
+
+#[test]
+fn organization_review_profile_keeps_explicit_parent_and_child_separate() {
+    let case = init(RULES);
+    case.ingest(&[
+        observation("parent", "filing-a", "Northstar Holdings LLC", json!({})),
+        observation("child", "filing-b", "Northstar Operations LLC", json!({})),
+    ]);
+    case.derive(
+        include_str!("../scripts/entity_sessions/organization_name_review.yaml"),
+        0,
+    );
+    assert_lines(
+        &case,
+        "parent-child.jsonl",
+        &[
+            json!({
+                "type": "related", "left": "child", "right": "parent",
+                "basis": {"relation": "subsidiary_of", "subject": "child"},
+                "source": {"channel": "file", "id": "corporate-chart", "lineage": "chart"},
+                "asserted_by": "agent:fixture"
+            }),
+            json!({
+                "type": "asserted_alias", "left": "child", "right": "parent",
+                "basis": {"reason": "mistaken review"},
+                "source": {"channel": "human", "id": "reviewer"},
+                "asserted_by": "human:reviewer"
+            }),
+        ],
+    );
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+    assert_eq!(solved["summary"]["contradiction"], 1, "{solved}");
+    assert!(
+        solved["contradictions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["reason"] == "related_not_same"),
+        "{solved}"
+    );
+    let committed = run_json(
+        &["session", "commit", p(&case.session), "--bump", "patch"],
+        1,
+    );
+    assert_eq!(committed["outcome"], "nothing_to_commit", "{committed}");
+    let aliases: Vec<Value> =
+        serde_json::from_slice(&fs::read(case.root.join("registry/aliases.json")).unwrap())
+            .unwrap();
+    assert!(aliases.is_empty());
+}
+
+#[test]
 fn a_stated_dba_is_an_asserted_alias_to_the_alternate_and_nothing_else_links() {
     let case = names_case(RULES);
     case.ingest(&[
