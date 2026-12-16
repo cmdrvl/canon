@@ -321,10 +321,10 @@ legal entity.
 
 ### Planned work
 
-1. **Protect independent corroboration.** Fix the case where a similarity
-   score supplies a missing source for acceptance. Trace decisions to eligible
-   facts so copies of a filing, several comparisons of one name, or a conclusion
-   fed back into its own proof cannot count as independent support.
+1. **Protect independent corroboration.** Source origins count toward acceptance
+   only through eligible facts. Extend that provenance across discovery rounds
+   so copied filings and conclusions fed back into their own proof supply no
+   new corroboration.
 2. **Find more candidates.** Compare established string matching techniques
    under equal budgets. Let users add contextual clues such as occupying the
    same role on the same contract. Measure what each method finds on its own.

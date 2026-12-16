@@ -73,6 +73,8 @@ enum Overlap {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelationshipDiscovery {
     pub profile_hash: String,
+    #[serde(default)]
+    pub registry_definition_hashes: BTreeMap<String, String>,
     pub review_slots: usize,
     pub pair_checks: usize,
     pub work_limit_reached: bool,
@@ -276,6 +278,7 @@ pub(crate) struct RelationshipIndex {
     evidence_generation: Option<String>,
     discovery: Option<DiscoverySettings>,
     profile_hash: String,
+    registry_definition_hashes: BTreeMap<String, String>,
 }
 
 pub(crate) enum Posting {
@@ -473,6 +476,7 @@ impl RelationshipIndex {
             .collect::<Result<Vec<_>, _>>()?;
         let statistics = RelationshipDiscovery {
             profile_hash: self.profile_hash.clone(),
+            registry_definition_hashes: self.registry_definition_hashes.clone(),
             review_slots: settings.review_slots,
             pair_checks,
             work_limit_reached,
@@ -597,6 +601,7 @@ impl RelationshipIndex {
             evidence_generation: solve.inputs.evidence_generation.clone(),
             discovery: profile.discovery,
             profile_hash: String::new(),
+            registry_definition_hashes: BTreeMap::new(),
         }
     }
 
@@ -899,6 +904,49 @@ fn validate_profile(profile: &Profile) -> Result<(), Refusal> {
     Ok(())
 }
 
+fn registry_fingerprint(path: &Path) -> Result<(SessionSolveRegistry, String), Refusal> {
+    let definition_path = path.join("registry.json");
+    let bytes = fs::read(&definition_path).map_err(|error| refusal(error.to_string()))?;
+    let definition: Value =
+        serde_json::from_slice(&bytes).map_err(|error| refusal(error.to_string()))?;
+    let id = definition["id"]
+        .as_str()
+        .ok_or_else(|| refusal("Registry metadata has no ID"))?;
+    let version = definition["version"]
+        .as_str()
+        .ok_or_else(|| refusal("Registry metadata has no version"))?;
+    let metadata = SessionSolveRegistry {
+        id: id.into(),
+        version: version.into(),
+        snapshot_hash: registry_snapshot_hash(path, id, version)?,
+        escrow_snapshot_hash: registry_escrow_snapshot_hash(path)?,
+    };
+    if fs::read(definition_path).map_err(|error| refusal(error.to_string()))? != bytes {
+        return Err(refusal(
+            "Registry changed while checking relationship fingerprints",
+        ));
+    }
+    Ok((metadata, hash_bytes(&bytes)))
+}
+
+pub(crate) fn discovery_registry_is_current(
+    manifest: &SessionManifest,
+    solve: &SessionSolveArtifact,
+) -> Result<bool, Refusal> {
+    let Some(discovery) = &solve.relationship_discovery else {
+        return Ok(true);
+    };
+    let mut current = Vec::new();
+    for binding in &manifest.registries {
+        let (fingerprint, definition_hash) = registry_fingerprint(Path::new(&binding.path))?;
+        if discovery.registry_definition_hashes.get(&binding.kind) != Some(&definition_hash) {
+            return Ok(false);
+        }
+        current.push((binding.kind.clone(), fingerprint));
+    }
+    Ok(aggregate_registry_metadata(&current) == solve.inputs.registry)
+}
+
 fn load_registries(manifest: &SessionManifest) -> Result<BTreeMap<String, RegistryView>, Refusal> {
     manifest
         .registries
@@ -907,19 +955,10 @@ fn load_registries(manifest: &SessionManifest) -> Result<BTreeMap<String, Regist
             let path = std::path::PathBuf::from(&binding.path);
             // Take the same fingerprint the solve pins. Read it again after all
             // relation witnesses have been built so a changed registry cannot be shown.
-            let definition =
-                fs::read(path.join("registry.json")).map_err(|error| refusal(error.to_string()))?;
-            let definition_hash = hash_bytes(&definition);
-            let version_metadata: Value =
-                serde_json::from_slice(&definition).map_err(|error| refusal(error.to_string()))?;
-            let version = version_metadata["version"]
-                .as_str()
-                .ok_or_else(|| refusal("Registry metadata has no version"))?;
-            let snapshot_hash = registry_snapshot_hash(&path, &binding.id, version)?;
-            let escrow_snapshot_hash = registry_escrow_snapshot_hash(&path)?;
+            let (metadata, definition_hash) = registry_fingerprint(&path)?;
             let (meta, entries) =
                 registry::read_lookup_entries(&path).map_err(|error| refusal(error.to_string()))?;
-            if meta.id != binding.id || meta.version != version {
+            if meta.id != binding.id || meta.id != metadata.id || meta.version != metadata.version {
                 return Err(refusal("Registry changed during relationship inspection"));
             }
             let superseded = registry::read_successions(&path).into_keys().collect();
@@ -929,12 +968,6 @@ fn load_registries(manifest: &SessionManifest) -> Result<BTreeMap<String, Regist
                 canonical_ids.insert(entry.canonical_id.clone());
                 by_key.entry(entry.input.clone()).or_default().push(entry);
             }
-            let metadata = SessionSolveRegistry {
-                id: meta.id,
-                version: meta.version,
-                snapshot_hash,
-                escrow_snapshot_hash,
-            };
             Ok((
                 binding.kind.clone(),
                 RegistryView {
@@ -1235,6 +1268,10 @@ pub(crate) fn load_relationship_index(
     }
     let mut index = RelationshipIndex::new(&profile, solve);
     index.profile_hash = hash_bytes(&bytes);
+    index.registry_definition_hashes = registries
+        .iter()
+        .map(|(kind, registry)| (kind.clone(), registry.definition_hash.clone()))
+        .collect();
     let contradicted = solve
         .contradictions
         .iter()

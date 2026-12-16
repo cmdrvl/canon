@@ -501,7 +501,8 @@ eligible pairs before the candidate cap and whether the work cap was reached.
 It hashes the profile used on that solve. Each frontier basis cites observation
 and witness IDs for its supporting paths. Query those observations with
 `session explain --relationship-profile` to see source provenance and scoped
-registry bindings.
+registry bindings. Rerun solve after updating a bound registry so review uses
+the new relationship bindings.
 
 The frontier asks for independent corroboration. For example, a separately
 obtained incorporation record can supply the same authoritative registration

@@ -869,7 +869,7 @@
       "family": "entity",
       "clap_path": "session solve",
       "operator_name": "session solve",
-      "primary_contracts": ["canon.entity.session.solve.v1"],
+      "primary_contracts": ["canon.entity.session.solve.v1", "canon.entity.session.relationship_candidate.v1"],
       "action": "preserve"
     },
     {
@@ -1498,6 +1498,7 @@
     { "id": "canon.evidence_closure_set.v0", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.evidence_closure_export.v0", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.derive.v1", "family": "entity", "action": "preserve" },
+    { "id": "canon.entity.session.relationship_candidate.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.profile-example.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.commit.receipt.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.evidence.v1", "family": "entity", "action": "preserve" },

@@ -458,6 +458,48 @@ fn relationship_only_discovery_is_bounded_dated_and_review_only() {
         frontier(&session)["discovery"]["candidates"][0]["frontier_id"],
         pair["frontier_id"]
     );
+    let neighbor = pair["basis"]["paths"][0]["neighbor"]["canonical_id"]
+        .as_str()
+        .unwrap();
+    run_json(
+        &[
+            "registry",
+            "add-entry",
+            "--registry",
+            registry_path,
+            "--alias-file",
+            "aliases.json",
+            "--canonical-id",
+            neighbor,
+            "--input",
+            "ANOTHER-SCOPED-ALIAS",
+            "--rule-id",
+            "CUSTOMER_KEY",
+            "--scope",
+            "dataset=buyer-book",
+            "--scope",
+            "jurisdiction=US",
+        ],
+        0,
+    );
+    let stale = run_json(
+        &[
+            "session",
+            "frontier",
+            session.to_str().unwrap(),
+            "--include-candidates",
+        ],
+        2,
+    );
+    assert_eq!(
+        stale["refusal"]["detail"]["stale_reasons"],
+        json!(["registry_snapshot"])
+    );
+    discover(&session);
+    assert_eq!(
+        frontier(&session)["discovery"]["candidates"][0]["frontier_id"],
+        pair["frontier_id"]
+    );
     let distinct = json!({
         "type":"distinct", "left":"left-1", "right":"right-1",
         "basis":{"rule":"different registrations", "left_value":"X", "right_value":"Y", "steps":["compare"], "authority":"reviewed"},

@@ -890,6 +890,15 @@ pub(crate) fn stale_reasons(
     if evidence != solve.inputs.evidence_generation {
         reasons.push("evidence_generation".to_string());
     }
+    if reasons.is_empty()
+        && solve.relationship_discovery.is_some()
+        && !crate::entity::session_relationships::discovery_registry_is_current(
+            &read_manifest(session)?,
+            solve,
+        )?
+    {
+        reasons.push("registry_snapshot".to_string());
+    }
     Ok(reasons)
 }
 
