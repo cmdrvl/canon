@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.26.1 — 2026-12-19
+
+### Changed
+
+- Reuse a line buffer when reading pending reviews and cannot-links from
+  registry JSONL sidecars. Record order and line-based diagnostics are preserved.
+
 ## 0.26.0 — 2026-12-19
 
 ### Added
