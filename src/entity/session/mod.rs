@@ -1431,6 +1431,7 @@ fn compute_solve(
     let mut suppressed_by_cannot_link = 0;
     let mut review_new = 0;
     let mut review_known = 0;
+    let mut pending_index = None;
     for facts in edge_facts
         .values()
         .filter(|facts| facts.positive && tier_for(facts, &rules) == Some(EdgeTier::C))
@@ -1445,13 +1446,16 @@ fn compute_solve(
             suppressed_by_relation += 1;
             continue;
         }
-        let pending_match = pending_for_pair(
-            &facts.left,
-            &facts.right,
-            nodes.get(&facts.left),
-            nodes.get(&facts.right),
-            &registry_pending_clusters,
-        );
+        let pending_match = pending_index
+            .get_or_insert_with(|| PendingReviewIndex::new(&registry_pending_clusters))
+            .for_pair(
+                (&facts.left, &facts.right),
+                nodes
+                    .get(&facts.left)
+                    .zip(nodes.get(&facts.right))
+                    .map(|(left, right)| (left.surface.as_str(), right.surface.as_str())),
+            )
+            .map(str::to_owned);
         // A pair that carries a veto, from the registry or from `distinct`
         // evidence in this session, is reported once as a contradiction. It is
         // not also a review pair: more supporting evidence cannot settle it.
@@ -4255,28 +4259,50 @@ impl<'a> MemoryKeyIndex<'a> {
     }
 }
 
-fn pending_for_pair(
-    left_key: &str,
-    right_key: &str,
-    left: Option<&Node>,
-    right: Option<&Node>,
-    pending: &[PendingClusterRecord],
-) -> Option<String> {
-    let surfaces = [
-        left.map(|node| node.surface.as_str()),
-        right.map(|node| node.surface.as_str()),
-    ];
-    pending
-        .iter()
-        .filter(|record| {
-            surfaces.iter().all(|surface| {
-                surface
-                    .is_some_and(|value| record.surfaces.iter().any(|candidate| candidate == value))
-            }) || record.surfaces.iter().any(|surface| surface == left_key)
-                && record.surfaces.iter().any(|surface| surface == right_key)
-        })
-        .map(|record| record.escrow_id.clone())
-        .min()
+struct PendingReviewIndex<'a> {
+    records: &'a [PendingClusterRecord],
+    by_surface: BTreeMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> PendingReviewIndex<'a> {
+    fn new(records: &'a [PendingClusterRecord]) -> Self {
+        let mut by_surface = BTreeMap::<&str, Vec<usize>>::new();
+        for (ordinal, record) in records.iter().enumerate() {
+            for surface in &record.surfaces {
+                let postings = by_surface.entry(surface).or_default();
+                if postings.last() != Some(&ordinal) {
+                    postings.push(ordinal);
+                }
+            }
+        }
+        Self {
+            records,
+            by_surface,
+        }
+    }
+
+    fn for_pair(&self, keys: (&str, &str), surfaces: Option<(&str, &str)>) -> Option<&'a str> {
+        self.minimum_escrow(keys)
+            .into_iter()
+            .chain(surfaces.and_then(|pair| self.minimum_escrow(pair)))
+            .min()
+    }
+
+    fn minimum_escrow(&self, (left, right): (&str, &str)) -> Option<&'a str> {
+        // Intersect record ordinals because distinct records can share an escrow ID.
+        let left = self.by_surface.get(left)?;
+        let right = self.by_surface.get(right)?;
+        let (shorter, longer) = if left.len() <= right.len() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        shorter
+            .iter()
+            .filter(|ordinal| longer.binary_search(ordinal).is_ok())
+            .map(|&ordinal| self.records[ordinal].escrow_id.as_str())
+            .min()
+    }
 }
 
 fn generated_pending_id(left_surface: &str, right_surface: &str) -> String {
@@ -5652,6 +5678,43 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn pending_review_matches_one_record_and_uses_the_lowest_escrow_id() {
+        let record = |escrow_id: &str, surfaces: &[&str]| super::PendingClusterRecord {
+            escrow_id: escrow_id.to_owned(),
+            surfaces: surfaces
+                .iter()
+                .map(|surface| (*surface).to_owned())
+                .collect(),
+            ..Default::default()
+        };
+        let pending = [
+            record("OE-Z", &["Alpha", "Beta", "Alpha"]),
+            record("OE-B", &["key:alpha", "key:beta"]),
+            record("OE-A", &["Alpha", "key:beta"]),
+            record("OE-0", &["Alpha"]),
+            record("OE-0", &["Beta"]),
+            record("OE-X", &["Gamma", "key:delta"]),
+        ];
+        let index = super::PendingReviewIndex::new(&pending);
+        assert_eq!(
+            index.for_pair(("key:alpha", "key:beta"), Some(("Alpha", "Beta"))),
+            Some("OE-B")
+        );
+        assert_eq!(
+            index.for_pair(("unseen:a", "unseen:b"), Some(("Alpha", "Beta"))),
+            Some("OE-Z")
+        );
+        assert_eq!(
+            index.for_pair(("key:gamma", "key:delta"), Some(("Gamma", "Delta"))),
+            None
+        );
+        assert_eq!(
+            index.for_pair(("key:alpha", "key:beta"), None),
+            Some("OE-B")
+        );
+    }
 
     fn rules() -> SessionRules {
         SessionRules {
