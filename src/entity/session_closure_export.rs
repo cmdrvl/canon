@@ -5,7 +5,7 @@
 //! `pack seal` can seal. Canon seals, uploads and indexes nothing here; the
 //! closure refers to upstream inputs by handle and copies no source bytes.
 //!
-//! The manifest is the one the commit stored (`commit/closures/<hash>.json`),
+//! The manifest is the exact JSON stored in the commit receipt,
 //! written byte for byte: nothing is derived a second time.
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
     },
     witness::hash_bytes,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -304,6 +304,34 @@ pub fn export_evidence_closure(
             .map(<[u8]>::to_vec)
     });
 
+    // The receipt already holds these manifests. Borrow the raw values so
+    // export preserves their exact bytes without a second on-disk copy.
+    #[derive(Deserialize)]
+    struct ReceiptClosures<'a> {
+        #[serde(default, borrow)]
+        closures: Vec<StoredClosure<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct StoredClosure<'a> {
+        closure_hash: &'a str,
+        manifest: &'a serde_json::value::RawValue,
+    }
+    let receipt_closures = commit
+        .read_logical_file("commit/commit.json")
+        .map(serde_json::from_slice::<ReceiptClosures<'_>>)
+        .transpose()
+        .map_err(|error| {
+            refusal(
+                format!("The stored commit receipt is invalid: {error}"),
+                json!({"writes_performed": false}),
+                "Repair the session commit stream",
+            )
+        })?;
+    let by_hash: BTreeMap<_, _> = receipt_closures
+        .into_iter()
+        .flat_map(|receipt| receipt.closures)
+        .map(|closure| (closure.closure_hash, closure.manifest.get().as_bytes()))
+        .collect();
     let mut exported = Vec::new();
     let mut staged: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for (outcome_ref, closure_hash) in &closure_refs {
@@ -311,8 +339,10 @@ pub fn export_evidence_closure(
             .strip_prefix("blake3:")
             .unwrap_or(closure_hash.as_str())
             .to_string();
-        let stored = commit
-            .read_logical_file(&format!("commit/closures/{closure_hash}.json"))
+        let stored = by_hash
+            .get(closure_hash.as_str())
+            .copied()
+            .or_else(|| commit.read_logical_file(&format!("commit/closures/{closure_hash}.json")))
             .ok_or_else(|| {
                 refusal(
                     format!("The stored closure {closure_hash} is missing"),
@@ -320,6 +350,13 @@ pub fn export_evidence_closure(
                     "Repair the session commit stream",
                 )
             })?;
+        if hash_bytes(stored) != *closure_hash {
+            return Err(refusal(
+                format!("The stored closure {closure_hash} does not match its digest"),
+                json!({"closure_hash": closure_hash, "writes_performed": false}),
+                "Repair the session commit stream",
+            ));
+        }
         let manifest: Value = serde_json::from_slice(stored).map_err(|error| {
             refusal(
                 format!("The stored closure {closure_hash} is invalid: {error}"),

@@ -1317,6 +1317,53 @@ fn stored_basis(case: &Case, obs: &str) -> Vec<Value> {
 }
 
 #[test]
+fn attribute_policy_requires_the_cited_rows_and_disjoint_origins() {
+    let case = init(ATTRIBUTE_RULES);
+    let mut copied = loan("copy", "different-label", "Copied Filing", "9.75", "100");
+    copied["source"]["ancestry"] = json!({"status":"known","origin_source_ids":["fundA","fundB"]});
+    let mut left = loan("a", "fundA", "Boréal Company", "9.75", "100");
+    left["source"]["ancestry"] = json!({"status":"known","origin_source_ids":["fundA"]});
+    let mut right = loan("b", "fundB", "Boreal Company# (note)@", "9.75", "100.04");
+    right["source"]["ancestry"] = json!({"status":"known","origin_source_ids":["fundB"]});
+    case.ingest(&[
+        left,
+        right,
+        copied,
+        loan("outlier", "fundC", "Outside Range", "9.75", "101"),
+    ]);
+    let support = format!("{AGREE_ALL}\n    - op: exact_view\n      view: core");
+    let profile = attribute_profile(&support, NO_CANNOT).replace(
+        "operators: [legal_basename]",
+        "operators: [strip_footnote_marks, 'regex_replace:note', strip_footnote_marks, unicode_fold]\n    regex_replacements:\n      note: {pattern: ' \\(note\\)$', replacement: ''}",
+    ).replace("evidence:\n", "evidence:\n  attribute_corroboration:\n    required_fields: [maturity_date, par_amount]\n    require_distinct_lineage: true\n");
+    let derived = case.derive(&profile, 0);
+    assert_eq!(count(&derived, "attribute_agreement"), 1, "{derived}");
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0);
+    assert_eq!(solved["summary"]["accepted_tier_b"], 1, "{solved}");
+    let basis = stored_basis(&case, "a");
+    let record = basis
+        .iter()
+        .find(|record| record["type"] == "attribute_agreement")
+        .unwrap();
+    assert_eq!(record["basis"]["applies_to"], "observation");
+    assert_eq!(
+        record["basis"]["fields"],
+        json!(["maturity_date", "par_amount"])
+    );
+    let commit = run_json(
+        &["session", "commit", p(&case.session), "--bump", "patch"],
+        0,
+    );
+    assert_eq!(commit["minted"].as_array().unwrap().len(), 1);
+    let committed: Vec<Value> =
+        serde_json::from_slice(&fs::read(case.root.join("registry/aliases.json")).unwrap())
+            .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(committed[0]["canonical_id"], committed[1]["canonical_id"]);
+}
+
+#[test]
 fn agreeing_attributes_derive_one_record_per_pair_listing_each_of_them() {
     let case = init(ATTRIBUTE_RULES);
     case.ingest(&[

@@ -126,7 +126,14 @@ pub fn build_authority_material_for_subject_with_observations(
         .tier
         .as_deref()
         .ok_or_else(|| "accepted session cluster has no tier".to_string())?;
-    if !matches!(tier, "A" | "B") {
+    let standalone_mint = tier == "POLICY"
+        && kind == "minted_id"
+        && cluster.outcome == "accepted"
+        && cluster.reason == "standalone_lineage_policy"
+        && cluster.surfaces.len() == 1
+        && canonical_id.is_none()
+        && !observation_values.is_empty();
+    if !(matches!(tier, "A" | "B") || standalone_mint) {
         return Err(format!("session authority cannot commit tier {tier}"));
     }
     if !matches!(kind, "minted_id" | "attached_alias" | "key_alias") {

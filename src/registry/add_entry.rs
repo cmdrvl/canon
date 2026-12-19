@@ -568,11 +568,19 @@ pub(super) fn resolve_canonical_type(
     for mapping_file in mapping_files {
         for entry in &mapping_file.entries {
             if entry.canonical_id == canonical_id {
-                existing_types.insert(entry.canonical_type.clone());
+                existing_types.insert(entry.canonical_type.as_str());
             }
         }
     }
+    resolve_canonical_type_from_types(registry, canonical_id, provided, &existing_types)
+}
 
+pub(super) fn resolve_canonical_type_from_types(
+    registry: &Path,
+    canonical_id: &str,
+    provided: Option<&str>,
+    existing_types: &BTreeSet<&str>,
+) -> Result<String, Refusal> {
     if let Some(provided) = provided {
         let canonical_type = validate_trimmed_non_empty(
             registry,
@@ -581,7 +589,7 @@ pub(super) fn resolve_canonical_type(
             false,
             "canon registry add-entry --canonical-type <TYPE> ...",
         )?;
-        if !existing_types.is_empty() && !existing_types.contains(&canonical_type) {
+        if !existing_types.is_empty() && !existing_types.contains(canonical_type.as_str()) {
             return Err(parse_refusal(
                 registry,
                 "Canonical ID already uses a different canonical_type",
@@ -597,7 +605,7 @@ pub(super) fn resolve_canonical_type(
     }
 
     match existing_types.len() {
-        1 => Ok(existing_types.into_iter().next().unwrap()),
+        1 => Ok(existing_types.first().unwrap().to_string()),
         0 => Err(parse_refusal(
             registry,
             "--canonical-type is required for a new canonical ID",

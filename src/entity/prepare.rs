@@ -1016,6 +1016,7 @@ fn prepare_surface_records_with_profile_and_rejections(
     let mut builtin_profiles = BTreeMap::new();
     let mut composite_profiles = std::collections::BTreeSet::new();
     let mut rejected_rows = Vec::new();
+    let mut normalization_patterns = BTreeMap::new();
 
     for observation in observations {
         if profile.is_none() && !builtin_profiles.contains_key(&observation.profile_id) {
@@ -1033,7 +1034,12 @@ fn prepare_surface_records_with_profile_and_rejections(
             .and_then(|profile| profile.prepare.as_ref())
             .unwrap_or(mapping);
         let normalized_views = if let Some(profile) = selected {
-            configured_normalized_views(profile, selected_mapping, observation)?
+            configured_normalized_views(
+                profile,
+                selected_mapping,
+                observation,
+                &mut normalization_patterns,
+            )?
         } else {
             generic_normalized_views(&observation.primary_surface.value)
         };
@@ -1903,6 +1909,7 @@ fn configured_normalized_views(
     profile: &EntityProfileDocument,
     mapping: &PrepareFieldMapping,
     observation: &PreparedInputObservation,
+    patterns: &mut BTreeMap<String, regex::Regex>,
 ) -> Result<BTreeMap<String, PreparedNormalizedView>, Refusal> {
     let mut views = BTreeMap::new();
     for (view_name, field) in &mapping.normalized_view_fields {
@@ -1951,7 +1958,7 @@ fn configured_normalized_views(
         let normalized = if let Some(normalized) = legal {
             normalized
         } else {
-            apply_configured_normalizers_with_metadata(value.as_str(), &view.operators)?
+            apply_configured_normalizers_with_metadata(value.as_str(), view, patterns)?
         };
         let value = normalized.value.clone();
         if value.trim().is_empty() || (!canonical && is_placeholder_value(&value, mapping)) {
@@ -2001,16 +2008,46 @@ fn value_to_string(value: &Value) -> Option<String> {
     }
 }
 
-fn apply_configured_normalizers_with_metadata(
+pub(crate) fn apply_configured_normalizers_with_metadata(
     raw: &str,
-    operators: &[String],
+    view: &crate::entity::profile::EntityNormalizedView,
+    patterns: &mut BTreeMap<String, regex::Regex>,
 ) -> Result<PreparedNormalizedView, Refusal> {
     let mut normalized = PreparedNormalizedView {
         value: raw.to_string(),
         reason_codes: Vec::new(),
         removed_tail: None,
     };
-    for operator in operators {
+    for operator in &view.operators {
+        if let Some(name) = operator.strip_prefix("regex_replace:") {
+            let spec = view.regex_replacements.get(name).ok_or_else(|| {
+                EntityRefusalKind::Profile.to_refusal(
+                    "Missing normalization regex replacement",
+                    json!({"operator": operator}),
+                    None,
+                )
+            })?;
+            let pattern = match patterns.entry(spec.pattern.clone()) {
+                std::collections::btree_map::Entry::Occupied(pattern) => pattern.into_mut(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let compiled = regex::Regex::new(&spec.pattern).map_err(|error| {
+                        EntityRefusalKind::Profile.to_refusal(
+                            "Invalid normalization regex",
+                            json!({"operator": operator, "error": error.to_string()}),
+                            None,
+                        )
+                    })?;
+                    slot.insert(compiled)
+                }
+            };
+            if let std::borrow::Cow::Owned(replaced) =
+                pattern.replace_all(&normalized.value, &spec.replacement)
+            {
+                normalized.value = replaced;
+                normalized.reason_codes.push(operator.clone());
+            }
+            continue;
+        }
         normalized.value = match operator.as_str() {
             "legal_basename"
             | "legal_basename_tokens"

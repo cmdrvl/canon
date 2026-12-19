@@ -72,7 +72,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run scale tests
-        run: cargo test --features integration,scale --test entity_scale_e2e --test entity_session_derive -- 500k fifty_thousand
+        run: cargo test --features integration,scale --test entity_scale_e2e --test entity_session_derive --test entity_session_commit -- 500k fifty_thousand
 
   # crates/canon-core builds canon's pure modules (src/keys, src/namekit,
   # src/identity_scope.rs, src/portable) on their own, for the browser.

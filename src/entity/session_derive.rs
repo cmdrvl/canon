@@ -24,7 +24,7 @@ use crate::{
         publication::open_current_stream_generation,
         run::{EntityRunRequest, run_entity_workbench, unwired_run_operators},
         score::ScoreLane,
-        session::party,
+        session::{RawObservationSource, observation_origins, party},
         session_closure_export::shard_lines,
         session_explain::{explain_refusal, read_manifest},
         session_names::{
@@ -744,6 +744,7 @@ fn attribute_agreement_line(
     profile_hash: &str,
     left: &SurfaceInfo<'_>,
     right: &SurfaceInfo<'_>,
+    observation_scoped: bool,
 ) -> Value {
     let (left, right) = if left.obs_id <= right.obs_id {
         (left, right)
@@ -794,7 +795,7 @@ fn attribute_agreement_line(
             "rule": rule,
             "fields": fields,
             "attributes": attributes,
-            "applies_to": "surface",
+            "applies_to": if observation_scoped { "observation" } else { "surface" },
             "explanation": hits
                 .iter()
                 .map(|hit| hit.explanation.as_str())
@@ -1022,6 +1023,28 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
     }
 
     let document = &loaded.document;
+    let attribute_policy = document.evidence.attribute_corroboration.as_ref();
+    let attribute_rows = attribute_policy.map(|_| {
+        observations
+            .iter()
+            .filter_map(|row| Some((row.get("obs_id")?.as_str()?, row)))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let mut attribute_patterns = BTreeMap::new();
+    let attribute_origins = attribute_policy
+        .filter(|policy| policy.require_distinct_lineage)
+        .map(|_| {
+            observations
+                .iter()
+                .filter_map(|row| {
+                    let id = row.get("obs_id")?.as_str()?;
+                    let source =
+                        serde_json::from_value::<RawObservationSource>(row.get("source")?.clone())
+                            .ok()?;
+                    Some((id, observation_origins(&source)))
+                })
+                .collect::<BTreeMap<_, _>>()
+        });
 
     // Person and trust names: classify, reject fragments, set effective types.
     let name_views = person_views(document);
@@ -1321,7 +1344,76 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
                 !slot_fields.contains(field)
             });
         }
-        if !agreeing.is_empty() {
+        let corroborated = if let Some(policy) = attribute_policy {
+            agreeing.retain(|hit| {
+                hit.operator_id.split_once(':').is_some_and(|(_, field)| {
+                    policy
+                        .required_fields
+                        .iter()
+                        .any(|required| required == field)
+                })
+            });
+            // A prepared surface aggregates rows. Its selected attributes can
+            // come from different observations, so check the actual cited rows.
+            let mut row_has_field = |info: &SurfaceInfo<'_>, field: &str| {
+                let Some(row) = attribute_rows
+                    .as_ref()
+                    .and_then(|rows| rows.get(info.obs_id.as_str()))
+                else {
+                    return false;
+                };
+                let Some(column) = document
+                    .prepare
+                    .as_ref()
+                    .and_then(|prepare| prepare.normalized_view_fields.get(field))
+                else {
+                    return false;
+                };
+                let (object, name) = column.strip_prefix("context_").map_or_else(
+                    || ("attrs", column.strip_prefix("attr_").unwrap_or(column)),
+                    |name| ("context", name),
+                );
+                let Some(value) = row
+                    .get(object)
+                    .and_then(|values| values.get(name))
+                    .and_then(text_of)
+                else {
+                    return false;
+                };
+                let Some(view) = document.normalized_views.get(field) else {
+                    return false;
+                };
+                crate::entity::prepare::apply_configured_normalizers_with_metadata(
+                    &value,
+                    view,
+                    &mut attribute_patterns,
+                )
+                .is_ok_and(|normalized| {
+                    !normalized.value.is_empty()
+                        && normalized.value == view_value(info.record, field)
+                })
+            };
+            policy.required_fields.iter().all(|field| {
+                agreeing.iter().any(|hit| {
+                    hit.operator_id
+                        .split_once(':')
+                        .is_some_and(|(_, view)| view == field)
+                }) && row_has_field(left, field)
+                    && row_has_field(right, field)
+            }) && attribute_origins.as_ref().is_none_or(|origins| {
+                origins
+                    .get(left.obs_id.as_str())
+                    .zip(origins.get(right.obs_id.as_str()))
+                    .is_some_and(|(left, right)| {
+                        !left.is_empty()
+                            && !right.is_empty()
+                            && left.iter().all(|a| right.iter().all(|b| a.is_disjoint(b)))
+                    })
+            })
+        } else {
+            true
+        };
+        if corroborated && !agreeing.is_empty() {
             push(
                 attribute_agreement_line(
                     &agreeing,
@@ -1329,6 +1421,7 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
                     &profile_hash,
                     left,
                     right,
+                    attribute_policy.is_some(),
                 ),
                 &mut lines,
             );

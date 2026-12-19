@@ -1237,8 +1237,38 @@ pub fn assert_evidence(request: SessionAssertRequest) -> Result<SessionAssertOut
     assert_evidence_with_retry_hook(request, session_publication_max_attempts(), |_, _| Ok(()))
 }
 
+mod adjudications;
+
+pub(crate) fn assert_adjudications(
+    session: &Path,
+    path: &Path,
+) -> Result<SessionAssertOutput, Refusal> {
+    let request = SessionAssertRequest {
+        session: session.to_path_buf(),
+        evidence: path.to_path_buf(),
+    };
+    assert_session_input(
+        request,
+        Some(path),
+        session_publication_max_attempts(),
+        |_, _| Ok(()),
+    )
+}
+
 fn assert_evidence_with_retry_hook<F>(
     request: SessionAssertRequest,
+    max_attempts: usize,
+    before_publish: F,
+) -> Result<SessionAssertOutput, Refusal>
+where
+    F: FnMut(usize, &Path) -> Result<(), Refusal>,
+{
+    assert_session_input(request, None, max_attempts, before_publish)
+}
+
+fn assert_session_input<F>(
+    request: SessionAssertRequest,
+    adjudications: Option<&Path>,
     max_attempts: usize,
     mut before_publish: F,
 ) -> Result<SessionAssertOutput, Refusal>
@@ -1250,14 +1280,18 @@ where
     let Some(manifest) = read_current_manifest(&work_dir)? else {
         return Err(session_not_initialized_refusal(&work_dir));
     };
-    if intake::is_parquet_path(&request.evidence) {
+    if adjudications.is_none() && intake::is_parquet_path(&request.evidence) {
         return intake::assert_with_options(
             &request.session,
             &request.evidence,
             &intake::IntakeOptions::default(),
         );
     }
-    let input = read_evidence_input(&request.evidence)?;
+    let input = if let Some(path) = adjudications {
+        adjudications::read(&work_dir, path, &manifest.evidence_vocabulary_hash)?
+    } else {
+        read_evidence_input(&request.evidence)?
+    };
 
     for attempt in 1..=max_attempts {
         let current = match open_current_stream_generation(&work_dir, SESSION_EVIDENCE_STREAM_ID) {
@@ -1315,6 +1349,13 @@ where
             Ok(())
         })?;
 
+        if adjudications.is_some() && !rejected.is_empty() {
+            return Err(adjudications::refusal(
+                &request.evidence,
+                "Adjudications conflict with evidence already in this session",
+                json!({"rejected": rejected}),
+            ));
+        }
         if accepted_records.is_empty() {
             return Ok(SessionAssertOutput {
                 version: SESSION_ASSERT_VERSION.to_string(),
@@ -1974,7 +2015,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
             .unwrap_or_default()
             + memory_counts.pending_cleared,
         closure_set_hash: closure_set_hash.clone(),
-        closures: closures.clone(),
+        closures,
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| Refusal {
         code: RefusalCode::EEntityArtifactContract,
@@ -2014,20 +2055,6 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
             SESSION_PUBLICATION_STAGE,
             SESSION_COMMIT_VERSION,
             closure_set_bytes,
-        ));
-    }
-    for closure in &closures {
-        let closure_bytes = serde_json::to_vec(&closure.manifest).map_err(|error| Refusal {
-            code: RefusalCode::EEntityArtifactContract,
-            message: format!("Unable to serialize evidence closure: {error}"),
-            detail: json!({"outcome_ref": closure.outcome_ref, "writes_performed": false}),
-            next_command: Some("Rerun canon session commit".to_string()),
-        })?;
-        publication_files.push(EntityPublicationFileInput::new(
-            format!("commit/closures/{}.json", closure.closure_hash),
-            SESSION_PUBLICATION_STAGE,
-            SESSION_COMMIT_VERSION,
-            closure_bytes,
         ));
     }
     let publication = publish_stream_patch(

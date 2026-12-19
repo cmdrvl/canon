@@ -72,6 +72,8 @@ pub struct StatusLog {
 pub struct StatusCounts {
     pub accepted_tier_a: usize,
     pub accepted_tier_b: usize,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub accepted_standalone_policy: usize,
     pub resolved_existing: usize,
     pub review: usize,
     pub standalone: usize,
@@ -159,11 +161,12 @@ impl SessionStatusOutput {
         ];
         match &self.solve.counts {
             Some(counts) => lines.push(format!(
-                "solve: stale={}{} tier_a={} tier_b={} resolved_existing={} review={} review_new={} review_known={} standalone={} contradictions={}{} suppressed_by_relation={} suppressed_by_cannot_link={} dangling_evidence={}",
+                "solve: stale={}{} tier_a={} tier_b={}{} resolved_existing={} review={} review_new={} review_known={} standalone={} contradictions={}{} suppressed_by_relation={} suppressed_by_cannot_link={} dangling_evidence={}",
                 self.solve.stale,
                 render_reasons(&self.solve.stale_reasons),
                 counts.accepted_tier_a,
                 counts.accepted_tier_b,
+                super::render_policy_count(counts.accepted_standalone_policy),
                 counts.resolved_existing,
                 counts.review,
                 counts.review_new,
@@ -517,6 +520,7 @@ fn counts_from(artifact: &SessionSolveArtifact) -> StatusCounts {
     StatusCounts {
         accepted_tier_a: artifact.summary.accepted_tier_a,
         accepted_tier_b: artifact.summary.accepted_tier_b,
+        accepted_standalone_policy: artifact.summary.accepted_standalone_policy,
         resolved_existing: artifact.summary.resolved_existing,
         review: artifact.summary.review,
         standalone: artifact.summary.standalone,
@@ -530,17 +534,13 @@ fn counts_from(artifact: &SessionSolveArtifact) -> StatusCounts {
     }
 }
 
-/// Accepted tier A/B clusters that would mint a new ID: the same rule as
+/// Accepted clusters that would mint a new ID: the same rule as
 /// `build_commit_plan`, so status and commit agree on what is committable.
 fn accepted_new_cluster_ids(artifact: &SessionSolveArtifact) -> BTreeSet<String> {
     artifact
         .clusters
         .iter()
-        .filter(|cluster| {
-            cluster.outcome == "accepted"
-                && matches!(cluster.tier.as_deref(), Some("A" | "B"))
-                && cluster.incumbent_canonical_id.is_none()
-        })
+        .filter(|cluster| cluster.is_accepted() && cluster.incumbent_canonical_id.is_none())
         .map(|cluster| cluster.cluster_id.clone())
         .collect()
 }

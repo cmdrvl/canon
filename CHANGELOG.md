@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.24.0 — 2026-12-18
+
+- Sessions can import reviewed YAML decisions with `session assert --adjudications`.
+  The resulting aliases, vetoes and typed relations carry the source document
+  digest and follow the existing solve and commit rules.
+- Derive profiles can require all declared corroborating attributes on the
+  cited observations, with optional disjoint source origins. Named regex
+  replacements and repeatable footnote removal extend normalization pipelines.
+- Explicit standalone rules can mint with uncontested multi-valued authoritative
+  keys or a minimum independent-lineage policy. The lineage policy records its
+  own authority in the solve and closure.
+- Commit indexes observation, escrow and registry alias lookups. Evidence
+  export reads exact closure bytes from the durable commit receipt.
+
 ## 0.23.0 — 2026-12-16
 
 ### Added

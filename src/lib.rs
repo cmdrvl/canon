@@ -1181,13 +1181,21 @@ fn run_entity_session_assert_command(
         rows_field: assert.rows_field.clone(),
         column_map: assert.column_map.clone(),
     };
-    let result = if options.is_active() {
-        session::intake::assert_with_options(&assert.session, &assert.evidence, &options)
-    } else {
-        session::assert_evidence(session::SessionAssertRequest {
+    let result = match (&assert.adjudications, &assert.evidence) {
+        (Some(path), None) => session::assert_adjudications(&assert.session, path),
+        (None, Some(evidence)) if options.is_active() => {
+            session::intake::assert_with_options(&assert.session, evidence, &options)
+        }
+        (None, Some(evidence)) => session::assert_evidence(session::SessionAssertRequest {
             session: assert.session.clone(),
-            evidence: assert.evidence.clone(),
-        })
+            evidence: evidence.clone(),
+        }),
+        _ => Err(Refusal {
+            code: RefusalCode::EParse,
+            message: "Provide exactly one evidence input".to_string(),
+            detail: serde_json::json!({"writes_performed": false}),
+            next_command: Some("canon session assert --help".to_string()),
+        }),
     };
     match result {
         Ok(output) => {

@@ -116,6 +116,28 @@ stored in the `entity-session-evidence` publication stream; malformed rows are
 reported individually with line, code, message, and fix while valid rows are
 still appended. Exit 1 means at least one row was rejected.
 
+For reviewed decisions, use `canon session assert SESSION --adjudications decisions.yaml`:
+
+```yaml
+schema_version: canon.session.adjudications.v1
+asserted_by: human:reviewer
+decisions:
+  - id: recorded-alias
+    type: asserted_alias
+    left: {observation_id: obs-a}
+    right: {surface: "A, LLC", entity_type: organisation}
+    rationale: The signed amendment identifies the spelling as an alias.
+    citations: ["amendment:page-4"]
+```
+
+A selector takes one exact observation ID or surface and can constrain the
+entity type. A surface must select exactly one row. Use an observation ID
+when a spelling appears on multiple rows. `distinct` records a reviewed veto.
+`related` requires a `relation` and points from left to right. Canon records
+the document digest and decision ID alongside the supplied citations.
+Invalid or ambiguous decisions refuse the document before append. Run
+`solve` to spot conflicting incumbent IDs before any registry commit.
+
 ## Solve a session
 
 Use a declared rule table to classify exact observation nodes as tier A, tier B,
@@ -166,9 +188,23 @@ incumbent_attach:
   name_equivalent_steps: [casefold, strip_punctuation, collapse_whitespace]
 ```
 
+For a standalone surface with authoritative identifiers from a multi-valued
+namespace, opt in under `standalone.allow_multi_valued_authoritative_keys`.
+The namespace must be declared authoritative and multi-valued for the entity
+grain. Canon can mint a clean singleton and write its uncontested keys as
+aliases. Shared or already claimed keys cannot authorize this standalone path.
+
+`standalone.mint_when_min_lineages` is a separate opt-in for recording an exact
+spelling under an operator policy. Supply a positive minimum and, if
+needed, `standalone.exclude_surface_patterns`, a list of regular expressions.
+Copied origins count together. Open reviews, contradictions, cannot-links and
+relation edges block this standalone path. A decision reports
+`standalone_lineage_policy` and tier `POLICY` so its closure identifies the
+authority. This policy never joins different spellings.
+
 ## Commit accepted session clusters
 
-Commit only accepted tier A/B clusters into the registry bound by the session:
+Commit writes accepted clusters into the registry bound by the session:
 
 ```bash
 canon session commit work/bdc-session --next-version 0.1.0 --emit json
@@ -726,6 +762,27 @@ tolerance: three agreeing attributes are one evidence type, so they do not reach
 tier B on a same-lineage pair, and an `attribute_conflict` on the pair still
 vetoes. The default score of an attribute hit is 2,500 of 10,000 units
 (`score_units` changes it, `"0"` disables the operator).
+
+For a conjunction over observation attributes, keep the existing support
+operators and add this to the profile's `evidence` mapping:
+
+```yaml
+  attribute_corroboration:
+    required_fields: [maturity_date, par_amount]
+    require_distinct_lineage: true
+```
+
+Derive emits one observation-scoped agreement only when every required field
+agrees on the two cited rows. With the lineage condition enabled, each row must
+have known, disjoint source origins. Candidate blocking and the solve rule
+table still apply. The agreement carries one evidence type.
+
+A normalized view can use `regex_replace:<name>` at a specific position in its
+operator sequence. Declare the pattern and replacement in that view's
+`regex_replacements` map. Use a distinct view for the original text and keep
+lossy views as candidate signals unless reviewed evidence supports acceptance.
+`strip_footnote_marks` can appear twice, for example around
+`strip_security_tail`. The existing `unicode_fold` folds common Latin accents.
 
 **Shared slots.** A support operator `same_slot` with
 `params: {slot_fields: "deal_id,loan_id,role"}` makes `derive` write a

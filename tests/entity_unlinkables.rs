@@ -250,6 +250,7 @@ fn diagnostic_profile() -> EntityProfileDocument {
         normalized_views: BTreeMap::new(),
         prepare: None,
         evidence: EntityEvidenceLanes {
+            attribute_corroboration: None,
             support: ["name_key", "name_anchor"]
                 .into_iter()
                 .map(|view| EntityOperatorSpec {

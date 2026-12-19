@@ -1,7 +1,7 @@
 {
   "schema_version": "operator.v1",
   "name": "canon",
-  "tool_version": "0.23.0",
+  "tool_version": "0.24.0",
   "contract_version": "1.0.0",
   "description": "Exact identifier lookup, versioned registries and evidence sessions",
   "repository": "https://github.com/cmdrvl/canon",
@@ -64,6 +64,7 @@
       "canon session init --goal <GOAL> (--registry <REGISTRY_DIR> | --registries <MAP_YAML>) --work-dir <DIR> [--entity-kind <KIND>] [--registry-id <ID>] [--prefix <PREFIX>] [--zero-pad <N>] [--emit json|summary]",
       "canon session ingest <SESSION> <OBSERVATIONS.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]",
       "canon session assert <SESSION> <EVIDENCE.jsonl|-> [--expect-digest blake3:<HEX>] [--artifact <ARTIFACT.json> --receipt <RECEIPT.json>] [--rows-field <FIELD> --column-map <MAP.yaml>] [--emit json|summary]",
+      "canon session assert <SESSION> --adjudications <DECISIONS.yaml> [--emit json|summary]",
       "canon session solve <SESSION> --rules <RULES.yaml> [--what-if <EXTRA.jsonl>|--relationship-profile <YAML>] [--emit json|summary]",
       "canon session rules init [--out <RULES.yaml>] [--emit json|summary]",
       "canon session rules validate <RULES.yaml> [--emit json|summary]",
@@ -7791,7 +7792,7 @@
     },
     {
       "name": "session assert",
-      "usage": "canon session assert <SESSION> <EVIDENCE.jsonl|-> [--emit json|summary]",
+      "usage": "canon session assert <SESSION> (<EVIDENCE.jsonl|-> | --adjudications <DECISIONS.yaml>) [--emit json|summary]",
       "description": "Append typed canon.evidence.v1 assertions to an evidence session while reporting invalid rows individually",
       "output_mode": "mixed",
       "output_schema": "canon.entity.session.assert.v1",
@@ -7844,9 +7845,14 @@
         {
           "name": "evidence",
           "type": "file_path",
-          "required": true,
           "position": 1,
-          "description": "Evidence JSONL file, or '-' for stdin"
+          "description": "Evidence JSONL file, or '-' for stdin. Required without --adjudications"
+        },
+        {
+          "name": "adjudications",
+          "flag": "--adjudications",
+          "type": "file_path",
+          "description": "Reviewed canon.session.adjudications.v1 YAML decisions in place of JSONL"
         },
         {
           "name": "expect_digest",

@@ -1903,7 +1903,7 @@ pub enum EntitySessionSubcommand {
     Init(EntitySessionInitCli),
     /// Append observation JSONL to an evidence session, rejecting bad rows individually
     Ingest(EntitySessionIngestCli),
-    /// Append typed evidence JSONL to an evidence session, rejecting bad rows individually
+    /// Append typed evidence JSONL or import reviewed YAML decisions
     Assert(EntitySessionAssertCli),
     /// Solve session observations and evidence with a declared deterministic rule table
     Solve(EntitySessionSolveCli),
@@ -2044,7 +2044,12 @@ pub struct EntitySessionAssertCli {
     pub session: PathBuf,
 
     /// Evidence JSONL file, or '-' for stdin
-    pub evidence: PathBuf,
+    #[arg(required_unless_present = "adjudications")]
+    pub evidence: Option<PathBuf>,
+
+    /// Import a reviewed canon.session.adjudications.v1 YAML document
+    #[arg(long, conflicts_with_all = ["evidence", "expect_digest", "artifact", "receipt", "column_map", "rows_field"])]
+    pub adjudications: Option<PathBuf>,
 
     /// Require the input bytes to have this BLAKE3 digest
     #[arg(long = "expect-digest")]

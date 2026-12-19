@@ -76,6 +76,12 @@ pub struct SessionRules {
     /// value, not a key conflict. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_shared_names: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_multi_valued_authoritative_keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mint_when_min_lineages: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_surface_patterns: Vec<String>,
     pub max_cluster_surfaces: usize,
     pub incumbent_attach_steps: Vec<String>,
     /// `roles`: role values a domain adds to the engine's own (`sponsor`,
@@ -85,6 +91,15 @@ pub struct SessionRules {
     /// rules without it keep their hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub role_relations: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+struct StandaloneRules {
+    keyed: bool,
+    split: bool,
+    multi_keys: Vec<String>,
+    min_lineages: Option<usize>,
+    exclusions: Vec<String>,
 }
 
 impl SessionRules {
@@ -311,7 +326,7 @@ fn parse_value(path: &Path, value: &Value) -> Result<(SessionRules, String), Ref
         min_distinct_evidence_types,
         min_distinct_lineages,
     )?;
-    let (mint_when_authoritative_key, split_shared_names) = parse_standalone(root, path)?;
+    let standalone = parse_standalone(root, path, &key_rules)?;
     let max_cluster_surfaces = parse_guards(root, path)?;
     let incumbent_attach_steps = parse_incumbent_attach(root, path)?;
     let commit_key_namespaces = parse_commit(root, path, &key_rules)?;
@@ -327,8 +342,11 @@ fn parse_value(path: &Path, value: &Value) -> Result<(SessionRules, String), Ref
         min_distinct_evidence_types,
         min_distinct_lineages,
         required_evidence_types,
-        mint_when_authoritative_key,
-        split_shared_names,
+        mint_when_authoritative_key: standalone.keyed,
+        split_shared_names: standalone.split,
+        allow_multi_valued_authoritative_keys: standalone.multi_keys,
+        mint_when_min_lineages: standalone.min_lineages,
+        exclude_surface_patterns: standalone.exclusions,
         max_cluster_surfaces,
         incumbent_attach_steps,
         role_relations,
@@ -577,9 +595,13 @@ fn parse_alternatives(
     Ok(parsed)
 }
 
-fn parse_standalone(root: &Map<String, Value>, path: &Path) -> Result<(bool, bool), Refusal> {
+fn parse_standalone(
+    root: &Map<String, Value>,
+    path: &Path,
+    key_rules: &BTreeMap<String, KeyRule>,
+) -> Result<StandaloneRules, Refusal> {
     let Some(value) = root.get("standalone") else {
-        return Ok((false, false));
+        return Ok(StandaloneRules::default());
     };
     let object = value.as_object().ok_or_else(|| {
         rules_refusal(
@@ -592,11 +614,17 @@ fn parse_standalone(root: &Map<String, Value>, path: &Path) -> Result<(bool, boo
     })?;
     reject_unknown_keys(
         object,
-        &["mint_when_authoritative_key", "split_shared_names"],
+        &[
+            "mint_when_authoritative_key",
+            "split_shared_names",
+            "allow_multi_valued_authoritative_keys",
+            "mint_when_min_lineages",
+            "exclude_surface_patterns",
+        ],
         path,
         "standalone",
     )?;
-    let mint = optional_bool(
+    let keyed = optional_bool(
         object,
         "mint_when_authoritative_key",
         path,
@@ -610,7 +638,60 @@ fn parse_standalone(root: &Map<String, Value>, path: &Path) -> Result<(bool, boo
         "standalone.split_shared_names",
     )?
     .unwrap_or(false);
-    Ok((mint, split))
+    let declared = key_rules
+        .iter()
+        .filter(|(_, rule)| rule.authoritative && !rule.single_valued)
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    let mut multi_keys = optional_string_list(
+        object,
+        "allow_multi_valued_authoritative_keys",
+        path,
+        "standalone.allow_multi_valued_authoritative_keys",
+        &declared,
+    )?
+    .unwrap_or_default();
+    if !multi_keys.is_empty() && (!keyed || declared.is_empty()) {
+        return Err(rules_refusal(
+            path,
+            "standalone.allow_multi_valued_authoritative_keys",
+            "requires mint_when_authoritative_key and declared multi-valued authoritative namespaces",
+            Some(json!(&multi_keys)),
+            &declared,
+        ));
+    }
+    multi_keys.sort();
+    let min_lineages = optional_positive_usize(
+        object,
+        "mint_when_min_lineages",
+        path,
+        "standalone.mint_when_min_lineages",
+    )?;
+    let mut exclusions = optional_string_list(
+        object,
+        "exclude_surface_patterns",
+        path,
+        "standalone.exclude_surface_patterns",
+        &[],
+    )?
+    .unwrap_or_default();
+    exclusions.sort();
+    regex::RegexSet::new(&exclusions).map_err(|error| {
+        rules_refusal(
+            path,
+            "standalone.exclude_surface_patterns",
+            format!("invalid exclusion pattern: {error}"),
+            Some(json!(&exclusions)),
+            &[],
+        )
+    })?;
+    Ok(StandaloneRules {
+        keyed,
+        split,
+        multi_keys,
+        min_lineages,
+        exclusions,
+    })
 }
 
 fn parse_guards(root: &Map<String, Value>, path: &Path) -> Result<usize, Refusal> {

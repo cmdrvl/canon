@@ -117,6 +117,8 @@ pub struct SessionSolveSummary {
     pub node_count: usize,
     pub accepted_tier_a: usize,
     pub accepted_tier_b: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub accepted_standalone_policy: usize,
     pub review: usize,
     pub contradiction: usize,
     pub standalone: usize,
@@ -149,6 +151,16 @@ pub struct SessionSolveCluster {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_reasons: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+impl SessionSolveCluster {
+    fn is_accepted(&self) -> bool {
+        self.outcome == "accepted" && matches!(self.tier.as_deref(), Some("A" | "B" | "POLICY"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,10 +277,11 @@ impl SessionSolveOutput {
     pub fn render_summary(&self) -> String {
         let summary = &self.artifact.summary;
         format!(
-            "clusters={} tier_a={} tier_b={} review={} review_new={} review_known={} contradiction={} standalone={} resolved_existing={} relations={} suppressed_by_relation={} suppressed_by_cannot_link={} dangling_evidence={} oversized_cluster={} generation={}",
+            "clusters={} tier_a={} tier_b={}{} review={} review_new={} review_known={} contradiction={} standalone={} resolved_existing={} relations={} suppressed_by_relation={} suppressed_by_cannot_link={} dangling_evidence={} oversized_cluster={} generation={}",
             summary.cluster_count,
             summary.accepted_tier_a,
             summary.accepted_tier_b,
+            render_policy_count(summary.accepted_standalone_policy),
             summary.review,
             summary.review_new,
             summary.review_known,
@@ -282,6 +295,14 @@ impl SessionSolveOutput {
             summary.oversized_cluster,
             self.generation_id,
         )
+    }
+}
+
+fn render_policy_count(count: usize) -> String {
+    if count == 0 {
+        String::new()
+    } else {
+        format!(" standalone_policy={count}")
     }
 }
 
@@ -533,6 +554,7 @@ fn compute_solve(
     // before anything can join, mint or be written by it.
     let mut observations = observations;
     let mut observed_ambiguous = BTreeSet::new();
+    let mut observations_with_ambiguous_keys = BTreeSet::new();
     if !ambiguities.is_empty() {
         for observation in &mut observations {
             let entity_type = observation.entity_type.clone();
@@ -541,6 +563,7 @@ fn compute_solve(
                 let ambiguous = ambiguities.contains_key(&key);
                 if ambiguous {
                     observed_ambiguous.insert(key);
+                    observations_with_ambiguous_keys.insert(observation.obs_id.clone());
                 }
                 !ambiguous
             });
@@ -1030,6 +1053,57 @@ fn compute_solve(
     }
     let mut component_by_node = BTreeMap::new();
     let mut discovery_components = Vec::new();
+    let extra_standalone = rules.mint_when_min_lineages.is_some()
+        || !rules.allow_multi_valued_authoritative_keys.is_empty();
+    let excluded = regex::RegexSet::new(&rules.exclude_surface_patterns).map_err(|error| {
+        solve_refusal(
+            "Unable to compile the standalone exclusion patterns",
+            json!({"error": error.to_string(), "writes_performed": false}),
+            "Correct standalone.exclude_surface_patterns in the rules and rerun solve",
+        )
+    })?;
+    let mut disputed_nodes = BTreeSet::new();
+    let mut pending_surfaces = BTreeSet::new();
+    let mut contested_keys = BTreeMap::<(&str, &str, &str), Option<&str>>::new();
+    if extra_standalone {
+        disputed_nodes.extend(same_node_distinct.iter().map(String::as_str));
+        for (_, (left, right)) in &discovery_edges {
+            disputed_nodes.extend([left.as_str(), right.as_str()]);
+        }
+        for (left, right) in registry_cannot_link_pairs.iter().chain(&separated_pairs) {
+            disputed_nodes.extend([left.as_str(), right.as_str()]);
+        }
+        for facts in edge_facts.values() {
+            if tiered_edges.get(&(facts.left.clone(), facts.right.clone())) == Some(&EdgeTier::C)
+                || !facts.relation.is_empty()
+                || facts
+                    .evidence_types
+                    .iter()
+                    .any(|kind| DISTINCT_TYPES.contains(&kind.as_str()))
+            {
+                disputed_nodes.extend([facts.left.as_str(), facts.right.as_str()]);
+            }
+        }
+        pending_surfaces.extend(
+            registry_pending_clusters
+                .iter()
+                .flat_map(|record| record.surfaces.iter().map(String::as_str)),
+        );
+        for observation in observations_by_id.values() {
+            for (namespace, value) in &observation.keys {
+                let owner = observation.node_key.as_str();
+                let key = (
+                    observation.entity_type.as_str(),
+                    namespace.as_str(),
+                    value.as_str(),
+                );
+                let entry = contested_keys.entry(key).or_insert(Some(owner));
+                if *entry != Some(owner) {
+                    *entry = None;
+                }
+            }
+        }
+    }
     for (member_keys, violated, held_by_registry, split) in components {
         let cluster_id = cluster_id(&member_keys);
         let member_nodes = member_keys
@@ -1056,6 +1130,37 @@ fn compute_solve(
             .iter()
             .filter_map(|node| node.incumbent_canonical_id.clone())
             .collect::<BTreeSet<_>>();
+        let eligible_standalone = extra_standalone
+            && member_nodes.len() == 1
+            && !split
+            && incumbent_ids.is_empty()
+            && !disputed_nodes.contains(member_keys[0].as_str())
+            && !pending_surfaces.contains(member_nodes[0].surface.as_str())
+            && !member_nodes[0].surface.starts_with("registry:")
+            && member_nodes[0]
+                .observation_ids
+                .is_disjoint(&observations_with_ambiguous_keys)
+            && !excluded.is_match(&member_nodes[0].surface);
+        let clean_keys = || {
+            let entity_type = node_entity_type(&member_keys[0]);
+            let node = member_nodes[0];
+            node.observed_keys.iter().all(|(namespace, values)| {
+                values.iter().all(|value| {
+                    contested_keys.get(&(entity_type.as_str(), namespace.as_str(), value.as_str()))
+                        == Some(&Some(member_keys[0].as_str()))
+                        && !held_keys.contains_key(&(
+                            entity_type.clone(),
+                            namespace.clone(),
+                            value.clone(),
+                        ))
+                        && !ambiguities.contains_key(&(
+                            entity_type.clone(),
+                            namespace.clone(),
+                            value.clone(),
+                        ))
+                })
+            })
+        };
         let has_registry_endpoint = member_nodes
             .iter()
             .any(|node| node.observation_ids.is_empty());
@@ -1145,14 +1250,46 @@ fn compute_solve(
             } else {
                 ("accepted", Some("B".to_string()), "tier_b".to_string())
             }
-        } else if rules.mint_when_authoritative_key
+        } else if (rules.mint_when_authoritative_key
             && member_nodes.len() == 1
-            && exactly_one_authoritative_value(member_nodes[0], &rules)
+            && exactly_one_authoritative_value(member_nodes[0], &rules))
+            || (eligible_standalone
+                && rules
+                    .allow_multi_valued_authoritative_keys
+                    .iter()
+                    .any(|namespace| {
+                        member_nodes[0]
+                            .observed_keys
+                            .get(namespace)
+                            .is_some_and(|values| !values.is_empty())
+                    })
+                && clean_keys())
         {
             (
                 "accepted",
                 Some("A".to_string()),
                 "single_keyed".to_string(),
+            )
+        } else if eligible_standalone
+            && rules.mint_when_min_lineages.is_some_and(|minimum| {
+                let mut origins = BTreeSet::new();
+                merge_origin_components(
+                    &mut origins,
+                    member_nodes[0]
+                        .observation_ids
+                        .iter()
+                        .filter_map(|id| observations_by_id.get(id))
+                        .flat_map(|observation| observation.origin_components.iter().cloned())
+                        .collect(),
+                );
+                origins.len() >= minimum
+            })
+            && clean_keys()
+        {
+            (
+                "accepted",
+                Some("POLICY".to_string()),
+                "standalone_lineage_policy".to_string(),
             )
         } else if incumbent_ids.len() == 1
             && member_nodes.iter().any(|node| {
@@ -1243,10 +1380,11 @@ fn compute_solve(
                 summary.resolved_existing += 1;
             }
             if !(relation_suppressed && existing_attachment) {
-                if tier.as_deref() == Some("A") {
-                    summary.accepted_tier_a += 1;
-                } else {
-                    summary.accepted_tier_b += 1;
+                match tier.as_deref() {
+                    Some("A") => summary.accepted_tier_a += 1,
+                    Some("B") => summary.accepted_tier_b += 1,
+                    Some("POLICY") => summary.accepted_standalone_policy += 1,
+                    _ => {}
                 }
             }
         } else if outcome == "resolved_existing" {
@@ -2168,8 +2306,22 @@ fn build_registry_memory_write(
     let mut cannot_link = BTreeMap::<(String, String), CannotLinkFact>::new();
     let mut pending = BTreeMap::<String, PendingClusterRecord>::new();
     let mut review_pending = BTreeSet::<String>::new();
-    let mut pending_clear = BTreeSet::new();
+    let mut settled_surfaces = Vec::new();
     let mut closures = Vec::new();
+    let observations_by_id: BTreeMap<_, _> = observation_values
+        .values()
+        .flatten()
+        .rev()
+        .filter_map(|value| Some((value.get("obs_id")?.as_str()?, value)))
+        .collect();
+    let ambiguous = ambiguous_values(artifact, entity_kind);
+    let reviewed_keys = evidence
+        .iter()
+        .any(|record| {
+            record.authority_basis
+                == Some(crate::entity::evidence_ir::EvidenceAuthorityBasis::ReviewedConstraint)
+        })
+        .then(|| ReviewedKeyOwners::new(artifact, observation_values, entity_kind));
 
     for record in evidence {
         if !is_memory_evidence(record) {
@@ -2179,26 +2331,44 @@ fn build_registry_memory_write(
         else {
             continue;
         };
-        if !targets_match_kind(left_id, right_id, observation_values, entity_kind) {
+        if ![left_id, right_id].iter().all(|target| {
+            observations_by_id
+                .get(target.as_str())
+                .and_then(|value| value.get("entity_type"))
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == entity_kind)
+        }) {
             continue;
         }
         // An ambiguous value cannot name either side of a cannot-link. Nor,
         // for a reviewed decision, can a value another cluster also carries:
         // a later session would match that cluster's rows to this side.
-        let ambiguous = ambiguous_values(artifact, entity_kind);
         let reviewed = record.authority_basis
             == Some(crate::entity::evidence_ir::EvidenceAuthorityBasis::ReviewedConstraint);
         let memory_key = |target: &str| {
-            let mut unusable = ambiguous.clone();
-            if reviewed {
-                unusable.extend(values_of_other_clusters(
-                    artifact,
-                    target,
-                    observation_values,
-                    entity_kind,
-                ));
-            }
-            memory_key_for_target(target, observation_values, &unusable)
+            memory_key_for_target(target, observations_by_id.get(target).copied(), |key| {
+                ambiguous.contains(key)
+                    || (reviewed
+                        && reviewed_keys.as_ref().is_some_and(|owners| {
+                            let surface = observations_by_id
+                                .get(target)
+                                .and_then(|value| value.get("surface"))
+                                .and_then(Value::as_str);
+                            owners.has_other_cluster(key, surface)
+                        }))
+            })
+        };
+        let target_surfaces = || {
+            [left_id, right_id]
+                .iter()
+                .filter_map(|target| {
+                    observations_by_id
+                        .get(target.as_str())?
+                        .get("surface")?
+                        .as_str()
+                })
+                .map(str::to_string)
+                .collect::<Vec<_>>()
         };
         let left_key = memory_key(left_id);
         let right_key = memory_key(right_id);
@@ -2211,8 +2381,9 @@ fn build_registry_memory_write(
         let mut shared = Vec::new();
         let mut decided_by = Vec::new();
         if reviewed {
-            let left_values = target_key_values(left_id, observation_values);
-            let right_values = target_key_values(right_id, observation_values);
+            let left_values = target_key_values(observations_by_id.get(left_id.as_str()).copied());
+            let right_values =
+                target_key_values(observations_by_id.get(right_id.as_str()).copied());
             shared = left_values
                 .intersection(&right_values)
                 .filter(|key| ambiguous.contains(*key))
@@ -2240,7 +2411,7 @@ fn build_registry_memory_write(
         if let std::collections::btree_map::Entry::Vacant(slot) =
             cannot_link.entry((left_key.clone(), right_key.clone()))
         {
-            let observations = target_surfaces(left_id, right_id, observation_values)
+            let observations = target_surfaces()
                 .iter()
                 .flat_map(|surface| observation_values.get(surface).into_iter().flatten())
                 .cloned()
@@ -2281,11 +2452,7 @@ fn build_registry_memory_write(
                 manifest: closure.manifest,
             });
         }
-        clear_pending_for_surfaces(
-            &mut pending_clear,
-            registry_path,
-            target_surfaces(left_id, right_id, observation_values),
-        )?;
+        settled_surfaces.push(target_surfaces());
     }
 
     let contradicted_surfaces = artifact
@@ -2339,11 +2506,7 @@ fn build_registry_memory_write(
             continue;
         }
         if contradiction.reason == "registry_cannot_link" || contradiction.reason == "distinct" {
-            clear_pending_for_surfaces(
-                &mut pending_clear,
-                registry_path,
-                contradiction.surfaces.clone(),
-            )?;
+            settled_surfaces.push(contradiction.surfaces.clone());
             continue;
         }
         if !surfaces_match_kind(
@@ -2370,14 +2533,8 @@ fn build_registry_memory_write(
     }
 
     for cluster in &artifact.clusters {
-        let accepted =
-            cluster.outcome == "accepted" && matches!(cluster.tier.as_deref(), Some("A" | "B"));
-        if accepted || cluster.outcome == "resolved_existing" {
-            clear_pending_for_surfaces(
-                &mut pending_clear,
-                registry_path,
-                cluster.surfaces.clone(),
-            )?;
+        if cluster.is_accepted() || cluster.outcome == "resolved_existing" {
+            settled_surfaces.push(cluster.surfaces.clone());
         }
     }
     // A pair a review split is decided: no parked question outlives it.
@@ -2386,48 +2543,22 @@ fn build_registry_memory_write(
         .iter()
         .filter(|ambiguous| ambiguous.entity_type == entity_kind)
     {
-        clear_pending_for_surfaces(
-            &mut pending_clear,
-            registry_path,
-            ambiguous.surfaces.clone(),
-        )?;
+        settled_surfaces.push(ambiguous.surfaces.clone());
     }
     for relation in &artifact.relations {
-        clear_pending_for_surfaces(
-            &mut pending_clear,
-            registry_path,
-            vec![
-                relation.left_surface.clone(),
-                relation.right_surface.clone(),
-            ],
-        )?;
+        settled_surfaces.push(vec![
+            relation.left_surface.clone(),
+            relation.right_surface.clone(),
+        ]);
     }
+    let pending_clear = pending_ids_to_clear(registry_path, &settled_surfaces)?;
 
     Ok(SessionRegistryMemoryWrite {
         cannot_link: cannot_link.into_values().collect(),
         pending: pending.into_values().collect(),
-        pending_clear: pending_clear.into_iter().collect(),
+        pending_clear,
         review_pending: review_pending.into_iter().collect(),
         closures,
-    })
-}
-
-fn targets_match_kind(
-    left: &str,
-    right: &str,
-    observation_values: &BTreeMap<String, Vec<Value>>,
-    entity_kind: &str,
-) -> bool {
-    [left, right].iter().all(|target| {
-        observation_values
-            .values()
-            .flatten()
-            .find_map(|value| {
-                (value.get("obs_id").and_then(Value::as_str) == Some(*target))
-                    .then(|| value.get("entity_type").and_then(Value::as_str))
-                    .flatten()
-            })
-            .is_none_or(|kind| kind == entity_kind)
     })
 }
 
@@ -2447,22 +2578,18 @@ fn surfaces_match_kind<'a>(
 
 fn memory_key_for_target(
     target: &str,
-    observation_values: &BTreeMap<String, Vec<Value>>,
-    ambiguous: &BTreeSet<String>,
+    observation: Option<&Value>,
+    unusable: impl Fn(&str) -> bool,
 ) -> String {
     if target.starts_with("registry:") {
         return target.to_string();
     }
-    let Some(value) = observation_values
-        .values()
-        .flatten()
-        .find(|value| value.get("obs_id").and_then(Value::as_str) == Some(target))
-    else {
+    let Some(value) = observation else {
         return target.to_string();
     };
-    target_key_values(target, observation_values)
+    target_key_values(observation)
         .into_iter()
-        .find(|key| !ambiguous.contains(key))
+        .find(|key| !unusable(key))
         .unwrap_or_else(|| {
             format!(
                 "surface:{}",
@@ -2475,14 +2602,8 @@ fn memory_key_for_target(
 }
 
 /// `namespace:value` of every key an observation carries.
-fn target_key_values(
-    target: &str,
-    observation_values: &BTreeMap<String, Vec<Value>>,
-) -> BTreeSet<String> {
-    observation_values
-        .values()
-        .flatten()
-        .find(|value| value.get("obs_id").and_then(Value::as_str) == Some(target))
+fn target_key_values(observation: Option<&Value>) -> BTreeSet<String> {
+    observation
         .and_then(|value| value.get("keys"))
         .and_then(Value::as_object)
         .into_iter()
@@ -2496,42 +2617,61 @@ fn target_key_values(
         .collect()
 }
 
-/// `namespace:value` of every key carried by rows outside the target's own
-/// cluster.
-fn values_of_other_clusters(
-    artifact: &SessionSolveArtifact,
-    target: &str,
-    observation_values: &BTreeMap<String, Vec<Value>>,
-    entity_kind: &str,
-) -> BTreeSet<String> {
-    let Some(surface) = observation_values.iter().find_map(|(surface, values)| {
-        values
-            .iter()
-            .any(|value| value.get("obs_id").and_then(Value::as_str) == Some(target))
-            .then_some(surface)
-    }) else {
-        return BTreeSet::new();
-    };
-    let mut own = artifact
-        .clusters
-        .iter()
-        .filter(|cluster| cluster.surfaces.contains(surface))
-        .flat_map(|cluster| cluster.surfaces.iter())
-        .collect::<BTreeSet<_>>();
-    own.insert(surface);
-    observation_values
-        .iter()
-        .filter(|(other, _)| !own.contains(other))
-        .flat_map(|(_, values)| values)
-        .filter(|value| {
-            value
-                .get("entity_type")
-                .and_then(Value::as_str)
-                .is_none_or(|kind| kind == entity_kind)
+struct ReviewedKeyOwners<'a> {
+    clusters_by_surface: BTreeMap<&'a str, BTreeSet<usize>>,
+    surfaces_by_key: BTreeMap<String, BTreeSet<&'a str>>,
+}
+
+impl<'a> ReviewedKeyOwners<'a> {
+    fn new(
+        artifact: &'a SessionSolveArtifact,
+        observation_values: &'a BTreeMap<String, Vec<Value>>,
+        entity_kind: &str,
+    ) -> Self {
+        let mut clusters_by_surface = BTreeMap::<_, BTreeSet<_>>::new();
+        for (index, cluster) in artifact.clusters.iter().enumerate() {
+            for surface in &cluster.surfaces {
+                clusters_by_surface
+                    .entry(surface.as_str())
+                    .or_default()
+                    .insert(index);
+            }
+        }
+        let mut surfaces_by_key = BTreeMap::<_, BTreeSet<_>>::new();
+        for (surface, observations) in observation_values {
+            for observation in observations.iter().filter(|value| {
+                value
+                    .get("entity_type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|kind| kind == entity_kind)
+            }) {
+                for key in target_key_values(Some(observation)) {
+                    surfaces_by_key
+                        .entry(key)
+                        .or_default()
+                        .insert(surface.as_str());
+                }
+            }
+        }
+        Self {
+            clusters_by_surface,
+            surfaces_by_key,
+        }
+    }
+
+    fn has_other_cluster(&self, key: &str, surface: Option<&str>) -> bool {
+        let Some(surface) = surface else { return false };
+        self.surfaces_by_key.get(key).is_some_and(|owners| {
+            owners.iter().any(|owner| {
+                *owner != surface
+                    && !self
+                        .clusters_by_surface
+                        .get(surface)
+                        .zip(self.clusters_by_surface.get(owner))
+                        .is_some_and(|(left, right)| !left.is_disjoint(right))
+            })
         })
-        .filter_map(|value| value.get("obs_id").and_then(Value::as_str))
-        .flat_map(|obs_id| target_key_values(obs_id, observation_values))
-        .collect()
+    }
 }
 
 /// `namespace:value` of the values ambiguous for one entity kind.
@@ -2550,37 +2690,13 @@ fn merge_sorted(into: &mut Vec<String>, more: &[String]) {
     into.dedup();
 }
 
-fn target_surfaces(
-    left: &str,
-    right: &str,
-    observation_values: &BTreeMap<String, Vec<Value>>,
-) -> Vec<String> {
-    [left, right]
-        .iter()
-        .filter_map(|target| {
-            observation_values.values().flatten().find_map(|value| {
-                (value.get("obs_id").and_then(Value::as_str) == Some(*target))
-                    .then(|| value.get("surface").and_then(Value::as_str))
-                    .flatten()
-                    .map(str::to_string)
-            })
-        })
-        .collect()
-}
-
 fn observation_ids_for_surfaces(
     surfaces: &[String],
     observation_values: &BTreeMap<String, Vec<Value>>,
 ) -> Vec<String> {
-    let mut ids = observation_values
-        .values()
-        .flatten()
-        .filter(|value| {
-            value
-                .get("surface")
-                .and_then(Value::as_str)
-                .is_some_and(|surface| surfaces.iter().any(|candidate| candidate == surface))
-        })
+    let mut ids = surfaces
+        .iter()
+        .flat_map(|surface| observation_values.get(surface).into_iter().flatten())
         .filter_map(|value| {
             value
                 .get("obs_id")
@@ -2597,15 +2713,9 @@ fn anchors_for_surfaces(
     surfaces: &[String],
     observation_values: &BTreeMap<String, Vec<Value>>,
 ) -> Vec<AnchorValue> {
-    let mut anchors = observation_values
-        .values()
-        .flatten()
-        .filter(|value| {
-            value
-                .get("surface")
-                .and_then(Value::as_str)
-                .is_some_and(|surface| surfaces.iter().any(|candidate| candidate == surface))
-        })
+    let mut anchors = surfaces
+        .iter()
+        .flat_map(|surface| observation_values.get(surface).into_iter().flatten())
         .flat_map(|value| {
             value
                 .get("keys")
@@ -2645,13 +2755,12 @@ fn generated_pending_id_for_many(surfaces: &[String]) -> String {
     format!("OE-{}", &digest[..12])
 }
 
-fn clear_pending_for_surfaces(
-    pending_clear: &mut BTreeSet<String>,
+fn pending_ids_to_clear(
     registry_path: &Path,
-    surfaces: Vec<String>,
-) -> Result<(), Refusal> {
-    if surfaces.is_empty() {
-        return Ok(());
+    settled_surfaces: &[Vec<String>],
+) -> Result<Vec<String>, Refusal> {
+    if settled_surfaces.iter().all(Vec::is_empty) {
+        return Ok(Vec::new());
     }
     let memory = crate::entity::runtime::incumbent::load_incumbent_memory(registry_path).map_err(
         |error| {
@@ -2665,18 +2774,27 @@ fn clear_pending_for_surfaces(
             )
         },
     )?;
-    let surfaces = surfaces.into_iter().collect::<BTreeSet<_>>();
-    for record in memory.pending_clusters {
-        let overlap = record
-            .surfaces
-            .iter()
-            .filter(|surface| surfaces.contains(*surface))
-            .count();
-        if overlap >= 2 || (overlap == 1 && record.surfaces.len() == 1) {
-            pending_clear.insert(record.escrow_id);
+    let mut postings = BTreeMap::<&str, Vec<usize>>::new();
+    for (index, record) in memory.pending_clusters.iter().enumerate() {
+        for surface in &record.surfaces {
+            postings.entry(surface).or_default().push(index);
         }
     }
-    Ok(())
+    let mut pending_clear = BTreeSet::new();
+    for surfaces in settled_surfaces {
+        let mut overlap = BTreeMap::<usize, usize>::new();
+        for surface in surfaces.iter().collect::<BTreeSet<_>>() {
+            for &index in postings.get(surface.as_str()).into_iter().flatten() {
+                let count = overlap.entry(index).or_default();
+                *count += 1;
+                let record = &memory.pending_clusters[index];
+                if *count == 2 || record.surfaces.len() == 1 {
+                    pending_clear.insert(record.escrow_id.clone());
+                }
+            }
+        }
+    }
+    Ok(pending_clear.into_iter().collect())
 }
 
 fn build_commit_plan(
@@ -2706,9 +2824,7 @@ fn build_commit_plan(
         {
             continue;
         }
-        let accepted =
-            cluster.outcome == "accepted" && matches!(cluster.tier.as_deref(), Some("A" | "B"));
-        if !accepted {
+        if !cluster.is_accepted() {
             let cluster_id = cluster.cluster_id.clone();
             for reason in commit_skip_reasons(&cluster) {
                 skipped.push(SessionCommitSkipped {
@@ -2750,6 +2866,7 @@ fn build_commit_plan(
             .authoritative_keys
             .iter()
             .chain(artifact.commit_key_namespaces.iter())
+            .filter(|_| tier != "POLICY")
             .map(|namespace| canonical_key_namespace(namespace))
             .collect::<BTreeSet<_>>();
         for namespace in key_namespaces {
@@ -2924,8 +3041,7 @@ fn build_commit_plan(
     {
         let Some(cluster) = artifact.clusters.iter().find(|cluster| {
             cluster.surfaces.contains(&scoped.unit_surface)
-                && ((cluster.outcome == "accepted"
-                    && matches!(cluster.tier.as_deref(), Some("A" | "B")))
+                && ((cluster.is_accepted() && cluster.tier.as_deref() != Some("POLICY"))
                     || (cluster.outcome == "resolved_existing"
                         && cluster.incumbent_canonical_id.is_some()))
         }) else {
@@ -3131,8 +3247,7 @@ fn commit_relation_endpoint(
                 // The same surface may be a cluster at two kinds.
                 && cluster_entity_kind(cluster, context.observation_values)
                     .is_none_or(|kind| kind == *entity_type)
-                && ((cluster.outcome == "accepted"
-                    && matches!(cluster.tier.as_deref(), Some("A" | "B")))
+                && (cluster.is_accepted()
                     || (cluster.outcome == "resolved_existing"
                         && cluster.incumbent_canonical_id.is_some()))
         })
@@ -5545,6 +5660,9 @@ mod tests {
             required_evidence_types: Vec::new(),
             mint_when_authoritative_key: true,
             split_shared_names: false,
+            allow_multi_valued_authoritative_keys: Vec::new(),
+            mint_when_min_lineages: None,
+            exclude_surface_patterns: Vec::new(),
             max_cluster_surfaces: 50,
             incumbent_attach_steps: Vec::new(),
         }
@@ -5698,45 +5816,31 @@ mod tests {
 
     #[test]
     fn registry_memory_key_forms_are_canonical_and_distinct() {
-        let observations = BTreeMap::from([
-            (
-                "Alpha Holdings".to_string(),
-                vec![json!({
-                    "obs_id": "alpha-1",
-                    "surface": "Alpha Holdings",
-                    "keys": {"cik": "0000000222"}
-                })],
-            ),
-            (
-                "Beta Holdings".to_string(),
-                vec![json!({
-                    "obs_id": "beta-1",
-                    "surface": "Beta Holdings",
-                    "keys": {}
-                })],
-            ),
-        ]);
-
-        let none = BTreeSet::new();
+        let alpha = json!({
+            "obs_id": "alpha-1",
+            "surface": "Alpha Holdings",
+            "keys": {"cik": "0000000222"}
+        });
+        let beta = json!({
+            "obs_id": "beta-1",
+            "surface": "Beta Holdings",
+            "keys": {}
+        });
         assert_eq!(
-            memory_key_for_target("alpha-1", &observations, &none),
+            memory_key_for_target("alpha-1", Some(&alpha), |_| false),
             "cik:222"
         );
         assert_eq!(
-            memory_key_for_target("beta-1", &observations, &none),
+            memory_key_for_target("beta-1", Some(&beta), |_| false),
             "surface:Beta Holdings"
         );
         assert_eq!(
-            memory_key_for_target("registry:ORG-001", &observations, &none),
+            memory_key_for_target("registry:ORG-001", None, |_| false),
             "registry:ORG-001"
         );
         // An ambiguous value never names a side.
         assert_eq!(
-            memory_key_for_target(
-                "alpha-1",
-                &observations,
-                &BTreeSet::from(["cik:222".to_string()])
-            ),
+            memory_key_for_target("alpha-1", Some(&alpha), |key| key == "cik:222"),
             "surface:Alpha Holdings"
         );
     }

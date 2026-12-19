@@ -648,25 +648,6 @@ pub(crate) struct RegistryTypedWriteOutput {
     pub warnings: Vec<String>,
 }
 
-/// Every id and alias input already in the registry, plus ids minted earlier
-/// in this batch: an agent id may not collide with any of them.
-fn taken_ids(
-    mapping_files: &[super::MappingFile],
-    minted: &[RegistryTypedMinted],
-) -> BTreeSet<String> {
-    let mut taken = BTreeSet::new();
-    for file in mapping_files {
-        for entry in &file.entries {
-            taken.insert(entry.canonical_id.to_ascii_lowercase());
-            taken.insert(entry.input.to_ascii_lowercase());
-        }
-    }
-    for entry in minted {
-        taken.insert(entry.canonical_id.to_ascii_lowercase());
-    }
-    taken
-}
-
 pub(crate) fn commit_typed_entries(
     request: RegistryTypedWriteRequest,
 ) -> Result<RegistryTypedWriteOutput, Refusal> {
@@ -770,7 +751,35 @@ pub(crate) fn commit_typed_entries(
     let mut parsed_by_group = BTreeMap::<String, Vec<RegistryAliasWriteEntry>>::new();
     let mut skipped = Vec::new();
     let mut minted = Vec::new();
-    for (group_index, group_key) in group_order.iter().enumerate() {
+    let mut numbered_offset = 0_u128;
+    let mut existing_types = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut entries_by_input = BTreeMap::<&str, Vec<_>>::new();
+    let mut ids_with_agent_alias = BTreeSet::new();
+    let mut taken_ids = request.agent_ids.as_ref().map(|_| BTreeSet::new());
+    for file in &mapping_files {
+        for entry in &file.entries {
+            existing_types
+                .entry(&entry.canonical_id)
+                .or_default()
+                .insert(&entry.canonical_type);
+            entries_by_input
+                .entry(&entry.input)
+                .or_default()
+                .push((file, entry));
+            if let Some(ids) = &mut taken_ids {
+                ids.insert(entry.canonical_id.to_ascii_lowercase());
+                ids.insert(entry.input.to_ascii_lowercase());
+            }
+            if let Some(agent_ids) = request.agent_ids.as_ref().filter(|ids| !ids.canonical)
+                && super::agent_id::parse_agent_id(&entry.input, &[agent_ids.kind_prefix.as_str()])
+                    .is_ok()
+            {
+                ids_with_agent_alias.insert(entry.canonical_id.as_str());
+            }
+        }
+    }
+    let no_existing_types = BTreeSet::new();
+    for group_key in &group_order {
         let entries = groups.get(group_key).ok_or_else(|| {
             add_entry::bad_registry_refusal(
                 &request.registry,
@@ -809,11 +818,14 @@ pub(crate) fn commit_typed_entries(
                 .clone()
                 .or_else(|| group_key.strip_prefix("new:").map(str::to_string))
                 .unwrap_or_else(|| group_key.clone());
-            let taken_ids = taken_ids(&mapping_files, &minted);
             let (agent_id, _) = super::agent_id::mint_agent_id(
                 &agent_ids.kind_prefix,
                 &format!("{}|{founding}", registry_json.id),
-                &|candidate| taken_ids.contains(candidate),
+                &|candidate| {
+                    taken_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(candidate))
+                },
             )
             .map_err(|error| {
                 add_entry::bad_registry_refusal(
@@ -834,12 +846,7 @@ pub(crate) fn commit_typed_entries(
                         "Repair the registry ID scheme, then rerun the typed commit",
                     )
                 })?
-                .checked_add(
-                    group_order[..group_index]
-                        .iter()
-                        .filter(|key| key.starts_with("new:"))
-                        .count() as u128,
-                )
+                .checked_add(numbered_offset)
                 .ok_or_else(|| {
                     add_entry::bad_registry_refusal(
                         &request.registry,
@@ -848,6 +855,7 @@ pub(crate) fn commit_typed_entries(
                         "Choose a different registry prefix",
                     )
                 })?;
+            numbered_offset += 1;
             let scheme_ref = scheme.as_ref().ok_or_else(|| {
                 add_entry::bad_registry_refusal(
                     &request.registry,
@@ -863,13 +871,8 @@ pub(crate) fn commit_typed_entries(
                 width = scheme_ref.zero_pad
             )
         };
-        if first.canonical_id.is_some()
-            && !mapping_files.iter().any(|file| {
-                file.entries
-                    .iter()
-                    .any(|entry| entry.canonical_id == canonical_id)
-            })
-        {
+        let held_types = existing_types.get(canonical_id.as_str());
+        if first.canonical_id.is_some() && held_types.is_none() {
             return Err(add_entry::parse_refusal(
                 &request.registry,
                 "Typed registry entry names an unknown existing canonical_id",
@@ -889,11 +892,11 @@ pub(crate) fn commit_typed_entries(
                 registry_json.default_id_scheme.as_ref(),
             )?;
         }
-        let canonical_type = add_entry::resolve_canonical_type(
+        let canonical_type = add_entry::resolve_canonical_type_from_types(
             &request.registry,
             &canonical_id,
             Some(first.canonical_type.as_str()),
-            &mapping_files,
+            held_types.unwrap_or(&no_existing_types),
         )?;
         let mut aliases = Vec::new();
         for entry in entries {
@@ -933,10 +936,11 @@ pub(crate) fn commit_typed_entries(
                 false,
                 "Use a non-empty alias rule_id",
             )?;
-            if let Some(existing) = mapping_files
-                .iter()
-                .flat_map(|file| file.entries.iter())
-                .find(|existing| existing.input == input && existing.scope == entry.scope)
+            if let Some((file, existing)) = entries_by_input
+                .get(input.as_str())
+                .into_iter()
+                .flatten()
+                .find(|(_, existing)| existing.scope == entry.scope)
             {
                 if !entry.skip_if_existing {
                     add_entry::ensure_input_is_new_in_scope(
@@ -948,10 +952,7 @@ pub(crate) fn commit_typed_entries(
                 }
                 let collides = existing.canonical_id != canonical_id;
                 let detail = collides.then(|| {
-                    let held_in = mapping_files
-                        .iter()
-                        .find(|file| file.entries.iter().any(|entry| std::ptr::eq(entry, existing)))
-                        .and_then(|file| file.path.file_name())
+                    let held_in = file.path.file_name()
                         .and_then(|name| name.to_str())
                         .unwrap_or("<mapping file>");
                     format!(
@@ -1035,23 +1036,16 @@ pub(crate) fn commit_typed_entries(
                     .or_else(|| group_key.strip_prefix("new:").map(str::to_string))
                     .unwrap_or_else(|| group_key.clone())
             };
-            let already_aliased = mapping_files
-                .iter()
-                .flat_map(|file| file.entries.iter())
-                .any(|existing| {
-                    existing.canonical_id == canonical_id
-                        && super::agent_id::parse_agent_id(
-                            &existing.input,
-                            &[agent_ids.kind_prefix.as_str()],
-                        )
-                        .is_ok()
-                });
+            let already_aliased = ids_with_agent_alias.contains(canonical_id.as_str());
             if !already_aliased {
-                let taken_ids = taken_ids(&mapping_files, &minted);
                 let (agent_id, _) = super::agent_id::mint_agent_id(
                     &agent_ids.kind_prefix,
                     &format!("{}|{founding}", registry_json.id),
-                    &|candidate| taken_ids.contains(candidate),
+                    &|candidate| {
+                        taken_ids
+                            .as_ref()
+                            .is_some_and(|ids| ids.contains(candidate))
+                    },
                 )
                 .map_err(|error| {
                     add_entry::bad_registry_refusal(
@@ -1081,6 +1075,9 @@ pub(crate) fn commit_typed_entries(
                     });
                 }
             }
+        }
+        if let Some(ids) = &mut taken_ids {
+            ids.insert(canonical_id.to_ascii_lowercase());
         }
         parsed_by_group.insert(group_key.clone(), aliases);
         minted.push(RegistryTypedMinted {

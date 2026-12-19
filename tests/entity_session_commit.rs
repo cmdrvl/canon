@@ -91,6 +91,439 @@ fn evidence(left: &str, right: &str) -> String {
 }
 
 #[test]
+fn standalone_rules_publish_clean_records_and_replay_without_reminting() {
+    let temp = TempDir::new().unwrap();
+    let (registry, session) = init(&temp);
+    let session = session.to_str().unwrap();
+    let registry = registry.to_str().unwrap();
+    let row = |id, name, origin, key: Option<&str>| {
+        json!({"obs_id": id, "surface": name, "entity_type": "organisation",
+            "keys": key.map_or_else(|| json!({}), |value| json!({"reference": value})),
+            "source": {"channel": "file", "id": id, "ancestry": {
+                "status": "known", "origin_source_ids": [origin]}}})
+        .to_string()
+    };
+    let observations = write_fixture(
+        &temp,
+        "observations.jsonl",
+        &[
+            row("key-a", "Keyed Firm", "same-source", Some("R-1")),
+            row("key-b", "Keyed Firm", "same-source", Some("R-2")),
+            row("multi-a", "Clean Firm", "origin-a", None),
+            row("multi-b", "Clean Firm", "origin-b", None),
+            row("copy-a", "Copied Firm", "copied", None),
+            row("copy-b", "Copied Firm", "copied", None),
+            row("cash-a", "Idle Cash Fund", "origin-a", None),
+            row("cash-b", "Idle Cash Fund", "origin-b", None),
+            row("review-a", "Disputed Firm", "origin-a", None),
+            row("review-b", "Disputed Firm", "origin-b", None),
+            row("other", "Other Firm", "origin-b", None),
+        ],
+    );
+    let rules = write_fixture(
+        &temp,
+        "rules.yaml",
+        &[RULES
+            .replace(
+                "  authoritative: [cik, lei]",
+                "  reference: {authoritative: true, single_valued: false}",
+            )
+            .replace(
+                "  mint_when_authoritative_key: true",
+                concat!(
+                    "  mint_when_authoritative_key: true\n",
+                    "  allow_multi_valued_authoritative_keys: [reference]\n",
+                    "  mint_when_min_lineages: 2\n",
+                    "  exclude_surface_patterns: ['(?i)cash fund$']",
+                ),
+            )],
+    );
+    let rules = rules.to_str().unwrap();
+    let asserted = write_fixture(&temp, "review.jsonl", &[evidence("review-a", "other")]);
+    canon()
+        .args(["session", "ingest", session, observations.to_str().unwrap()])
+        .assert()
+        .success();
+    canon()
+        .args(["session", "assert", session, asserted.to_str().unwrap()])
+        .assert()
+        .success();
+    let solved = stdout_json(
+        &canon()
+            .args(["session", "solve", session, "--rules", rules])
+            .assert()
+            .success(),
+    );
+    assert_eq!(solved["summary"]["accepted_standalone_policy"], 1);
+    assert_eq!(solved["summary"]["accepted_tier_a"], 1);
+    assert_eq!(solved["summary"]["review"], 1);
+    let commit = || {
+        stdout_json(
+            &canon()
+                .args(["session", "commit", session, "--bump", "patch"])
+                .assert()
+                .success(),
+        )
+    };
+    let first = commit();
+    assert_eq!(first["minted"].as_array().unwrap().len(), 2);
+    assert_eq!(commit()["outcome"], "already_committed");
+    canon()
+        .args(["registry", "lint", registry])
+        .assert()
+        .success();
+    let tape = write_fixture(
+        &temp,
+        "names.csv",
+        &[
+            "name\nKeyed Firm\nR-1\nR-2\nClean Firm\nCopied Firm\nDisputed Firm\nIdle Cash Fund"
+                .into(),
+        ],
+    );
+    let result = stdout_json(
+        &canon()
+            .args([
+                tape.to_str().unwrap(),
+                "--column",
+                "name",
+                "--registry",
+                registry,
+                "--explicit",
+                "--plain-json-values",
+                "--no-witness",
+            ])
+            .assert()
+            .code(1),
+    );
+    assert_eq!(
+        result["summary"],
+        json!({"total":7,"resolved":4,"unresolved":3})
+    );
+    let mappings = result["mappings"].as_array().unwrap();
+    let id = |input| {
+        mappings
+            .iter()
+            .find(|mapping| mapping["input"] == input)
+            .unwrap()["canonical_id"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(id("Keyed Firm"), id("R-1"));
+    assert_eq!(id("Keyed Firm"), id("R-2"));
+    assert_ne!(id("Keyed Firm"), id("Clean Firm"));
+    let single = write_fixture(
+        &temp,
+        "single.yaml",
+        &[fs::read_to_string(rules)
+            .unwrap()
+            .replace("min_lineages: 2", "min_lineages: 1")],
+    );
+    let solved = stdout_json(
+        &canon()
+            .args([
+                "session",
+                "solve",
+                session,
+                "--rules",
+                single.to_str().unwrap(),
+            ])
+            .assert()
+            .success(),
+    );
+    assert_eq!(solved["summary"]["accepted_standalone_policy"], 1);
+    let policy_cluster = solved["clusters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cluster| cluster["tier"] == "POLICY")
+        .unwrap();
+    assert_eq!(policy_cluster["surfaces"], json!(["Copied Firm"]));
+    assert_eq!(commit()["minted"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn adjudications_import_preserves_alias_and_relation_semantics() {
+    let temp = TempDir::new().unwrap();
+    let (registry, session) = init(&temp);
+    let session = session.to_str().unwrap();
+    let registry = registry.to_str().unwrap();
+    let rows = write_fixture(
+        &temp,
+        "observations.jsonl",
+        &[
+            observation("left", "source-a", "Cedar Company", Some("700"), None),
+            observation("alias", "source-b", "Cedar Co", None, None),
+            observation("affiliate", "source-c", "Pine LLC", Some("701"), None),
+        ],
+    );
+    canon()
+        .args(["session", "ingest", session, rows.to_str().unwrap()])
+        .assert()
+        .success();
+    let yaml = r#"schema_version: canon.session.adjudications.v1
+asserted_by: human:reviewer
+decisions:
+  - id: cedar
+    type: asserted_alias
+    left: {surface: Cedar Company}
+    right: {observation_id: alias}
+    rationale: The appearance names the same legal party.
+    citations: ['source-a:row-12']
+  - id: affiliate
+    type: related
+    relation: affiliate_of
+    left: {observation_id: left}
+    right: {surface: Pine LLC, entity_type: organisation}
+    rationale: The filing records an affiliate.
+    citations: ['source-c:row-25']
+"#;
+    let bad = write_fixture(
+        &temp,
+        "bad.yaml",
+        &[yaml.replace("surface: Pine LLC", "surface: Missing")],
+    );
+    let good = write_fixture(&temp, "review.yaml", &[yaml.into()]);
+    canon()
+        .args([
+            "session",
+            "assert",
+            session,
+            "--adjudications",
+            bad.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+    let import = || {
+        stdout_json(
+            &canon()
+                .args([
+                    "session",
+                    "assert",
+                    session,
+                    "--adjudications",
+                    good.to_str().unwrap(),
+                ])
+                .assert()
+                .success(),
+        )
+    };
+    assert_eq!(import()["accepted"], 2);
+    assert_eq!(import()["already_present"], 2);
+    let rules = write_fixture(&temp, "rules.yaml", &[RULES.into()]);
+    canon()
+        .args([
+            "session",
+            "solve",
+            session,
+            "--rules",
+            rules.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let commit = stdout_json(
+        &canon()
+            .args(["session", "commit", session, "--bump", "patch"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(commit["minted"].as_array().unwrap().len(), 2);
+    assert_eq!(commit["relations_written"], 1);
+    let aliases: Vec<Value> =
+        serde_json::from_slice(&fs::read(PathBuf::from(registry).join("aliases.json")).unwrap())
+            .unwrap();
+    let id = |input| {
+        aliases
+            .iter()
+            .find(|alias| alias["input"] == input)
+            .unwrap()["canonical_id"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(id("Cedar Company"), id("Cedar Co"));
+    assert_ne!(id("Cedar Co"), id("Pine LLC"));
+    let conflicting = write_fixture(
+        &temp,
+        "conflicting.yaml",
+        &[yaml.replace(
+            "right: {observation_id: alias}",
+            "right: {observation_id: affiliate}",
+        )],
+    );
+    canon()
+        .args([
+            "session",
+            "assert",
+            session,
+            "--adjudications",
+            conflicting.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let solve = stdout_json(
+        &canon()
+            .args([
+                "session",
+                "solve",
+                session,
+                "--rules",
+                rules.to_str().unwrap(),
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        solve["contradictions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                let surfaces = row["surfaces"].as_array().unwrap();
+                surfaces.contains(&json!("Cedar Company")) && surfaces.contains(&json!("Pine LLC"))
+            }),
+        "{solve}"
+    );
+    let commit = stdout_json(
+        &canon()
+            .args(["session", "commit", session, "--bump", "patch"])
+            .assert()
+            .code(1),
+    );
+    assert_eq!(commit["outcome"], "nothing_to_commit");
+    assert!(commit["minted"].as_array().unwrap().is_empty());
+    assert!(commit["attached"].as_array().unwrap().is_empty());
+    assert_eq!(commit["registries"][0]["changed_files"], json!([]));
+}
+
+#[cfg(feature = "scale")]
+#[test]
+fn seeded_commit_replays_fifty_thousand_observations() {
+    use std::{
+        io::{BufWriter, Write},
+        time::Instant,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let (registry, session) = init(&temp);
+    let registry = registry.to_str().unwrap();
+    let session = session.to_str().unwrap();
+    let meta_path = PathBuf::from(registry).join("registry.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["entry_count"] = json!(30_000);
+    fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let aliases = (1..=30_000).map(|id| json!({"input": format!("Existing {id}"),
+        "canonical_id": format!("ORG-{id:03}"), "canonical_type": "organisation", "rule_id": "FIXTURE"}))
+        .collect::<Vec<_>>();
+    fs::write(
+        PathBuf::from(registry).join("aliases.json"),
+        serde_json::to_vec(&aliases).unwrap(),
+    )
+    .unwrap();
+    let data = temp.path().join("observations.jsonl");
+    let mut rows = BufWriter::new(fs::File::create(&data).unwrap());
+    for index in 0..50_000 {
+        let subject = index % 25_000;
+        let name = format!("New subject {subject}");
+        let cik = (subject >= 15_000).then(|| (7_000_000 + subject).to_string());
+        writeln!(
+            rows,
+            "{}",
+            observation(
+                &format!("row-{index}"),
+                &format!("source-{}", index % 100),
+                &name,
+                cik.as_deref(),
+                None
+            )
+        )
+        .unwrap();
+    }
+    rows.flush().unwrap();
+    canon()
+        .args(["session", "ingest", session, data.to_str().unwrap()])
+        .assert()
+        .success();
+    let data = temp.path().join("evidence.jsonl");
+    let mut rows = BufWriter::new(fs::File::create(&data).unwrap());
+    for index in 0..80_000 {
+        let left = index % 10_000;
+        let right = 10_000 + index / 10_000 * 500 + left % 500;
+        let kind = if index < 20_000 {
+            "distinct"
+        } else {
+            "attribute_agreement"
+        };
+        writeln!(rows, "{}", json!({"type":kind,"left":format!("row-{left}"),"right":format!("row-{right}"),
+            "basis":{"rule":"fixture comparison","left_value":"l","right_value":"r","steps":["compare"], "authority":"authoritative_incompatibility"},
+            "source":{"channel":"file","id":format!("evidence-{index}"),"lineage":format!("source-{}", left % 100)},
+            "asserted_by":"script:scale-fixture"})).unwrap();
+    }
+    rows.flush().unwrap();
+    let asserted = stdout_json(
+        &canon()
+            .args(["session", "assert", session, data.to_str().unwrap()])
+            .assert()
+            .success(),
+    );
+    assert_eq!(asserted["accepted"], 80_000);
+    let rules = write_fixture(&temp, "rules.yaml", &[RULES.into()]);
+    canon()
+        .args([
+            "session",
+            "solve",
+            session,
+            "--rules",
+            rules.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let start = Instant::now();
+    let commit = || {
+        stdout_json(
+            &canon()
+                .args(["session", "commit", session, "--bump", "patch"])
+                .assert()
+                .success(),
+        )
+    };
+    let first = commit();
+    eprintln!(
+        "50,000 observations, 80,000 assertions, 30,000 incumbent aliases: commit {:?}",
+        start.elapsed()
+    );
+    assert_eq!(first["minted"].as_array().unwrap().len(), 10_000);
+    assert_eq!(first["cannot_link_written"], 20_000);
+    let replay = commit();
+    assert_eq!(replay["outcome"], "already_committed");
+    assert_eq!(first["closure_set_hash"], replay["closure_set_hash"]);
+    canon()
+        .args(["registry", "lint", registry])
+        .assert()
+        .success();
+    let tape = write_fixture(
+        &temp,
+        "names.csv",
+        &["name\nNew subject 15000\nExisting 1\nNew subject 0".into()],
+    );
+    let result = stdout_json(
+        &canon()
+            .args([
+                tape.to_str().unwrap(),
+                "--column",
+                "name",
+                "--registry",
+                registry,
+                "--no-witness",
+            ])
+            .assert()
+            .code(1),
+    );
+    assert_eq!(
+        result["summary"],
+        json!({"total":3,"resolved":2,"unresolved":1})
+    );
+}
+
+#[test]
 fn session_commit_mints_exact_clusters_and_plain_lookup_resolves_variants() {
     let temp = TempDir::new().expect("tempdir");
     let (registry, session) = init(&temp);

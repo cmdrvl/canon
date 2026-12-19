@@ -256,11 +256,31 @@ impl EntityProfileDocument {
                     json!({ "view": view_name }),
                 ));
             }
+            let unique_operators = view
+                .operators
+                .iter()
+                .filter(|operator| operator.as_str() != "strip_footnote_marks")
+                .cloned()
+                .collect::<Vec<_>>();
             ensure_unique_non_empty(
                 &format!("normalized_views.{view_name}.operators"),
-                &view.operators,
+                &unique_operators,
             )?;
             for op in &view.operators {
+                if let Some(name) = op.strip_prefix("regex_replace:") {
+                    let spec = view
+                        .regex_replacements
+                        .get(name)
+                        .ok_or_else(|| unsupported_operator("normalize", op))?;
+                    regex::Regex::new(&spec.pattern).map_err(|error| {
+                        EntityProfileError::new(
+                            EntityRefusalKind::Profile,
+                            "Invalid normalization regex",
+                            json!({"view": view_name, "operator": op, "error": error.to_string()}),
+                        )
+                    })?;
+                    continue;
+                }
                 if !SUPPORTED_NORMALIZE_OPS.contains(&op.as_str()) {
                     return Err(unsupported_operator("normalize", op));
                 }
@@ -360,6 +380,38 @@ impl EntityProfileDocument {
         )?;
 
         validate_thresholded_support_operators(&self.evidence.support)?;
+        if let Some(policy) = &self.evidence.attribute_corroboration {
+            ensure_unique_non_empty(
+                "evidence.attribute_corroboration.required_fields",
+                &policy.required_fields,
+            )?;
+            let supported = self
+                .evidence
+                .support
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op.op.as_str(),
+                        "categorical_match" | "date_exact" | "numeric_within_tolerance"
+                    )
+                })
+                .filter_map(|op| op.params.get("field").or(op.view.as_ref()))
+                .collect::<BTreeSet<_>>();
+            if policy.required_fields.is_empty()
+                || policy.required_fields.iter().any(|field| {
+                    !supported.contains(field)
+                        || !self.prepare.as_ref().is_some_and(|mapping| {
+                            mapping.normalized_view_fields.contains_key(field)
+                        })
+                })
+            {
+                return Err(EntityProfileError::new(
+                    EntityRefusalKind::Profile,
+                    "Attribute corroboration requires a support operator for each listed field",
+                    json!({"required_fields": policy.required_fields, "available_fields": supported}),
+                ));
+            }
+        }
 
         for op in &self.evidence.support {
             if CROSS_PROFILE_RELATION_OPS.contains(&op.op.as_str()) {
@@ -450,11 +502,13 @@ fn profile_document_from_package(
                             .iter()
                             .map(|operator| operator.op.as_str().to_string())
                             .collect(),
+                        regex_replacements: BTreeMap::new(),
                     },
                 )
             })
             .collect(),
         evidence: EntityEvidenceLanes {
+            attribute_corroboration: None,
             support: package
                 .evidence
                 .support
@@ -683,6 +737,15 @@ impl EntityProfileContractEnvelope {
 pub struct EntityNormalizedView {
     #[serde(default)]
     pub operators: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub regex_replacements: BTreeMap<String, NormalizeRegexReplacement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NormalizeRegexReplacement {
+    pub pattern: String,
+    pub replacement: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -693,6 +756,16 @@ pub struct EntityEvidenceLanes {
     pub cannot_link: Vec<EntityOperatorSpec>,
     #[serde(default)]
     pub relation_hints: Vec<EntityOperatorSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_corroboration: Option<AttributeCorroboration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributeCorroboration {
+    pub required_fields: Vec<String>,
+    #[serde(default)]
+    pub require_distinct_lineage: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
