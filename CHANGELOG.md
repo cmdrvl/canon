@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.25.0 — 2026-12-19
+
+### Added
+
+- `canon registry search-evidence` matches verified OpenFIGI search captures
+  offline against filing observations. It emits separate provider observations
+  and session assertions with response provenance. Ambiguous and incomplete
+  results stay in review, and only unambiguous exact matches receive FIGI keys.
+
+### Changed
+
+- Session solve reads component edges from sorted ranges and indexes persisted
+  cannot-links and pending reviews. Evidence loading reuses serialization
+  storage. The retained review-heavy replay produces byte-identical output.
+
 ## 0.24.0 — 2026-12-18
 
 - Sessions can import reviewed YAML decisions with `session assert --adjudications`.
