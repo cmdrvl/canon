@@ -642,11 +642,16 @@ fn compute_solve(
     )?;
 
     let mut registry_cannot_link_pairs = BTreeSet::new();
+    let memory_key_index = if registry_cannot_link_facts.is_empty() {
+        MemoryKeyIndex::default()
+    } else {
+        MemoryKeyIndex::new(&nodes, &endpoints)
+    };
     for fact in &registry_cannot_link_facts {
-        let left_nodes = memory_key_node_keys(&fact.left_key, &nodes, &endpoints);
-        let right_nodes = memory_key_node_keys(&fact.right_key, &nodes, &endpoints);
-        for left in &left_nodes {
-            for right in &right_nodes {
+        let left_nodes = memory_key_index.resolve(&fact.left_key, &endpoints);
+        let right_nodes = memory_key_index.resolve(&fact.right_key, &endpoints);
+        for left in left_nodes {
+            for &right in &right_nodes {
                 if left != right {
                     let pair = ordered_pair(left, right);
                     registry_cannot_link_pairs.insert(pair.clone());
@@ -672,6 +677,7 @@ fn compute_solve(
             }
         }
     }
+    drop(memory_key_index);
 
     let unit_evidence = evidence
         .iter()
@@ -4167,69 +4173,86 @@ fn load_registry_info(
     })
 }
 
-fn memory_key_node_keys(
-    key: &str,
-    nodes: &BTreeMap<String, Node>,
-    endpoints: &BTreeMap<String, RegistryEndpoint>,
-) -> BTreeSet<String> {
-    let mut matches = BTreeSet::new();
-    if let Some(endpoint) = endpoints.get(key) {
-        matches.insert(endpoint.node_key.clone());
+#[derive(Default)]
+struct MemoryKeyIndex<'a> {
+    surfaces: BTreeMap<&'a str, Vec<&'a str>>,
+    incumbent_ids: BTreeMap<&'a str, Vec<&'a str>>,
+    typed_keys: BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a str>>>,
+}
+
+impl<'a> MemoryKeyIndex<'a> {
+    fn new(
+        nodes: &'a BTreeMap<String, Node>,
+        endpoints: &'a BTreeMap<String, RegistryEndpoint>,
+    ) -> Self {
+        let mut index = Self::default();
+        for (node_key, node) in nodes {
+            index
+                .surfaces
+                .entry(&node.surface)
+                .or_default()
+                .push(node_key);
+            if let Some(id) = node.incumbent_canonical_id.as_deref() {
+                index.incumbent_ids.entry(id).or_default().push(node_key);
+            }
+            index.add_keys(node_key, node.keys.iter().chain(&node.observed_keys));
+        }
+        for endpoint in endpoints.values() {
+            index.add_keys(&endpoint.node_key, &endpoint.keys);
+        }
+        index
     }
-    if let Some(surface) = key.strip_prefix("surface:") {
-        matches.extend(
-            nodes
-                .iter()
-                .filter(|(_, node)| node.surface == surface)
-                .map(|(node_key, _)| node_key.clone()),
-        );
+
+    fn add_keys(
+        &mut self,
+        node_key: &'a str,
+        keys: impl IntoIterator<Item = (&'a String, &'a BTreeSet<String>)>,
+    ) {
+        for (namespace, values) in keys {
+            let namespace_keys = self.typed_keys.entry(namespace).or_default();
+            for value in values {
+                namespace_keys.entry(value).or_default().push(node_key);
+            }
+        }
     }
-    matches.extend(
-        nodes
-            .iter()
-            .filter(|(_, node)| node.surface == key)
-            .map(|(node_key, _)| node_key.clone()),
-    );
-    matches.extend(
-        nodes
-            .iter()
-            .filter(|(_, node)| node.incumbent_canonical_id.as_deref() == Some(key))
-            .map(|(node_key, _)| node_key.clone()),
-    );
-    let key_spec = key
-        .strip_prefix("registry:key:")
-        .unwrap_or(key)
-        .split_once(':');
-    if let Some((namespace, value)) = key_spec {
-        let namespace = canonical_key_namespace(namespace);
-        let value = canonical_key_value(&namespace, value).unwrap_or_else(|| value.to_string());
-        matches.extend(
-            nodes
-                .iter()
-                .filter(|(_, node)| {
-                    node.keys
-                        .get(&namespace)
-                        .is_some_and(|values| values.contains(&value))
-                        || node
-                            .observed_keys
-                            .get(&namespace)
-                            .is_some_and(|values| values.contains(&value))
-                })
-                .map(|(node_key, _)| node_key.clone()),
-        );
-        matches.extend(
-            endpoints
-                .values()
-                .filter(|endpoint| {
-                    endpoint
-                        .keys
-                        .get(&namespace)
-                        .is_some_and(|values| values.contains(&value))
-                })
-                .map(|endpoint| endpoint.node_key.clone()),
-        );
+
+    fn resolve(
+        &self,
+        key: &str,
+        endpoints: &'a BTreeMap<String, RegistryEndpoint>,
+    ) -> BTreeSet<&'a str> {
+        let endpoint = endpoints
+            .get(key)
+            .map(|endpoint| endpoint.node_key.as_str());
+        let surface = key
+            .strip_prefix("surface:")
+            .and_then(|surface| self.surfaces.get(surface));
+        let typed = key
+            .strip_prefix("registry:key:")
+            .unwrap_or(key)
+            .split_once(':')
+            .and_then(|(namespace, value)| {
+                let namespace = canonical_key_namespace(namespace);
+                let value =
+                    canonical_key_value(&namespace, value).unwrap_or_else(|| value.to_string());
+                self.typed_keys.get(namespace.as_str())?.get(value.as_str())
+            });
+        endpoint
+            .into_iter()
+            .chain(
+                [
+                    surface,
+                    self.surfaces.get(key),
+                    self.incumbent_ids.get(key),
+                    typed,
+                ]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .copied(),
+            )
+            .collect()
     }
-    matches
 }
 
 fn pending_for_pair(
