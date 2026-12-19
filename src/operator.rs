@@ -281,6 +281,18 @@ pub const COMMAND_SAFETY_DECLARATIONS: &[CommandSafetyDeclaration] = &[
         notes: "live capture writes only the declared cache; replay has no network or writes",
     },
     CommandSafetyDeclaration {
+        command: "registry search-evidence",
+        operator_contract_name: Some("registry search-evidence"),
+        usage: "canon registry search-evidence --observations <JSONL> --profile <YAML> --cache <DIR>",
+        read_only: true,
+        mutation: MutationClass::ReadOnly,
+        network: NetworkClass::Offline,
+        concurrency: ConcurrencyClass::StatelessRead,
+        platforms: &[PlatformClass::PortablePathUtf8],
+        owned_temp_fixtures_only: true,
+        notes: "replays digest-verified OpenFIGI captures; streams evidence without editing the session",
+    },
+    CommandSafetyDeclaration {
         command: "registry export",
         operator_contract_name: Some("registry export"),
         usage: "canon registry export --format dbt-seed --registry <DIR> --out <PATH>",

@@ -231,6 +231,7 @@ fn run_command(command: &CanonCommand) -> Result<u8, Box<dyn Error>> {
             RegistrySubcommand::Audit(audit) => run_registry_audit(audit),
             RegistrySubcommand::Build(build) => run_registry_build(build),
             RegistrySubcommand::Search(search) => run_registry_search(search),
+            RegistrySubcommand::SearchEvidence(search) => run_registry_search_evidence(search),
             RegistrySubcommand::Lint(lint) => run_registry_lint(lint),
             RegistrySubcommand::Providers(providers) => run_registry_providers(providers),
             RegistrySubcommand::ProviderSchema(schema) => run_registry_provider_schema(schema),
@@ -5545,6 +5546,70 @@ fn run_registry_search(search: &cli::RegistrySearchCli) -> Result<u8, Box<dyn Er
         }
         Err(refusal) => {
             println!("{}", serde_json::to_string(&refusal)?);
+            Ok(2)
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn run_registry_search_evidence(
+    args: &cli::RegistrySearchEvidenceCli,
+) -> Result<u8, Box<dyn Error>> {
+    use cli::RegistrySearchEvidenceEmit;
+    use std::io::Write;
+
+    let result = (|| {
+        let refuse = |message| {
+            refusal::create_refusal(
+                RefusalCode::EParse,
+                message,
+                serde_json::json!({"writes_performed": false}),
+                Some("canon registry search-evidence --help".to_string()),
+            )
+        };
+        if args.provider_config.iter().any(|option| {
+            option
+                .split_once('=')
+                .is_none_or(|(key, _)| key.trim().is_empty())
+        }) {
+            return Err(refuse(
+                "Invalid --provider-config option. Expected KEY=VALUE".to_string(),
+            ));
+        }
+        let config = parse_provider_config(&args.provider_config)?;
+        let options = registry::SearchOptions::new(&config, None, true)
+            .map_err(|error| refuse(error.to_string()))?;
+        registry::search_openfigi_evidence(&args.observations, &args.profile, &args.cache, &options)
+            .map_err(|error| refuse(error.to_string()))
+    })();
+    match result {
+        Ok(output) => {
+            let stdout = std::io::stdout();
+            let mut writer = stdout.lock();
+            match args.emit {
+                RegistrySearchEvidenceEmit::Json => {
+                    serde_json::to_writer(&mut writer, &output)?;
+                    writeln!(writer)?;
+                }
+                RegistrySearchEvidenceEmit::Observations | RegistrySearchEvidenceEmit::Evidence => {
+                    let records = match args.emit {
+                        RegistrySearchEvidenceEmit::Observations => output.observations,
+                        _ => output.evidence,
+                    };
+                    for row in records {
+                        serde_json::to_writer(&mut writer, &row)?;
+                        writeln!(writer)?;
+                    }
+                }
+            }
+            Ok(0)
+        }
+        Err(refusal) => {
+            let json = serde_json::to_string(&refusal)?;
+            match args.emit {
+                RegistrySearchEvidenceEmit::Json => println!("{json}"),
+                _ => eprintln!("{json}"),
+            }
             Ok(2)
         }
     }

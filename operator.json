@@ -2274,6 +2274,99 @@
       "usage": "canon registry search --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]"
     },
     {
+      "description": "Match verified OpenFIGI search receipts with filing observations and emit separate provider observations and session evidence",
+      "exit_codes": {
+        "0": {
+          "domain": "positive",
+          "meaning": "Match report or session input rows emitted, including review outcomes"
+        },
+        "2": {
+          "domain": "error",
+          "meaning": "REFUSAL / invalid input, profile or replay receipt"
+        }
+      },
+      "name": "registry search-evidence",
+      "next_command": "canon session ingest <WORK_DIR> <PROVIDER_OBSERVATIONS.jsonl>",
+      "options": [
+        {
+          "description": "Filing observations in Canon session JSONL format",
+          "flag": "--observations",
+          "name": "observations",
+          "required": true,
+          "type": "path"
+        },
+        {
+          "description": "YAML OpenFIGI matching profile",
+          "flag": "--profile",
+          "name": "profile",
+          "required": true,
+          "type": "path"
+        },
+        {
+          "description": "Existing verified OpenFIGI search receipts and response content",
+          "flag": "--cache",
+          "name": "cache",
+          "required": true,
+          "type": "path"
+        },
+        {
+          "description": "Repeatable options used by the original search capture",
+          "flag": "--provider-config",
+          "name": "provider_config",
+          "type": "string"
+        },
+        {
+          "default": "json",
+          "description": "Match report or JSONL inputs for session ingest and assert",
+          "enum": [
+            "json",
+            "observations",
+            "evidence"
+          ],
+          "flag": "--emit",
+          "name": "emit",
+          "type": "string"
+        }
+      ],
+      "output_mode": "json",
+      "output_schema": "canon.openfigi.search_evidence.v1",
+      "read_only": true,
+      "recovery": {
+        "next_command": "canon registry search-evidence --help",
+        "refusal_exit_code": 2
+      },
+      "safety": {
+        "concurrency_class": "StatelessRead",
+        "declaration_command": "registry search-evidence",
+        "mutation_class": "ReadOnly",
+        "network_class": "Offline",
+        "notes": "Replays verified captures without network or mutation",
+        "owned_temp_fixtures_only": true,
+        "platform_classes": [
+          "PortablePathUtf8"
+        ]
+      },
+      "side_effects": {
+        "appends_witness_ledger": false,
+        "creates_witness_directory": false,
+        "loads_sqlite": false,
+        "reads_input_files": true,
+        "reads_registry_files": false,
+        "reads_stdin": false,
+        "reads_strategy_files": false,
+        "uses_network": false,
+        "writes_deprecation_notices": false,
+        "writes_mapping_sidecars": false,
+        "writes_migration_logs": false,
+        "writes_output_files": false,
+        "writes_project_files": false,
+        "writes_registry_files": false,
+        "writes_work_dir": false
+      },
+      "status": "implemented",
+      "usage": "canon registry search-evidence --observations <JSONL> --profile <YAML> --cache <DIR> [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]"
+    },
+    {
       "description": "Compare two versions of the same registry and report added, removed, changed, and unchanged effective mappings",
       "exit_codes": {
         "0": {
@@ -3965,6 +4058,7 @@
       "canon doctor --robot-triage",
       "canon registry build --source <SOURCE> --seed <SEED> --seed-column <COL> --output <DIR> --version <VER> [--incremental] [--max-rows <N>] [--max-bytes <N>] [--batch-size <N>] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>] [--json]",
       "canon registry search --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]",
+      "canon registry search-evidence --observations <JSONL> --profile <YAML> --cache <DIR> [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]",
       "canon registry init --registry <DIR> --registry-id <ID> --prefix <PREFIX> [--zero-pad <N>] [--description <TEXT>] [--emit json|summary | --json]",
       "canon registry export --format dbt-seed|search-index|key-crosswalk|entity-card|lookup-snapshot|link-evidence (--registry <DIR>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]",
       "canon registry next-id [PREFIX] --registry <DIR> [--zero-pad <N>] [--emit plain|json | --json]",

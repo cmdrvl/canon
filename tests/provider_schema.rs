@@ -68,7 +68,7 @@ fn openfigi_search_captures_pages_replays_and_marks_truncation() {
     let dir = tempfile::tempdir().unwrap();
     let seed = dir.path().join("seed.csv");
     fs::write(&seed, "name\nOCP CLO 2024-37\nOCP CLO 2024-37\n").unwrap();
-    let first = r#"{"data":[{"figi":"BBG01OPEN001","securityType":"CF","securityType2":"LL"}],"next":"opaque-page-two"}"#;
+    let first = r#"{"data":[{"figi":"BBG01OPEN001","name":"OCP CLO 2024-37","ticker":"OCP 04/12/30","securityType":"CF","securityType2":"LL"}],"next":"opaque-page-two"}"#;
     let second = r#"{"data":[{"figi":"BBG01OPEN002","securityType":"CF","securityType2":"LL"}]}"#;
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let endpoint = format!("base_url=http://{}/v3/search", server.server_addr());
@@ -169,6 +169,36 @@ fn openfigi_search_captures_pages_replays_and_marks_truncation() {
     assert!(replay.status.success(), "{replay:?}");
     assert_eq!(replay.stdout, capture.stdout);
 
+    let filing = dir.path().join("filing.jsonl");
+    fs::write(&filing, r#"{"obs_id":"clo","entity_type":"instrument","surface":"OCP CLO 2024-37","attrs":{"currency":"USD","subtype":"CF","maturity":"2030-04-12"}}"#).unwrap();
+    let profile = dir.path().join("profile.yml");
+    fs::write(&profile, "version: canon.openfigi.match_profile.v1\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+        .args(["registry", "search-evidence", "--observations"])
+        .arg(&filing)
+        .arg("--profile")
+        .arg(&profile)
+        .arg("--cache")
+        .arg(&cache)
+        .args([
+            "--provider-config",
+            &endpoint,
+            "--provider-config",
+            "marketSecDes=Mtge",
+            "--provider-config",
+            "currency=USD",
+            "--provider-config",
+            "max_pages=1",
+        ])
+        .assert()
+        .success();
+    let report: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let truncated_set = &report["matches"][0];
+    assert_eq!(truncated_set["status"], "incomplete_pagination");
+    assert_eq!(truncated_set["candidates"][0]["verdict"], "exact");
+    assert_eq!(report["observations"], json!([]));
+    assert_eq!(report["evidence"], json!([]));
+
     fs::write(raw_path, b"corrupt response").unwrap();
     let corrupt = run(&cache, "max_pages=2", true);
     assert_eq!(corrupt.status.code(), Some(2));
@@ -177,6 +207,448 @@ fn openfigi_search_captures_pages_replays_and_marks_truncation() {
     assert_eq!(missing.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&missing.stdout).contains("No OpenFIGI search receipt"));
     assert!(!dir.path().join("missing").exists());
+}
+
+#[test]
+fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let candidate = |figi: &str, name: Option<&str>, date: &str, kind: &str, description: &str| {
+        json!({
+            "figi": figi, "name": name, "securityType": kind, "marketSector": "Mtge",
+            "ticker": format!("TWIN {date}"), "securityDescription": description,
+        })
+    };
+    let mut exact = candidate(
+        "BBG000000001",
+        Some("OCP CLO 2024-37"),
+        "04/12/30",
+        "CLASS A",
+        "CLASS A USD",
+    );
+    exact["compositeFIGI"] = json!("BBG000000101");
+    let month = candidate(
+        "BBG000000002",
+        Some("March Holdings"),
+        "03/11/2031",
+        "TERM",
+        "TERM USD",
+    );
+    let header = json!({"figi":"BBG000000003","name":"March Holdings","ticker":"MRCH 03/11/31"});
+    let wrong_currency = candidate(
+        "BBG000000004",
+        Some("Cash Buyer"),
+        "04/12/30",
+        "TERM",
+        "TERM EUR",
+    );
+    let wrong_subtype = candidate(
+        "BBG000000005",
+        Some("Draw Buyer"),
+        "04/12/30",
+        "REV",
+        "REV USD",
+    );
+    let mut ambiguous = [
+        candidate(
+            "BBG000000006",
+            Some("Split Buyer"),
+            "04/12/30",
+            "TERM",
+            "TERM USD",
+        ),
+        candidate(
+            "BBG000000007",
+            Some("Split Buyer"),
+            "04/12/30",
+            "TERM",
+            "TERM USD",
+        ),
+    ];
+    for record in &mut ambiguous {
+        record["compositeFIGI"] = json!("BBG000000106");
+    }
+    let full_name = "Long Exact Borrower Name HoldCo";
+    let clipped = full_name.chars().take(24).collect::<String>();
+    let review_tier = candidate(
+        "BBG000000008",
+        Some(&clipped),
+        "04/12/30",
+        "TERM",
+        "TERM USD",
+    );
+    let full_tier = "Long Exact HoldCo Buyer Limited";
+    let safe_clip = full_tier.chars().take(24).collect::<String>();
+    let matched_tier = candidate(
+        "BBG000000009",
+        Some(&safe_clip),
+        "04/12/30",
+        "TERM",
+        "TERM USD",
+    );
+    let wrong_tier = candidate(
+        "BBG000000013",
+        Some("Long Exact OpCo Buyer Li"),
+        "04/12/30",
+        "TERM",
+        "TERM USD",
+    );
+    let weak = candidate(
+        "BBG000000010",
+        Some("Near Buyer"),
+        "04/15/30",
+        "TERM",
+        "TERM USD",
+    );
+    let mut null_name = candidate(
+        "BBG000000011",
+        None,
+        "04/12/30",
+        "PIK TERM",
+        "Float 04/12/30",
+    );
+    null_name["ticker"] = json!("TWINPIK L 04/12/30");
+    let boundary = candidate(
+        "BBG000000012",
+        Some("Boundary Buyer"),
+        "09/02/31",
+        "TERM",
+        "TERM USD",
+    );
+    let mut renamed = candidate(
+        "BBG000000014",
+        Some("New Name LLC"),
+        "04/12/30",
+        "TERM",
+        "TERM USD",
+    );
+    renamed["ticker"] = json!("OLDCO L 04/12/30");
+    let cases = [
+        (
+            "exact",
+            "OCP CLO 2024-37",
+            "2030-04-12",
+            "CLASS A",
+            vec![exact],
+            "matched",
+        ),
+        (
+            "month",
+            "March Holding",
+            "2031-03",
+            "TERM",
+            vec![month, header],
+            "matched",
+        ),
+        (
+            "cash",
+            "Cash Buyer",
+            "2030-04-12",
+            "TERM",
+            vec![wrong_currency],
+            "no_match",
+        ),
+        (
+            "draw",
+            "Draw Buyer",
+            "2030-04-12",
+            "DDTL",
+            vec![wrong_subtype],
+            "no_match",
+        ),
+        (
+            "split",
+            "Split Buyer",
+            "2030-04-12",
+            "TERM",
+            Vec::from(ambiguous),
+            "ambiguous",
+        ),
+        (
+            "tier_hidden",
+            full_name,
+            "2030-04-12",
+            "TERM",
+            vec![review_tier],
+            "review",
+        ),
+        (
+            "tier_present",
+            full_tier,
+            "2030-04-12",
+            "TERM",
+            vec![matched_tier],
+            "matched",
+        ),
+        (
+            "tier_wrong",
+            "Long Exact HoldCo Buyer Corporation",
+            "2030-04-12",
+            "TERM",
+            vec![wrong_tier],
+            "no_match",
+        ),
+        (
+            "weak",
+            "Near Buyer",
+            "2030-04-12",
+            "TERM",
+            vec![weak],
+            "review",
+        ),
+        (
+            "ticker",
+            "Ticker BidCo",
+            "2030-04-12",
+            "PIK TERM",
+            vec![null_name],
+            "matched",
+        ),
+        (
+            "boundary",
+            "Boundary Buyer",
+            "2031-08",
+            "TERM",
+            vec![boundary],
+            "review",
+        ),
+        (
+            "renamed",
+            "Old Name Holdings",
+            "2030-04-12",
+            "TERM",
+            vec![renamed],
+            "matched",
+        ),
+    ];
+    let mut expected = BTreeMap::new();
+    let mut provider_pages = BTreeMap::new();
+    let mut filings = Vec::new();
+    let mut seeds = Vec::new();
+    let weak_id = "weak\u{a0}";
+    for (id, issuer, maturity, subtype, candidates, status) in cases {
+        let id = if id == "weak" { weak_id } else { id };
+        let mut filing = json!({
+            "obs_id": id, "entity_type": "instrument", "surface": format!("{issuer}: {subtype}"),
+            "source": {"channel":"filing","id":"fixture","lineage":"filing:fixture"},
+            "attrs": {"issuer":issuer,"currency":"USD","subtype":subtype,"maturity":maturity},
+        });
+        if id == "exact" {
+            filing["keys"] = json!({"figi": "BBG000000001"});
+        }
+        filings.push(filing);
+        seeds.push(json!({"query": issuer}));
+        provider_pages.insert(issuer.to_string(), json!({"data": candidates}));
+        expected.insert(id, status);
+    }
+    let count = provider_pages.len();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("base_url=http://{}/v3/search", server.server_addr());
+    let served = thread::spawn(move || {
+        for _ in 0..count {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), "/v3/search");
+            let mut buffer = String::new();
+            request.as_reader().read_to_string(&mut buffer).unwrap();
+            let body: Value = serde_json::from_str(&buffer).unwrap();
+            assert_eq!(body["marketSecDes"], "Mtge");
+            assert_eq!(body["currency"], "USD");
+            let page = &provider_pages[body["query"].as_str().unwrap()];
+            request
+                .respond(tiny_http::Response::from_string(page.to_string()))
+                .unwrap();
+        }
+    });
+    let jsonl = |rows: &[Value]| {
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>()
+    };
+    fs::write(root.join("seeds.jsonl"), jsonl(&seeds)).unwrap();
+    fs::write(root.join("filings.jsonl"), jsonl(&filings)).unwrap();
+    fs::write(root.join("profile.yml"),
+        "version: canon.openfigi.match_profile.v1\nmonth_boundary_days: 3\nissuer_aliases:\n  Old Name Holdings: [New Name LLC]\nticker_prefixes:\n  Ticker BidCo: [TWINPIK]\n  Old Name Holdings: [OLDCO]\n").unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_canon"));
+        cmd.current_dir(root).env_remove("OPENFIGI_API_KEY");
+        cmd
+    };
+    let options = [
+        "--provider-config",
+        &endpoint,
+        "--provider-config",
+        "currency=USD",
+        "--provider-config",
+        "marketSecDes=Mtge",
+    ];
+    command()
+        .args([
+            "registry",
+            "search",
+            "--seed",
+            "seeds.jsonl",
+            "--seed-column",
+            "query",
+            "--rate-limit-ms",
+            "1",
+            "--cache",
+            "cache",
+        ])
+        .args(options)
+        .assert()
+        .success();
+    served.join().unwrap();
+    let replay = |emit: &str| {
+        command()
+            .args([
+                "registry",
+                "search-evidence",
+                "--observations",
+                "filings.jsonl",
+                "--profile",
+                "profile.yml",
+                "--cache",
+                "cache",
+                "--emit",
+                emit,
+            ])
+            .args(options)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    let report = replay("json");
+    assert_eq!(report, replay("json"));
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["version"], "canon.openfigi.search_evidence.v1");
+    let matches = report["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), expected.len());
+    for matched in matches {
+        let id = matched["obs_id"].as_str().unwrap();
+        assert_eq!(matched["status"], expected[id], "{matched}");
+    }
+    let evidence = report["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 7);
+    let for_filing = |id: &str| evidence.iter().find(|row| row["left"] == id).unwrap();
+    for (id, precision) in [
+        ("exact", "exact_day"),
+        ("month", "exact_month_year"),
+        (weak_id, "day_within_4d"),
+        ("boundary", "month_boundary"),
+    ] {
+        assert_eq!(for_filing(id)["basis"]["match_precision"], precision);
+        assert_eq!(for_filing(id)["source"]["channel"], "openfigi_v3_search");
+        let sha256 = for_filing(id)["basis"]["response_sha256"].as_str().unwrap();
+        let bytes = fs::read(root.join("cache/oci/blobs/sha256").join(&sha256[7..])).unwrap();
+        assert_eq!(
+            for_filing(id)["source"]["content_hash"],
+            canon::witness::hash_bytes(&bytes)
+        );
+    }
+    let observations = report["observations"].as_array().unwrap();
+    let provider_for = |id: &str| {
+        observations
+            .iter()
+            .find(|row| row["obs_id"] == for_filing(id)["right"])
+            .unwrap()
+    };
+    assert_eq!(provider_for("exact")["keys"]["figi"], "BBG000000001");
+    assert_eq!(for_filing("exact")["type"], "same_key");
+    assert_eq!(
+        provider_for("exact")["keys"]["composite_figi"],
+        "BBG000000101"
+    );
+    assert_eq!(provider_for(weak_id)["keys"], json!({}));
+    assert_eq!(provider_for("boundary")["keys"], json!({}));
+    assert_eq!(provider_for("ticker")["keys"]["figi"], "BBG000000011");
+    assert_eq!(
+        fs::read_to_string(root.join("filings.jsonl")).unwrap(),
+        jsonl(&filings)
+    );
+
+    fs::write(root.join("providers.jsonl"), replay("observations")).unwrap();
+    fs::write(root.join("evidence.jsonl"), replay("evidence")).unwrap();
+    fs::write(root.join("registries.yml"), "version: canon.session.registries.v1\nkinds:\n  instrument:\n    registry: registry\n    registry_id: instruments\n    canonical_type: instrument\n    prefix: INS\n    zero_pad: 4\n    alias_file: aliases.json\n").unwrap();
+    command()
+        .args([
+            "session",
+            "init",
+            "--goal",
+            "OpenFIGI replay",
+            "--work-dir",
+            "work",
+            "--registries",
+            "registries.yml",
+        ])
+        .assert()
+        .success();
+    for (verb, file, count) in [
+        ("ingest", "filings.jsonl", 12),
+        ("ingest", "providers.jsonl", 7),
+        ("assert", "evidence.jsonl", 7),
+    ] {
+        let output = command()
+            .args(["session", verb, "work", file])
+            .assert()
+            .success();
+        let receipt: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(receipt["accepted"], count, "{receipt}");
+        assert_eq!(receipt["rejected"], json!([]), "{receipt}");
+    }
+    fs::write(root.join("rules.yaml"), "version: canon.entity.session.rules.v1\nkeys:\n  authoritative: [figi]\ntier_a:\n  evidence_types: [same_key]\ntier_b:\n  eligible_evidence_types: [attribute_agreement]\n  min_distinct_evidence_types: 1\n  min_distinct_lineages: 1\n").unwrap();
+    let solved = command()
+        .args(["session", "solve", "work", "--rules", "rules.yaml"])
+        .assert()
+        .success();
+    let solved: Value = serde_json::from_slice(&solved.get_output().stdout).unwrap();
+    assert_eq!(solved["summary"]["node_count"], 19);
+    assert_eq!(solved["summary"]["accepted_tier_a"], 1);
+    assert_eq!(solved["summary"]["accepted_tier_b"], 4);
+    assert_eq!(for_filing(weak_id)["type"], "context_candidate");
+    command()
+        .args(["session", "commit", "work", "--bump", "patch"])
+        .assert()
+        .success();
+    let exported = command()
+        .args([
+            "session",
+            "export",
+            "work",
+            "--format",
+            "evidence-closure",
+            "--out",
+            "closures",
+        ])
+        .assert()
+        .success();
+    let exported: Value = serde_json::from_slice(&exported.get_output().stdout).unwrap();
+    let receipt = for_filing("exact")["basis"]["response_sha256"]
+        .as_str()
+        .unwrap();
+    assert!(
+        exported["closures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|closure| {
+                let directory = root
+                    .join("closures")
+                    .join(closure["directory"].as_str().unwrap());
+                let observations =
+                    fs::read_to_string(directory.join("observations.jsonl")).unwrap();
+                observations.contains(receipt)
+                    && observations.contains("\"obs_id\":\"exact\"")
+                    && observations.contains(provider_for("exact")["obs_id"].as_str().unwrap())
+            }),
+        "{exported}"
+    );
 }
 
 #[test]

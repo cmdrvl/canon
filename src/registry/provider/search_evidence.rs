@@ -1,0 +1,1005 @@
+//! Match verified search receipts to filing observations without editing the filing.
+
+use super::search::{SearchOptions, search};
+use crate::distribution::cache::{ContentCache, sha256_digest};
+use chrono::{Datelike, NaiveDate};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    error::Error,
+    fs::{self, File},
+    io::{BufRead, BufReader},
+    path::Path,
+};
+
+const CHANNEL: &str = "openfigi_v3_search";
+const LINEAGE: &str = "openfigi:v3/search";
+// ISO 4217 Maintenance Agency, List One, 2026-09-17.
+const CURRENCIES: &str = "\
+AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BHD BIF BMD BND BOB BOV BRL BSD BTN BWP
+BYN BZD CAD CDF CHE CHF CHW CLF CLP CNY COP COU CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN
+ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK
+JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD
+MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP
+PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP
+SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD USN UYI UYU UYW UZS VED VES VND VUV
+WST XAD XAF XAG XAU XBA XBB XBC XBD XCD XCG XDR XOF XPD XPF XPT XSU XTS XUA XXX YER ZAR
+ZMW ZWG";
+
+const TIERS: &[&str] = &[
+    "HOLDCO",
+    "OPCO",
+    "BIDCO",
+    "PARENT",
+    "SPV",
+    "HOLDINGS",
+    "ACQUISITION",
+    "SUBSIDIARY",
+    "INTERMEDIATE",
+];
+
+#[derive(Deserialize)]
+struct Filing {
+    obs_id: String,
+    entity_type: String,
+    surface: String,
+    #[serde(default)]
+    attrs: FilingAttrs,
+    #[serde(default)]
+    keys: BTreeMap<String, Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct FilingAttrs {
+    issuer: Option<String>,
+    openfigi_query: Option<String>,
+    currency: Option<String>,
+    subtype: Option<String>,
+    maturity: Option<String>,
+}
+
+impl Filing {
+    fn issuer(&self) -> &str {
+        self.attrs.issuer.as_deref().unwrap_or(&self.surface)
+    }
+
+    fn query(&self) -> &str {
+        self.attrs
+            .openfigi_query
+            .as_deref()
+            .unwrap_or(self.issuer())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    #[serde(rename = "version")]
+    _version: ProfileVersion,
+    #[serde(default)]
+    subtype_aliases: BTreeMap<String, Vec<String>>,
+    #[serde(default = "default_subtype_fields")]
+    subtype_fields: Vec<SubtypeField>,
+    #[serde(default)]
+    descriptor_subtypes: BTreeMap<String, Vec<String>>,
+    #[serde(default = "default_date_fields")]
+    maturity_fields: Vec<DateField>,
+    #[serde(default)]
+    issuer_aliases: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    ticker_prefixes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    issuer_tier_equivalences: Vec<Vec<String>>,
+    #[serde(default)]
+    allow_deal_headers: bool,
+    #[serde(default)]
+    month_boundary_days: u8,
+    #[serde(default = "default_promotion")]
+    promotion: Vec<Precision>,
+}
+
+#[derive(Deserialize)]
+enum ProfileVersion {
+    #[serde(rename = "canon.openfigi.match_profile.v1")]
+    V1,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum SubtypeField {
+    SecurityType,
+    SecurityType2,
+    SecurityDescription,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum DateField {
+    Ticker,
+    SecurityDescription,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Precision {
+    ExactDay,
+    ExactMonthYear,
+    #[serde(rename = "day_within_4d")]
+    DayWithin4d,
+    SameMonthYear,
+    MonthBoundary,
+}
+
+fn default_subtype_fields() -> Vec<SubtypeField> {
+    vec![
+        SubtypeField::SecurityType,
+        SubtypeField::SecurityType2,
+        SubtypeField::SecurityDescription,
+    ]
+}
+
+fn default_date_fields() -> Vec<DateField> {
+    vec![DateField::Ticker, DateField::SecurityDescription]
+}
+
+fn default_promotion() -> Vec<Precision> {
+    vec![Precision::ExactDay, Precision::ExactMonthYear]
+}
+
+impl Profile {
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.month_boundary_days > 3
+            || self
+                .promotion
+                .iter()
+                .any(|value| !default_promotion().contains(value))
+            || self.subtype_fields.is_empty()
+            || self.maturity_fields.is_empty()
+        {
+            return Err("OpenFIGI profile requires extraction fields, a 0–3 day month boundary, and exact-only promotion".into());
+        }
+        let mut tiers = BTreeSet::new();
+        for group in &self.issuer_tier_equivalences {
+            if group.len() < 2
+                || group.iter().any(|tier| {
+                    let tier = normalized(tier);
+                    !TIERS.contains(&tier.as_str()) || !tiers.insert(tier)
+                })
+            {
+                return Err(
+                    "OpenFIGI issuer tier equivalences must be disjoint groups of protected tiers"
+                        .into(),
+                );
+            }
+        }
+        let mut names = BTreeMap::new();
+        for (issuer, aliases) in &self.issuer_aliases {
+            let issuer = issuer_name(issuer, self);
+            for value in aliases {
+                let alias = issuer_name(value, self);
+                if alias.is_empty()
+                    || issuer.is_empty()
+                    || names
+                        .insert(alias, issuer.clone())
+                        .is_some_and(|prior| prior != issuer)
+                {
+                    return Err("OpenFIGI issuer aliases must name a single declared issuer".into());
+                }
+            }
+        }
+        let mut prefixes = BTreeMap::new();
+        for (issuer, values) in &self.ticker_prefixes {
+            let issuer = issuer_name(issuer, self);
+            for value in values {
+                let prefix = normalized(value);
+                if prefix.is_empty()
+                    || issuer.is_empty()
+                    || prefixes
+                        .insert(prefix, issuer.clone())
+                        .is_some_and(|prior| prior != issuer)
+                {
+                    return Err(
+                        "OpenFIGI ticker prefixes must identify a single declared issuer".into(),
+                    );
+                }
+            }
+        }
+        let mut subtypes = BTreeMap::new();
+        for (canonical, aliases) in &self.subtype_aliases {
+            let canonical = base_subtype(canonical);
+            for alias in aliases {
+                let alias = base_subtype(alias);
+                if alias.is_empty()
+                    || canonical.is_empty()
+                    || (loan_subtype(&alias) && alias != canonical)
+                    || subtypes
+                        .insert(alias, canonical.clone())
+                        .is_some_and(|prior| prior != canonical)
+                {
+                    return Err("OpenFIGI subtype aliases must be nonblank and cannot merge distinct loan subtypes".into());
+                }
+            }
+        }
+        for (canonical, tokens) in &self.descriptor_subtypes {
+            if canonical.trim().is_empty()
+                || tokens.iter().any(|token| {
+                    let token = base_subtype(token);
+                    token.is_empty()
+                        || (loan_subtype(&token) && self.subtype(&token) != self.subtype(canonical))
+                })
+            {
+                return Err("OpenFIGI descriptor subtype tokens must be nonblank and cannot merge distinct loan subtypes".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn subtype(&self, value: &str) -> String {
+        let value = base_subtype(value);
+        self.subtype_aliases
+            .iter()
+            .find(|(_, aliases)| aliases.iter().any(|alias| base_subtype(alias) == value))
+            .map_or(value, |(canonical, _)| base_subtype(canonical))
+    }
+
+    fn tier(&self, value: &str) -> String {
+        self.issuer_tier_equivalences
+            .iter()
+            .find(|group| group.iter().any(|tier| normalized(tier) == value))
+            .and_then(|group| group.first())
+            .map_or_else(|| value.to_string(), |tier| normalized(tier))
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchOutput {
+    candidate_sets: Vec<CandidateSet>,
+}
+
+#[derive(Deserialize)]
+struct CandidateSet {
+    query: String,
+    request_sha256: String,
+    filters: BTreeMap<String, Value>,
+    truncated: bool,
+    page_receipts: Vec<Page>,
+    candidates: Vec<Candidate>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Page {
+    queried_utc: String,
+    response_sha256: String,
+}
+
+struct VerifiedPage<'a> {
+    receipt: &'a Page,
+    content_hash: &'a str,
+}
+
+#[derive(Deserialize)]
+struct Candidate {
+    page: usize,
+    record: Instrument,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Instrument {
+    figi: String,
+    #[serde(rename = "compositeFIGI")]
+    composite_figi: Option<String>,
+    name: Option<String>,
+    ticker: Option<String>,
+    security_type: Option<String>,
+    security_type2: Option<String>,
+    security_description: Option<String>,
+    market_sector: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SearchEvidenceReport {
+    version: &'static str,
+    matches: Vec<Value>,
+    pub(crate) observations: Vec<Value>,
+    pub(crate) evidence: Vec<Value>,
+}
+
+pub(crate) fn search_evidence(
+    observation_path: &Path,
+    profile_path: &Path,
+    cache: &Path,
+    options: &SearchOptions,
+) -> Result<SearchEvidenceReport, Box<dyn Error>> {
+    let profile_bytes = fs::read(profile_path)?;
+    let profile: Profile = serde_yaml::from_slice(&profile_bytes)?;
+    profile.validate()?;
+    let profile_sha256 = sha256_digest(&profile_bytes);
+    let filings = read_filings(observation_path)?;
+    let queries = filings
+        .values()
+        .map(|filing| filing.query().to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let output: SearchOutput = serde_json::from_value(search(&queries, options, cache, true)?)?;
+    let sets = output
+        .candidate_sets
+        .iter()
+        .map(|set| (set.query.as_str(), set))
+        .collect::<BTreeMap<_, _>>();
+    let mut matches = Vec::new();
+    let mut observations = BTreeMap::new();
+    let mut evidence = Vec::new();
+    let response_cache = ContentCache::read_only(cache);
+    let mut response_hashes = BTreeMap::new();
+    for filing in filings.values() {
+        let set = sets
+            .get(filing.query())
+            .ok_or("Missing replayed OpenFIGI query")?;
+        let outcome = evaluate_set(filing, set, &profile)?;
+        if let Some((candidate, precision)) = outcome.selected {
+            let page = set
+                .page_receipts
+                .get(candidate.page - 1)
+                .ok_or("Missing OpenFIGI page receipt")?;
+            // Session provenance uses BLAKE3; the provider receipt still pins SHA-256.
+            let content_hash = match response_hashes.entry(page.response_sha256.as_str()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let raw = response_cache
+                        .get_blob(&page.response_sha256)?
+                        .ok_or("OpenFIGI cache receipt references a missing response")?;
+                    entry.insert(crate::registry::hash_bytes(&raw))
+                }
+            };
+            let (obs_id, observation, assertion) = session_rows(
+                filing,
+                set,
+                candidate,
+                VerifiedPage {
+                    receipt: page,
+                    content_hash,
+                },
+                precision,
+                outcome.keyed,
+                &profile_sha256,
+            )?;
+            observations.insert(obs_id, observation);
+            evidence.push(assertion);
+        }
+        matches.push(json!({
+            "obs_id": filing.obs_id,
+            "query": set.query,
+            "request_sha256": set.request_sha256,
+            "profile_sha256": profile_sha256,
+            "filters": set.filters,
+            "truncated": set.truncated,
+            "status": outcome.status,
+            "candidates": outcome.diagnostics,
+        }));
+    }
+    Ok(SearchEvidenceReport {
+        version: "canon.openfigi.search_evidence.v1",
+        matches,
+        observations: observations.into_values().collect(),
+        evidence,
+    })
+}
+
+fn read_filings(path: &Path) -> Result<BTreeMap<String, Filing>, Box<dyn Error>> {
+    let mut filings = BTreeMap::new();
+    for (index, line) in BufReader::new(File::open(path)?).lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut filing: Filing = serde_json::from_str(&line).map_err(|error| {
+            format!("Invalid filing observation at line {}: {error}", index + 1)
+        })?;
+        filing.obs_id = filing.obs_id.trim_ascii().to_string();
+        filing.entity_type = filing.entity_type.trim_ascii().to_string();
+        filing.surface = filing.surface.trim_ascii().to_string();
+        for value in [&mut filing.attrs.issuer, &mut filing.attrs.openfigi_query]
+            .into_iter()
+            .flatten()
+        {
+            *value = value.trim_ascii().to_string();
+        }
+        if filing.obs_id.is_empty()
+            || filing.obs_id.starts_with("openfigi:")
+            || filing.entity_type.is_empty()
+            || filing.surface.is_empty()
+            || filing.issuer().is_empty()
+            || filing.query().is_empty()
+        {
+            return Err(format!(
+                "Blank required field or reserved observation ID at filing line {}",
+                index + 1
+            )
+            .into());
+        }
+        if filings.insert(filing.obs_id.clone(), filing).is_some() {
+            return Err(format!("Duplicate filing observation ID at line {}", index + 1).into());
+        }
+    }
+    Ok(filings)
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Verdict {
+    Rejected,
+    Review,
+    Corroboration,
+    Exact,
+}
+
+struct Assessment {
+    verdict: Verdict,
+    reason: &'static str,
+    precision: Option<Precision>,
+}
+
+impl Assessment {
+    fn rejected(reason: &'static str) -> Self {
+        Self {
+            verdict: Verdict::Rejected,
+            reason,
+            precision: None,
+        }
+    }
+
+    fn review(reason: &'static str) -> Self {
+        Self {
+            verdict: Verdict::Review,
+            reason,
+            precision: None,
+        }
+    }
+}
+
+struct Outcome<'a> {
+    selected: Option<(&'a Candidate, Precision)>,
+    keyed: bool,
+    status: &'static str,
+    diagnostics: Vec<Value>,
+}
+
+fn evaluate_set<'a>(
+    filing: &Filing,
+    set: &'a CandidateSet,
+    profile: &Profile,
+) -> Result<Outcome<'a>, Box<dyn Error>> {
+    let has_typed = set
+        .candidates
+        .iter()
+        .any(|candidate| !candidate.record.is_header());
+    let mut diagnostics = Vec::new();
+    let mut plausible = BTreeMap::new();
+    let mut variants = BTreeMap::new();
+    let mut inconsistent = BTreeSet::new();
+    for candidate in &set.candidates {
+        let record = &candidate.record;
+        let page = set
+            .page_receipts
+            .get(candidate.page - 1)
+            .ok_or("Missing OpenFIGI page receipt")?;
+        let assessment = if has_typed && record.is_header() && !profile.allow_deal_headers {
+            Assessment::rejected("deal_header")
+        } else {
+            assess(filing, record, set, profile)
+        };
+        diagnostics.push(json!({
+            "page": candidate.page, "record": record, "response_sha256": page.response_sha256,
+            "queried_utc": page.queried_utc, "verdict": assessment.verdict,
+            "reason": assessment.reason, "match_precision": assessment.precision,
+        }));
+        let id = (&record.figi, &record.composite_figi);
+        if variants
+            .insert(id, record)
+            .is_some_and(|prior| prior != record)
+        {
+            inconsistent.insert(id);
+        }
+        if !matches!(assessment.verdict, Verdict::Rejected) {
+            plausible.entry(id).or_insert((candidate, assessment));
+        }
+    }
+    let (status, selected, keyed) = if set.truncated {
+        ("incomplete_pagination", None, false)
+    } else if plausible.len() > 1 || plausible.keys().any(|id| inconsistent.contains(id)) {
+        ("ambiguous", None, false)
+    } else if let Some((candidate, assessment)) = plausible.into_values().next() {
+        match assessment.precision {
+            Some(precision) if matches!(assessment.verdict, Verdict::Exact) => {
+                ("matched", Some((candidate, precision)), true)
+            }
+            Some(precision) => ("review", Some((candidate, precision)), false),
+            None => ("review", None, false),
+        }
+    } else {
+        ("no_match", None, false)
+    };
+    Ok(Outcome {
+        selected,
+        keyed,
+        status,
+        diagnostics,
+    })
+}
+
+impl Instrument {
+    fn is_header(&self) -> bool {
+        self.security_type.is_none() && self.security_type2.is_none()
+    }
+}
+
+fn assess(
+    filing: &Filing,
+    record: &Instrument,
+    set: &CandidateSet,
+    profile: &Profile,
+) -> Assessment {
+    if set
+        .filters
+        .get("marketSecDes")
+        .and_then(Value::as_str)
+        .zip(record.market_sector.as_deref())
+        .is_some_and(|(expected, actual)| !expected.eq_ignore_ascii_case(actual))
+    {
+        return Assessment::rejected("sector_mismatch");
+    }
+    if !valid_figi(&record.figi)
+        || record
+            .composite_figi
+            .as_deref()
+            .is_some_and(|id| !valid_figi(id))
+    {
+        return Assessment::review("invalid_figi");
+    }
+    for (key, value) in [
+        ("figi", Some(record.figi.as_str())),
+        ("composite_figi", record.composite_figi.as_deref()),
+    ] {
+        if filing
+            .keys
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .zip(value)
+            .is_some_and(|(filing, provider)| filing != provider)
+        {
+            return Assessment::rejected("existing_key_mismatch");
+        }
+    }
+    let issuer = issuer_agrees(filing.issuer(), record, profile);
+    if issuer == Some(false) {
+        return Assessment::rejected("issuer_mismatch");
+    }
+    let currency = currency_agrees(filing.attrs.currency.as_deref(), record, set);
+    if currency == Some(false) {
+        return Assessment::rejected("currency_mismatch");
+    }
+    let subtype = subtype_agrees(filing.attrs.subtype.as_deref(), record, profile);
+    if subtype == Some(false) {
+        return Assessment::rejected("subtype_mismatch");
+    }
+    let maturity = match (
+        filing.attrs.maturity.as_deref().and_then(filing_date),
+        provider_date(record, profile),
+    ) {
+        (Some(filing), Some(provider)) => {
+            match precision(filing, provider, profile.month_boundary_days) {
+                Some(value) => Some(value),
+                None => return Assessment::rejected("maturity_mismatch"),
+            }
+        }
+        _ => None,
+    };
+    for (signal, reason) in [
+        (issuer, "issuer_unproven"),
+        (currency, "currency_unproven"),
+        (subtype, "subtype_unproven"),
+    ] {
+        if signal.is_none() {
+            return Assessment::review(reason);
+        }
+    }
+    let Some(precision) = maturity else {
+        return Assessment::review("maturity_unproven");
+    };
+    let exact = profile.promotion.contains(&precision);
+    Assessment {
+        verdict: if exact {
+            Verdict::Exact
+        } else {
+            Verdict::Corroboration
+        },
+        reason: if exact {
+            "explicit_agreement"
+        } else {
+            "corroboration_only"
+        },
+        precision: Some(precision),
+    }
+}
+
+fn valid_figi(value: &str) -> bool {
+    value.len() == 12
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+}
+
+fn normalized(value: &str) -> String {
+    value
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '&')
+        .filter(|token| !token.is_empty())
+        .map(str::to_uppercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn issuer_name(value: &str, profile: &Profile) -> String {
+    let normalized = normalized(value);
+    normalized
+        .trim_end_matches(" LIMITED PARTNERSHIP")
+        .split_whitespace()
+        .map(|token| match token {
+            "HOLDING" => profile.tier("HOLDINGS"),
+            token if TIERS.contains(&token) => profile.tier(token),
+            _ => token.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn issuer_agrees(issuer: &str, record: &Instrument, profile: &Profile) -> Option<bool> {
+    let expected = issuer_name(issuer, profile);
+    if expected.is_empty() {
+        return None;
+    }
+    let aliases = profile
+        .issuer_aliases
+        .iter()
+        .filter(|(name, _)| issuer_name(name, profile) == expected)
+        .flat_map(|(_, aliases)| aliases.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let tiers = |name: &str| {
+        name.split_whitespace()
+            .filter(|token| TIERS.contains(token))
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>()
+    };
+    let expected_tiers = tiers(&expected);
+    if let Some(name) = record
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+    {
+        let candidate = issuer_name(name, profile);
+        let candidate_tiers = tiers(&candidate);
+        if candidate_tiers.is_empty()
+            && !expected_tiers.is_empty()
+            && aliases
+                .iter()
+                .any(|alias| issuer_name(alias, profile) == candidate)
+            && ticker_corroborates(&expected, record, profile)
+        {
+            return Some(true);
+        }
+        let allowed = std::iter::once(issuer)
+            .chain(aliases)
+            .filter(|name| tiers(&issuer_name(name, profile)) == expected_tiers);
+        let mut clipped = false;
+        for value in allowed {
+            if issuer_name(value, profile) == candidate {
+                return Some(true);
+            }
+            let prefix: String = value.chars().take(24).collect();
+            if name.chars().count() == 24 && issuer_name(&prefix, profile) == candidate {
+                if candidate_tiers == expected_tiers && !clipped_tier(value, &prefix) {
+                    return Some(true);
+                }
+                clipped = true;
+            }
+        }
+        // A clipped token may hide an issuer tier, so the result stays in review.
+        return (!clipped).then_some(false);
+    }
+    ticker_corroborates(&expected, record, profile).then_some(true)
+}
+
+fn clipped_tier(value: &str, prefix: &str) -> bool {
+    let head = prefix
+        .rsplit(|ch: char| !ch.is_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    let tail = value[prefix.len()..]
+        .split(|ch: char| !ch.is_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    if head.is_empty() || tail.is_empty() {
+        return false;
+    }
+    let tier = format!("{head}{tail}").to_uppercase();
+    TIERS.contains(&tier.as_str()) || tier == "HOLDING"
+}
+
+fn ticker_corroborates(issuer: &str, record: &Instrument, profile: &Profile) -> bool {
+    let ticker = normalized(record.ticker.as_deref().unwrap_or_default());
+    profile
+        .ticker_prefixes
+        .iter()
+        .filter(|(name, _)| issuer_name(name, profile) == issuer)
+        .flat_map(|(_, prefixes)| prefixes)
+        .any(|prefix| {
+            let prefix = normalized(prefix);
+            !prefix.is_empty()
+                && (ticker == prefix
+                    || ticker
+                        .strip_prefix(&prefix)
+                        .is_some_and(|tail| tail.starts_with(' ')))
+        })
+}
+
+fn iso_currency(value: &str) -> bool {
+    value.len() == 3
+        && value != "XXX"
+        && CURRENCIES
+            .split_ascii_whitespace()
+            .any(|code| code == value)
+}
+
+fn currency_agrees(
+    expected: Option<&str>,
+    record: &Instrument,
+    set: &CandidateSet,
+) -> Option<bool> {
+    let expected = expected?.trim().to_ascii_uppercase();
+    if !iso_currency(&expected) {
+        return None;
+    }
+    let mut codes = record
+        .security_description
+        .as_deref()
+        .unwrap_or_default()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| iso_currency(token))
+        .peekable();
+    let filter = set.filters.get("currency").and_then(Value::as_str);
+    if filter.is_none() && codes.peek().is_none() {
+        return None;
+    }
+    Some(
+        filter.is_none_or(|value| value.eq_ignore_ascii_case(&expected))
+            && codes.all(|code| code == expected),
+    )
+}
+
+fn base_subtype(value: &str) -> String {
+    let value = normalized(value);
+    match value.as_str() {
+        "REVOLVER" | "REVOLVING" | "REVOLVING CREDIT" => "REV".into(),
+        "DELAY DRAW TERM"
+        | "DELAYED DRAW TERM"
+        | "DELAY DRAW TERM LOAN"
+        | "DELAYED DRAW TERM LOAN" => "DDTL".into(),
+        "TERM LOAN" => "TERM".into(),
+        _ => value,
+    }
+}
+
+fn loan_subtype(value: &str) -> bool {
+    matches!(value, "TERM" | "REV" | "DDTL" | "PIK TERM" | "CASH TERM")
+}
+
+fn subtype_agrees(expected: Option<&str>, record: &Instrument, profile: &Profile) -> Option<bool> {
+    let expected = profile.subtype(expected?);
+    if expected.is_empty() {
+        return None;
+    }
+    let description = format!(
+        " {} ",
+        normalized(record.security_description.as_deref().unwrap_or_default())
+    );
+    let mut actual: Option<String> = None;
+    for field in &profile.subtype_fields {
+        let found = match field {
+            SubtypeField::SecurityType => record
+                .security_type
+                .as_deref()
+                .map(|value| profile.subtype(value)),
+            SubtypeField::SecurityType2 => record
+                .security_type2
+                .as_deref()
+                .map(|value| profile.subtype(value)),
+            SubtypeField::SecurityDescription => {
+                let hits = profile
+                    .descriptor_subtypes
+                    .iter()
+                    .filter(|(_, tokens)| {
+                        tokens
+                            .iter()
+                            .any(|token| description.contains(&format!(" {} ", normalized(token))))
+                    })
+                    .map(|(value, _)| profile.subtype(value))
+                    .collect::<BTreeSet<_>>();
+                if hits.len() > 1 {
+                    return None;
+                }
+                hits.into_iter().next()
+            }
+        };
+        let Some(found) = found.filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        if let Some(prior) = &actual {
+            if prior != &found
+                && (matches!(field, SubtypeField::SecurityDescription)
+                    || loan_subtype(prior) && loan_subtype(&found))
+            {
+                return None;
+            }
+        } else {
+            actual = Some(found);
+        }
+    }
+    actual.map(|actual| actual == expected)
+}
+
+enum FilingDate {
+    Day(NaiveDate),
+    Month(NaiveDate),
+}
+
+fn filing_date(value: &str) -> Option<FilingDate> {
+    let value = value.trim();
+    match value.len() {
+        10 => {
+            let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+            ((1990..=2099).contains(&date.year()) && date.format("%Y-%m-%d").to_string() == value)
+                .then_some(FilingDate::Day(date))
+        }
+        7 => {
+            let date = NaiveDate::parse_from_str(&format!("{value}-01"), "%Y-%m-%d").ok()?;
+            ((1990..=2099).contains(&date.year()) && date.format("%Y-%m").to_string() == value)
+                .then_some(FilingDate::Month(date))
+        }
+        _ => None,
+    }
+}
+
+fn provider_date(record: &Instrument, profile: &Profile) -> Option<NaiveDate> {
+    let mut dates = BTreeSet::new();
+    for field in &profile.maturity_fields {
+        let value = match field {
+            DateField::Ticker => record.ticker.as_deref(),
+            DateField::SecurityDescription => record.security_description.as_deref(),
+        };
+        dates.extend(
+            value
+                .unwrap_or_default()
+                .split(|ch: char| !ch.is_ascii_digit() && ch != '/')
+                .filter_map(numeric_date),
+        );
+    }
+    (dates.len() == 1).then(|| dates.first().copied()).flatten()
+}
+
+fn numeric_date(value: &str) -> Option<NaiveDate> {
+    let (month, rest) = value.split_once('/')?;
+    let (day, year) = rest.split_once('/')?;
+    if month.len() != 2 || day.len() != 2 || !matches!(year.len(), 2 | 4) {
+        return None;
+    }
+    let mut number: i32 = year.parse().ok()?;
+    if year.len() == 2 {
+        number += if number >= 90 { 1900 } else { 2000 };
+    }
+    if !(1990..=2099).contains(&number) {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(number, month.parse().ok()?, day.parse().ok()?)
+}
+
+fn precision(filing: FilingDate, provider: NaiveDate, boundary: u8) -> Option<Precision> {
+    let month_matches =
+        |day: NaiveDate| day.year() == provider.year() && day.month() == provider.month();
+    match filing {
+        FilingDate::Day(day) if day == provider => Some(Precision::ExactDay),
+        FilingDate::Day(day) if (day - provider).num_days().abs() <= 4 => {
+            Some(Precision::DayWithin4d)
+        }
+        FilingDate::Day(day) if month_matches(day) => Some(Precision::SameMonthYear),
+        FilingDate::Month(day) if month_matches(day) => Some(Precision::ExactMonthYear),
+        FilingDate::Month(day) if boundary > 0 => {
+            let next_month = day.checked_add_months(chrono::Months::new(1))?;
+            let days = if provider < day {
+                (day - provider).num_days()
+            } else {
+                (provider - next_month).num_days() + 1
+            };
+            (days <= i64::from(boundary)).then_some(Precision::MonthBoundary)
+        }
+        _ => None,
+    }
+}
+
+fn session_rows(
+    filing: &Filing,
+    set: &CandidateSet,
+    candidate: &Candidate,
+    page: VerifiedPage<'_>,
+    precision: Precision,
+    keyed: bool,
+    profile_sha256: &str,
+) -> Result<(String, Value, Value), Box<dyn Error>> {
+    let record = &candidate.record;
+    let content_hash = page.content_hash;
+    let page = page.receipt;
+    let fingerprint = sha256_digest(&serde_json::to_vec(&(
+        &filing.entity_type,
+        record,
+        &set.request_sha256,
+        page,
+        keyed,
+    ))?);
+    let obs_id = format!("openfigi:{}:{}", record.figi, fingerprint);
+    let locator = format!("{}#page={}", set.request_sha256, candidate.page);
+    let source = json!({
+        "channel": CHANNEL, "id": LINEAGE, "lineage": LINEAGE, "locator": locator,
+        "content_hash": content_hash, "response_sha256": page.response_sha256,
+        "queried_utc": page.queried_utc,
+    });
+    let mut keys = BTreeMap::new();
+    if keyed {
+        keys.insert("figi", &record.figi);
+        if let Some(composite) = &record.composite_figi {
+            keys.insert("composite_figi", composite);
+        }
+    }
+    let observation = json!({
+        "obs_id": obs_id, "entity_type": filing.entity_type,
+        "surface": format!("FIGI:{}", record.figi), "keys": keys,
+        "attrs": {
+            "name": record.name, "ticker": record.ticker, "security_type": record.security_type,
+            "security_type2": record.security_type2, "security_description": record.security_description,
+            "response_sha256": page.response_sha256, "queried_utc": page.queried_utc,
+        },
+        "source": source,
+    });
+    let shared_key = keys.iter().find(|(namespace, value)| {
+        filing
+            .keys
+            .get(**namespace)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(value.as_str())
+    });
+    let mut basis = json!({
+        "response_sha256": page.response_sha256, "queried_utc": page.queried_utc,
+        "request_sha256": set.request_sha256, "profile_sha256": profile_sha256,
+        "match_precision": precision, "figi": record.figi, "composite_figi": record.composite_figi,
+        "name": record.name, "ticker": record.ticker, "securityType": record.security_type,
+        "securityType2": record.security_type2, "securityDescription": record.security_description,
+        "marketSector": record.market_sector, "query": set.query, "filters": set.filters,
+    });
+    let evidence_type = if !keyed {
+        basis["corroboration_type"] = json!("attribute_agreement");
+        "context_candidate"
+    } else if let Some((namespace, value)) = shared_key {
+        basis["namespace"] = json!(namespace);
+        basis["value"] = json!(value);
+        "same_key"
+    } else {
+        "attribute_agreement"
+    };
+    let assertion = json!({
+        "type": evidence_type, "left": filing.obs_id, "right": obs_id, "basis": basis,
+        "source": source, "asserted_by": "script:canon.openfigi_v3_search",
+    });
+    Ok((obs_id, observation, assertion))
+}

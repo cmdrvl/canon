@@ -1304,6 +1304,8 @@ pub enum RegistrySubcommand {
     Build(RegistryBuildCli),
     /// Collect or replay OpenFIGI search candidates from a seed column
     Search(RegistrySearchCli),
+    /// Match cached OpenFIGI candidates and emit evidence for an existing session
+    SearchEvidence(RegistrySearchEvidenceCli),
     /// Check registry health before production use
     Lint(RegistryLintCli),
     /// List registry providers available for materialization or candidate search
@@ -2521,6 +2523,36 @@ pub struct RegistrySearchCli {
     /// OpenFIGI option such as currency=USD or max_pages=10
     #[arg(long, value_name = "KEY=VALUE")]
     pub provider_config: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RegistrySearchEvidenceCli {
+    /// Filing observations in Canon session JSONL format
+    #[arg(long)]
+    pub observations: PathBuf,
+
+    /// YAML OpenFIGI matching profile
+    #[arg(long)]
+    pub profile: PathBuf,
+
+    /// Directory containing the corresponding verified search captures
+    #[arg(long)]
+    pub cache: PathBuf,
+
+    /// Same search option used at capture, such as currency=USD or max_pages=3
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub provider_config: Vec<String>,
+
+    /// Emit a match report, provider observation JSONL, or evidence JSONL
+    #[arg(long, value_enum, default_value = "json")]
+    pub emit: RegistrySearchEvidenceEmit,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum RegistrySearchEvidenceEmit {
+    Json,
+    Observations,
+    Evidence,
 }
 
 #[derive(Debug, Clone, ValueEnum, Default)]

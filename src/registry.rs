@@ -90,6 +90,7 @@ pub use package::{
     plan_registry_package_merge, validate_registry_package,
 };
 pub(crate) use provider::search::{SearchOptions, search as search_openfigi};
+pub(crate) use provider::search_evidence::search_evidence as search_openfigi_evidence;
 pub use provider::{
     ProviderCatalogEntry, ProviderExample, ProviderOption, ProviderSchema, provider_catalog,
     provider_schema,

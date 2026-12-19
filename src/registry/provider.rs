@@ -8,6 +8,7 @@ use std::{
 };
 
 pub(crate) mod search;
+pub(crate) mod search_evidence;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryMaterializedEntry {

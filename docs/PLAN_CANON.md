@@ -143,6 +143,7 @@ canon registry export --format dbt-seed|search-index|key-crosswalk|entity-card|l
 canon registry providers [--emit json|summary | --json]
 canon registry provider-schema <PROVIDER> [--emit json|summary | --json]
 canon registry search --seed <SEED> --seed-column <COLUMN> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]
+canon registry search-evidence --observations <JSONL> --profile <YAML> --cache <DIR> [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]
 canon registry next-id [PREFIX] --registry <DIR> [--zero-pad <N>] [--emit plain|json | --json]
 canon registry check-id <ID> [--registry <DIR> | --registries <MAP_YAML>] [--emit json|summary | --json]
 canon registry identity --registry <DIR> [--ref <REF>] [--emit json|summary | --json]
@@ -316,6 +317,21 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 - collects instrument candidates from OpenFIGI `/v3/search` for each distinct query in the seed column. `canon registry provider-schema openfigi-search` describes filters, `base_url`, credential fallback, and `max_pages` (default 10).
 - emits `canon.openfigi.search_candidates.v1` with the query and filters, candidate records in page order, and page receipts carrying a SHA-256 digest and UTC capture time. When a cursor remains at the page limit, the set is `truncated: true` with status `incomplete_pagination`. Search does not select a FIGI or write registry mappings or session assertions.
 - the cache stores request receipts in `openfigi-search/<request digest without prefix>.json` and exact response bytes in `oci/blobs/sha256/`. Endpoint, query, filters, and page limit identify a capture. Credentials are kept out of receipts. A repeated request uses the existing capture, and `--replay` refuses instead of using the network if the capture is missing or invalid. Use a new cache directory for a fresh capture.
+
+#### OpenFIGI search evidence
+
+`canon registry search-evidence` replays the same cache offline. Filing observations carry `obs_id`, `entity_type`, `surface`, and scalar `attrs` with `currency`, `subtype`, and `maturity` (YYYY-MM-DD or YYYY-MM). Set `attrs.issuer` to name an issuer separately from the instrument surface. `attrs.openfigi_query` overrides the query, which otherwise comes from the issuer or surface. Supply the capture's provider options, including the endpoint override and page limit when used.
+
+A minimal YAML profile contains `version: canon.openfigi.match_profile.v1`. Optional settings are:
+
+- `subtype_fields` in priority order, default `[security_type, security_type2, security_description]`. `subtype_aliases` maps a subtype to spellings. `descriptor_subtypes` maps a subtype to whole-token phrases. Distinct loan subtypes cannot be declared aliases.
+- `maturity_fields`, default `[ticker, security_description]`, must yield one consistent strict MM/DD/YY or MM/DD/YYYY date in 1990–2099. `month_boundary_days` enables corroboration within 1–3 days across a month boundary for month-precision filings.
+- `issuer_aliases` maps issuers to explicit alternative names. `ticker_prefixes` supplies exact corroborating prefixes for records without a name or for a declared rename whose provider name omits the original tier. `issuer_tier_equivalences` declares disjoint groups of protected tier tokens, such as `[[HOLDINGS, HOLDCO]]`. A 24-character prefix must preserve the issuer's protected tier.
+- `allow_deal_headers` defaults to false. `promotion` can restrict the default exact-day and exact-month-year precisions.
+
+Only an untruncated set with one eligible FIGI and agreeing issuer, currency, subtype, and exact maturity precision receives keys. Currency comes from the recorded filter or a whole ISO currency code in the description. A conflicting description code rejects the record. Nearby dates remain corroboration. Ambiguity and missing attributes are visible in the JSON report.
+
+`--emit observations` streams separate provider observations. `--emit evidence` streams assertions referencing the existing filing IDs and the new provider observations. Exact matches emit `attribute_agreement`, or `same_key` if the filing independently carried that key. Corroboration emits `context_candidate` without provider keys. Assertions retain the receipt's SHA-256 and capture time. Their session provenance carries the BLAKE3 digest of the verified response bytes. Ingest both observation sets before asserting the evidence, then use the session rule table to set acceptance policy.
 
 `canon registry identity --registry <DIR> [--ref <REF>] [--emit json|summary | --json]`
 - prints `canon_registry_identity.v0`: registry id and version, `package_digest`, and `content_hash`, the hash of the sorted `path / bytes / blake3` list over registry.json, every mapping file, `_anchors/*`, `_escrow/*`, `_build.json`, `relations.jsonl` and `corrections.jsonl`; the hash does not depend on the directory path or file order
