@@ -324,14 +324,29 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 
 A minimal YAML profile contains `version: canon.openfigi.match_profile.v1`. Optional settings are:
 
-- `subtype_fields` in priority order, default `[security_type, security_type2, security_description]`. `subtype_aliases` maps a subtype to spellings. `descriptor_subtypes` maps a subtype to whole-token phrases. Distinct loan subtypes cannot be declared aliases.
+- `subtype_fields` in priority order, default `[security_type, security_type2, security_description]`. `subtype_aliases` maps a subtype to equivalent spellings and `descriptor_subtypes` maps it to whole-token phrases. `distinct_subtypes` protects declared subtype names from being aliases of another subtype or reassigned by a descriptor rule. Conflicting protected types on one candidate stay in review. Canon supplies case and punctuation folding. Profiles supply vocabulary and distinctions.
 - `maturity_fields`, default `[ticker, security_description]`, must yield one consistent strict MM/DD/YY or MM/DD/YYYY date in 1990–2099. `month_boundary_days` enables corroboration within 1–3 days across a month boundary for month-precision filings.
-- `issuer_aliases` maps issuers to explicit alternative names. `ticker_prefixes` supplies exact corroborating prefixes for records without a name or for a declared rename whose provider name omits the original tier. `issuer_tier_equivalences` declares disjoint groups of protected tier tokens, such as `[[HOLDINGS, HOLDCO]]`. Canon folds dotted initials, common domain endings and equivalent legal suffixes. A 22–26 character provider prefix is compared after punctuation folding. Missing or clipped protected tiers stay in review.
+- `issuer_aliases` maps issuers to explicit alternative names. `ticker_prefixes` supplies exact corroborating prefixes for unnamed records or for a declared rename whose provider name omits the original tier. `issuer_tier_equivalences` declares disjoint groups of protected tier tokens, such as `[[HOLDINGS, HOLDCO]]`. Canon folds dotted initials, common domain endings and equivalent legal suffixes. A provider may omit one unprotected trailing legal form if the rest of the name agrees. A 22–26 character prefix is compared after punctuation folding. With `allow_clipped_issuer_tiers: true`, the prefix must come from the filing issuer and completing its last token must recover every protected tier.
+- `corroborate_sibling_tickers: true` lets an unnamed provider record use a named record with the same first ticker token in the complete candidate set. A conflicting or unproven name sharing that token prevents corroboration. The assertion cites the sibling FIGI and response receipt.
 - `seniority_tokens: [1L, 2L, SUB, UNSEC]` declares the vocabulary for optional `attrs.seniority`. When supplied, the filing value must agree with one distinct whole token in the security description. Omit the attribute to leave this comparison off.
 - `currency_by_security_type: {PRIV PLACEMENT: USD}` suggests a currency when both the capture filter and description lack one. A compatible suggestion can emit an unkeyed `context_candidate` for review. It cannot override a conflicting code or establish currency for key assignment.
-- `allow_deal_headers` defaults to false. Records with neither security type are excluded even when they are the only result. `promotion` can restrict the default exact-day and exact-month-year precisions.
+- `allow_deal_headers` defaults to false. Records with neither security type are excluded even when they are the only result. A perpetual ticker with no concrete date conflicts with a dated filing.
+- `promotion` defaults to `[exact_day, exact_month_year]`. A profile can also select `day_within_4d`, `same_month_year`, or `month_end_rounding`. The last choice requires a provider date on the final calendar day of the same month as the filing. Cross-month dates can only corroborate.
+- `prefer_proven_matches: true` permits a unique promotable match to take precedence over records missing only the issuer name or maturity. Conflicting duplicates, multiple candidates with proven attributes, and other missing or conflicting signals can still prevent promotion.
 
-Only an untruncated set with one eligible FIGI and agreeing issuer, currency, subtype, and exact maturity precision receives keys. Currency comes from the recorded filter or a whole ISO currency code in the description. A conflicting description code rejects the record. Nearby dates remain corroboration. Ambiguity and missing attributes are visible in the JSON report.
+Only an untruncated set with one eligible FIGI and agreeing issuer, currency, subtype, and profile-authorized maturity precision receives keys. Currency comes from the recorded filter or a whole ISO currency code in the description. A conflicting description code rejects the record. Ambiguity and missing attributes are visible in the JSON report.
+
+Profiles that relied on the former built-in loan spellings can declare the same policy with:
+
+```yaml
+distinct_subtypes: [TERM, REV, DDTL, PIK TERM, CASH TERM]
+subtype_aliases:
+  TERM: [TERM LOAN]
+  REV: [REVOLVER, REVOLVING, REVOLVING CREDIT]
+  DDTL: [DELAY DRAW TERM, DELAYED DRAW TERM, DELAY DRAW TERM LOAN, DELAYED DRAW TERM LOAN]
+```
+
+A caller accepting PIK toggles as TERM can omit `PIK TERM` from `distinct_subtypes` and declare it as a TERM alias.
 
 `--emit observations` streams separate provider observations. `--emit evidence` streams assertions referencing the existing filing IDs and the new provider observations. Exact matches emit `attribute_agreement`, or `same_key` if the filing independently carried that key. Corroboration emits `context_candidate` without provider keys. Assertions retain the receipt's SHA-256 and capture time. Their session provenance carries the BLAKE3 digest of the verified response bytes. Ingest both observation sets before asserting the evidence, then use the session rule table to set acceptance policy.
 

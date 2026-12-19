@@ -81,6 +81,8 @@ struct Profile {
     _version: ProfileVersion,
     #[serde(default)]
     subtype_aliases: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    distinct_subtypes: Vec<String>,
     #[serde(default = "default_subtype_fields")]
     subtype_fields: Vec<SubtypeField>,
     #[serde(default)]
@@ -99,6 +101,12 @@ struct Profile {
     issuer_tier_equivalences: Vec<Vec<String>>,
     #[serde(default)]
     allow_deal_headers: bool,
+    #[serde(default)]
+    prefer_proven_matches: bool,
+    #[serde(default)]
+    corroborate_sibling_tickers: bool,
+    #[serde(default)]
+    allow_clipped_issuer_tiers: bool,
     #[serde(default)]
     month_boundary_days: u8,
     #[serde(default = "default_promotion")]
@@ -134,6 +142,7 @@ enum Precision {
     #[serde(rename = "day_within_4d")]
     DayWithin4d,
     SameMonthYear,
+    MonthEndRounding,
     MonthBoundary,
 }
 
@@ -156,14 +165,15 @@ fn default_promotion() -> Vec<Precision> {
 impl Profile {
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.month_boundary_days > 3
-            || self
-                .promotion
-                .iter()
-                .any(|value| !default_promotion().contains(value))
             || self.subtype_fields.is_empty()
             || self.maturity_fields.is_empty()
         {
-            return Err("OpenFIGI profile requires extraction fields, a 0–3 day month boundary, and exact-only promotion".into());
+            return Err(
+                "OpenFIGI profile requires extraction fields and a 0–3 day month boundary".into(),
+            );
+        }
+        if self.promotion.contains(&Precision::MonthBoundary) {
+            return Err("OpenFIGI cross-month dates can only corroborate a match".into());
         }
         let mut tokens = BTreeSet::new();
         for token in &self.seniority_tokens {
@@ -231,42 +241,67 @@ impl Profile {
                 }
             }
         }
+        let mut distinct = BTreeSet::new();
+        for value in &self.distinct_subtypes {
+            let value = normalized(value);
+            if value.is_empty() || !distinct.insert(value) {
+                return Err("OpenFIGI distinct_subtypes must be nonblank and unique".into());
+            }
+        }
+        let mut canonical_names = BTreeSet::new();
         let mut subtypes = BTreeMap::new();
         for (canonical, aliases) in &self.subtype_aliases {
-            let canonical = base_subtype(canonical);
+            let canonical = normalized(canonical);
+            if canonical.is_empty() || !canonical_names.insert(canonical.clone()) {
+                return Err("OpenFIGI canonical subtype names must be nonblank and unique".into());
+            }
             for alias in aliases {
-                let alias = base_subtype(alias);
+                let alias = normalized(alias);
                 if alias.is_empty()
-                    || canonical.is_empty()
-                    || (loan_subtype(&alias) && alias != canonical)
+                    || (distinct.contains(&alias) && alias != canonical)
                     || subtypes
                         .insert(alias, canonical.clone())
                         .is_some_and(|prior| prior != canonical)
                 {
-                    return Err("OpenFIGI subtype aliases must be nonblank and cannot merge distinct loan subtypes".into());
+                    return Err("OpenFIGI subtype aliases must be nonblank and cannot merge declared distinct subtypes".into());
                 }
             }
+        }
+        if canonical_names
+            .iter()
+            .any(|name| subtypes.get(name).is_some_and(|target| target != name))
+        {
+            return Err(
+                "OpenFIGI canonical subtype names cannot be aliases of another subtype".into(),
+            );
         }
         for (canonical, tokens) in &self.descriptor_subtypes {
             if canonical.trim().is_empty()
                 || tokens.iter().any(|token| {
-                    let token = base_subtype(token);
+                    let token = normalized(token);
                     token.is_empty()
-                        || (loan_subtype(&token) && self.subtype(&token) != self.subtype(canonical))
+                        || (distinct.contains(&token)
+                            && self.subtype(&token) != self.subtype(canonical))
                 })
             {
-                return Err("OpenFIGI descriptor subtype tokens must be nonblank and cannot merge distinct loan subtypes".into());
+                return Err("OpenFIGI descriptor subtype tokens must be nonblank and cannot merge declared distinct subtypes".into());
             }
         }
         Ok(())
     }
 
     fn subtype(&self, value: &str) -> String {
-        let value = base_subtype(value);
+        let value = normalized(value);
         self.subtype_aliases
             .iter()
-            .find(|(_, aliases)| aliases.iter().any(|alias| base_subtype(alias) == value))
-            .map_or(value, |(canonical, _)| base_subtype(canonical))
+            .find(|(_, aliases)| aliases.iter().any(|alias| normalized(alias) == value))
+            .map_or(value, |(canonical, _)| normalized(canonical))
+    }
+
+    fn is_distinct_subtype(&self, value: &str) -> bool {
+        self.distinct_subtypes
+            .iter()
+            .any(|entry| normalized(entry) == value)
     }
 
     fn tier(&self, value: &str) -> String {
@@ -392,6 +427,20 @@ pub(crate) fn search_evidence(
                 outcome.keyed,
                 &profile_sha256,
             )?;
+            if let Some(sibling) = outcome.issuer_sibling {
+                let receipt = set
+                    .page_receipts
+                    .get(sibling.page - 1)
+                    .ok_or("Missing OpenFIGI sibling page receipt")?;
+                assertion["basis"]["issuer_sibling"] = json!({
+                    "figi": sibling.record.figi,
+                    "name": sibling.record.name,
+                    "ticker": sibling.record.ticker,
+                    "page": sibling.page,
+                    "response_sha256": receipt.response_sha256,
+                    "queried_utc": receipt.queried_utc,
+                });
+            }
             if let Some(seniority) = &filing.attrs.seniority {
                 assertion["basis"]["seniority"] = json!(seniority);
             }
@@ -496,6 +545,7 @@ impl Assessment {
 
 struct Outcome<'a> {
     selected: Option<(&'a Candidate, Precision)>,
+    issuer_sibling: Option<&'a Candidate>,
     keyed: bool,
     status: &'static str,
     diagnostics: Vec<Value>,
@@ -506,6 +556,7 @@ fn evaluate_set<'a>(
     set: &'a CandidateSet,
     profile: &Profile,
 ) -> Result<Outcome<'a>, Box<dyn Error>> {
+    let siblings = sibling_issuers(filing.issuer(), set, profile);
     let mut diagnostics = Vec::new();
     let mut plausible = BTreeMap::new();
     let mut variants = BTreeMap::new();
@@ -516,10 +567,25 @@ fn evaluate_set<'a>(
             .page_receipts
             .get(candidate.page - 1)
             .ok_or("Missing OpenFIGI page receipt")?;
-        let assessment = if record.is_header() && !profile.allow_deal_headers {
-            Assessment::rejected("deal_header")
+        let (assessment, sibling) = if record.is_header() && !profile.allow_deal_headers {
+            (Assessment::rejected("deal_header"), None)
         } else {
-            assess(filing, record, set, profile)
+            let issuer = issuer_agrees(filing.issuer(), record, profile);
+            let sibling = if issuer.is_none() && issuer_missing(record) {
+                ticker_head(record).and_then(|head| siblings.get(head).copied().flatten())
+            } else {
+                None
+            };
+            (
+                assess(
+                    filing,
+                    record,
+                    set,
+                    profile,
+                    issuer.or(sibling.map(|_| true)),
+                ),
+                sibling,
+            )
         };
         diagnostics.push(json!({
             "page": candidate.page, "record": record, "response_sha256": page.response_sha256,
@@ -534,25 +600,53 @@ fn evaluate_set<'a>(
             inconsistent.insert(id);
         }
         if !matches!(assessment.verdict, Verdict::Rejected) {
-            plausible.entry(id).or_insert((candidate, assessment));
+            plausible
+                .entry(id)
+                .or_insert((candidate, assessment, sibling));
         }
     }
-    let (status, selected, keyed) = if set.truncated {
-        ("incomplete_pagination", None, false)
+    if profile.prefer_proven_matches
+        && plausible
+            .values()
+            .filter(|(_, a, _)| !matches!(a.verdict, Verdict::Review))
+            .count()
+            == 1
+        && plausible
+            .values()
+            .any(|(_, a, _)| matches!(a.verdict, Verdict::Exact))
+    {
+        // Only missing data can be set aside. A candidate with a clipped
+        // tier, contradictory variants or another unresolved signal can compete.
+        plausible.retain(|id, (candidate, a, _)| {
+            inconsistent.contains(id)
+                || !matches!(a.verdict, Verdict::Review)
+                || !(a.reason == "issuer_unproven"
+                    && issuer_missing(&candidate.record)
+                    && matches!(
+                        assess(filing, &candidate.record, set, profile, Some(true)).verdict,
+                        Verdict::Exact
+                    )
+                    || a.reason == "maturity_unproven"
+                        && !provider_has_date_token(&candidate.record, profile))
+        });
+    }
+    let (status, selected, keyed, issuer_sibling) = if set.truncated {
+        ("incomplete_pagination", None, false, None)
     } else if plausible.len() > 1 || plausible.keys().any(|id| inconsistent.contains(id)) {
-        ("ambiguous", None, false)
-    } else if let Some((candidate, assessment)) = plausible.into_values().next() {
+        ("ambiguous", None, false, None)
+    } else if let Some((candidate, assessment, sibling)) = plausible.into_values().next() {
         match assessment.precision {
             Some(precision) if matches!(assessment.verdict, Verdict::Exact) => {
-                ("matched", Some((candidate, precision)), true)
+                ("matched", Some((candidate, precision)), true, sibling)
             }
-            Some(precision) => ("review", Some((candidate, precision)), false),
-            None => ("review", None, false),
+            Some(precision) => ("review", Some((candidate, precision)), false, sibling),
+            None => ("review", None, false, None),
         }
     } else {
-        ("no_match", None, false)
+        ("no_match", None, false, None)
     };
     Ok(Outcome {
+        issuer_sibling,
         selected,
         keyed,
         status,
@@ -573,14 +667,9 @@ fn assess(
     record: &Instrument,
     set: &CandidateSet,
     profile: &Profile,
+    issuer: Option<bool>,
 ) -> Assessment {
-    if set
-        .filters
-        .get("marketSecDes")
-        .and_then(Value::as_str)
-        .zip(record.market_sector.as_deref())
-        .is_some_and(|(expected, actual)| !expected.eq_ignore_ascii_case(actual))
-    {
+    if sector_conflicts(record, set) {
         return Assessment::rejected("sector_mismatch");
     }
     if !valid_figi(&record.figi)
@@ -606,7 +695,6 @@ fn assess(
             return Assessment::rejected("existing_key_mismatch");
         }
     }
-    let issuer = issuer_agrees(filing.issuer(), record, profile);
     if issuer == Some(false) {
         return Assessment::rejected("issuer_mismatch");
     }
@@ -632,16 +720,25 @@ fn assess(
     if subtype == Some(false) {
         return Assessment::rejected("subtype_mismatch");
     }
-    let maturity = match (
-        filing.attrs.maturity.as_deref().and_then(filing_date),
-        provider_date(record, profile),
-    ) {
-        (Some(filing), Some(provider)) => {
-            match precision(filing, provider, profile.month_boundary_days) {
-                Some(value) => Some(value),
-                None => return Assessment::rejected("maturity_mismatch"),
-            }
-        }
+    let filing_maturity = filing.attrs.maturity.as_deref().and_then(filing_date);
+    let provider_maturity = provider_date(record, profile);
+    if filing_maturity.is_some()
+        && provider_maturity.is_none()
+        && record.ticker.as_deref().is_some_and(|ticker| {
+            ticker
+                .split_ascii_whitespace()
+                .skip(1)
+                .any(|word| word.eq_ignore_ascii_case("PERP"))
+        })
+        && !provider_has_date_token(record, profile)
+    {
+        return Assessment::rejected("maturity_mismatch");
+    }
+    let maturity = match (filing_maturity, provider_maturity) {
+        (Some(filing), Some(provider)) => match precision(filing, provider, profile) {
+            Some(value) => Some(value),
+            None => return Assessment::rejected("maturity_mismatch"),
+        },
         _ => None,
     };
     for (signal, reason) in [
@@ -665,17 +762,23 @@ fn assess(
             precision: Some(precision),
         };
     }
-    let exact = profile.promotion.contains(&precision);
+    let exact = profile.promotion.contains(&precision)
+        && filing_maturity
+            .zip(provider_maturity)
+            .is_some_and(|(filing, provider)| {
+                let (FilingDate::Day(date) | FilingDate::Month(date)) = filing;
+                same_month(date, provider)
+            });
     Assessment {
         verdict: if exact {
             Verdict::Exact
         } else {
             Verdict::Corroboration
         },
-        reason: if exact {
-            "explicit_agreement"
-        } else {
-            "corroboration_only"
+        reason: match (exact, precision) {
+            (true, Precision::ExactDay | Precision::ExactMonthYear) => "explicit_agreement",
+            (true, _) => "profile_maturity_agreement",
+            (false, _) => "corroboration_only",
         },
         precision: Some(precision),
     }
@@ -793,22 +896,29 @@ fn issuer_agrees(issuer: &str, record: &Instrument, profile: &Profile) -> Option
         let mut clipped = false;
         for value in allowed {
             let full = issuer_name(value, profile);
-            // A provider can omit the last of two stacked legal forms.
-            // Require the first form to remain, and never drop a tier.
-            let stacked = full.rsplit_once(' ').is_some_and(|(base, last)| {
-                base == candidate
-                    && legal_form(last).is_some()
-                    && base.rsplit(' ').next().and_then(legal_form).is_some()
+            let omitted_suffix = full.rsplit_once(' ').is_some_and(|(base, last)| {
+                base == candidate && legal_form(last).is_some() && candidate_tiers == expected_tiers
             });
-            if full == candidate || stacked {
+            if full == candidate || omitted_suffix {
                 return Some(true);
             }
             // Provider truncation happens after punctuation folding. Measure
             // characters before legal-form abbreviation (a cut can split it).
             let text = issuer_text(value);
             if (22..=26).contains(&prefix.chars().count()) && text.starts_with(&prefix) {
-                if candidate_tiers == expected_tiers && !clipped_tier(&text, &prefix) {
+                let clipped_token = clipped_tier(&text, &prefix);
+                if candidate_tiers == expected_tiers && clipped_token.is_none() {
                     return Some(true);
+                }
+                if profile.allow_clipped_issuer_tiers
+                    && value == issuer
+                    && let Some(tier) = clipped_token
+                {
+                    let mut tiers_with_completion = candidate_tiers.clone();
+                    tiers_with_completion.insert(profile.tier(&tier));
+                    if tiers_with_completion == expected_tiers {
+                        return Some(true);
+                    }
                 }
                 clipped = true;
             }
@@ -819,7 +929,7 @@ fn issuer_agrees(issuer: &str, record: &Instrument, profile: &Profile) -> Option
     ticker_corroborates(&expected, record, profile).then_some(true)
 }
 
-fn clipped_tier(value: &str, prefix: &str) -> bool {
+fn clipped_tier(value: &str, prefix: &str) -> Option<String> {
     let head = prefix
         .rsplit(|ch: char| !ch.is_alphanumeric())
         .next()
@@ -829,10 +939,73 @@ fn clipped_tier(value: &str, prefix: &str) -> bool {
         .next()
         .unwrap_or_default();
     if head.is_empty() || tail.is_empty() {
-        return false;
+        return None;
     }
     let tier = format!("{head}{tail}").to_uppercase();
-    TIERS.contains(&tier.as_str()) || tier == "HOLDING"
+    if tier == "HOLDING" {
+        Some("HOLDINGS".into())
+    } else {
+        TIERS.contains(&tier.as_str()).then_some(tier)
+    }
+}
+
+fn issuer_missing(record: &Instrument) -> bool {
+    record
+        .name
+        .as_deref()
+        .is_none_or(|name| name.trim().is_empty())
+}
+
+fn sector_conflicts(record: &Instrument, set: &CandidateSet) -> bool {
+    set.filters
+        .get("marketSecDes")
+        .and_then(Value::as_str)
+        .zip(record.market_sector.as_deref())
+        .is_some_and(|(expected, actual)| !expected.eq_ignore_ascii_case(actual))
+}
+
+fn ticker_head(record: &Instrument) -> Option<&str> {
+    let head = record.ticker.as_deref()?.split_ascii_whitespace().next()?;
+    (head.bytes().any(|byte| byte.is_ascii_uppercase())
+        && head
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+    .then_some(head)
+}
+
+fn sibling_issuers<'a>(
+    issuer: &str,
+    set: &'a CandidateSet,
+    profile: &Profile,
+) -> BTreeMap<&'a str, Option<&'a Candidate>> {
+    let mut siblings = BTreeMap::new();
+    if set.truncated || !profile.corroborate_sibling_tickers {
+        return siblings;
+    }
+    for candidate in &set.candidates {
+        let record = &candidate.record;
+        if issuer_missing(record) {
+            continue;
+        }
+        let Some(head) = ticker_head(record) else {
+            continue;
+        };
+        let witness = (!record.is_header()
+            && valid_figi(&record.figi)
+            && !sector_conflicts(record, set)
+            && issuer_agrees(issuer, record, profile) == Some(true))
+        .then_some(candidate);
+        // One conflicting or unproven named record makes the prefix unusable.
+        siblings
+            .entry(head)
+            .and_modify(|prior| {
+                if witness.is_none() {
+                    *prior = None;
+                }
+            })
+            .or_insert(witness);
+    }
+    siblings
 }
 
 fn ticker_corroborates(issuer: &str, record: &Instrument, profile: &Profile) -> bool {
@@ -933,23 +1106,6 @@ fn currency_agrees(
     )
 }
 
-fn base_subtype(value: &str) -> String {
-    let value = normalized(value);
-    match value.as_str() {
-        "REVOLVER" | "REVOLVING" | "REVOLVING CREDIT" => "REV".into(),
-        "DELAY DRAW TERM"
-        | "DELAYED DRAW TERM"
-        | "DELAY DRAW TERM LOAN"
-        | "DELAYED DRAW TERM LOAN" => "DDTL".into(),
-        "TERM LOAN" => "TERM".into(),
-        _ => value,
-    }
-}
-
-fn loan_subtype(value: &str) -> bool {
-    matches!(value, "TERM" | "REV" | "DDTL" | "PIK TERM" | "CASH TERM")
-}
-
 fn subtype_agrees(expected: Option<&str>, record: &Instrument, profile: &Profile) -> Option<bool> {
     let expected = profile.subtype(expected?);
     if expected.is_empty() {
@@ -959,7 +1115,7 @@ fn subtype_agrees(expected: Option<&str>, record: &Instrument, profile: &Profile
         " {} ",
         normalized(record.security_description.as_deref().unwrap_or_default())
     );
-    let mut actual: Option<String> = None;
+    let mut actual: Option<(String, SubtypeField)> = None;
     for field in &profile.subtype_fields {
         let found = match field {
             SubtypeField::SecurityType => record
@@ -990,20 +1146,22 @@ fn subtype_agrees(expected: Option<&str>, record: &Instrument, profile: &Profile
         let Some(found) = found.filter(|value| !value.is_empty()) else {
             continue;
         };
-        if let Some(prior) = &actual {
+        if let Some((prior, prior_field)) = &actual {
             if prior != &found
                 && (matches!(field, SubtypeField::SecurityDescription)
-                    || loan_subtype(prior) && loan_subtype(&found))
+                    || matches!(prior_field, SubtypeField::SecurityDescription)
+                    || profile.is_distinct_subtype(prior) && profile.is_distinct_subtype(&found))
             {
                 return None;
             }
         } else {
-            actual = Some(found);
+            actual = Some((found, *field));
         }
     }
-    actual.map(|actual| actual == expected)
+    actual.map(|(actual, _)| actual == expected)
 }
 
+#[derive(Clone, Copy)]
 enum FilingDate {
     Day(NaiveDate),
     Month(NaiveDate),
@@ -1027,20 +1185,29 @@ fn filing_date(value: &str) -> Option<FilingDate> {
 }
 
 fn provider_date(record: &Instrument, profile: &Profile) -> Option<NaiveDate> {
-    let mut dates = BTreeSet::new();
-    for field in &profile.maturity_fields {
+    let dates = provider_date_tokens(record, profile)
+        .filter_map(numeric_date)
+        .collect::<BTreeSet<_>>();
+    (dates.len() == 1).then(|| dates.first().copied()).flatten()
+}
+
+fn provider_has_date_token(record: &Instrument, profile: &Profile) -> bool {
+    provider_date_tokens(record, profile).any(|token| token.contains('/'))
+}
+
+fn provider_date_tokens<'a>(
+    record: &'a Instrument,
+    profile: &'a Profile,
+) -> impl Iterator<Item = &'a str> + 'a {
+    profile.maturity_fields.iter().flat_map(|field| {
         let value = match field {
             DateField::Ticker => record.ticker.as_deref(),
             DateField::SecurityDescription => record.security_description.as_deref(),
         };
-        dates.extend(
-            value
-                .unwrap_or_default()
-                .split(|ch: char| !ch.is_ascii_digit() && ch != '/')
-                .filter_map(numeric_date),
-        );
-    }
-    (dates.len() == 1).then(|| dates.first().copied()).flatten()
+        value
+            .unwrap_or_default()
+            .split(|ch: char| !ch.is_ascii_digit() && ch != '/')
+    })
 }
 
 fn numeric_date(value: &str) -> Option<NaiveDate> {
@@ -1059,24 +1226,43 @@ fn numeric_date(value: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(number, month.parse().ok()?, day.parse().ok()?)
 }
 
-fn precision(filing: FilingDate, provider: NaiveDate, boundary: u8) -> Option<Precision> {
-    let month_matches =
-        |day: NaiveDate| day.year() == provider.year() && day.month() == provider.month();
+fn same_month(left: NaiveDate, right: NaiveDate) -> bool {
+    left.year() == right.year() && left.month() == right.month()
+}
+
+fn precision(filing: FilingDate, provider: NaiveDate, profile: &Profile) -> Option<Precision> {
+    let month_matches = |day: NaiveDate| same_month(day, provider);
     match filing {
         FilingDate::Day(day) if day == provider => Some(Precision::ExactDay),
+        FilingDate::Day(day)
+            if month_matches(day)
+                && profile.promotion.contains(&Precision::MonthEndRounding)
+                && provider
+                    .succ_opt()
+                    .is_some_and(|next| next.month() != provider.month()) =>
+        {
+            Some(Precision::MonthEndRounding)
+        }
         FilingDate::Day(day) if (day - provider).num_days().abs() <= 4 => {
-            Some(Precision::DayWithin4d)
+            if month_matches(day)
+                && profile.promotion.contains(&Precision::SameMonthYear)
+                && !profile.promotion.contains(&Precision::DayWithin4d)
+            {
+                Some(Precision::SameMonthYear)
+            } else {
+                Some(Precision::DayWithin4d)
+            }
         }
         FilingDate::Day(day) if month_matches(day) => Some(Precision::SameMonthYear),
         FilingDate::Month(day) if month_matches(day) => Some(Precision::ExactMonthYear),
-        FilingDate::Month(day) if boundary > 0 => {
+        FilingDate::Month(day) if profile.month_boundary_days > 0 => {
             let next_month = day.checked_add_months(chrono::Months::new(1))?;
             let days = if provider < day {
                 (day - provider).num_days()
             } else {
                 (provider - next_month).num_days() + 1
             };
-            (days <= i64::from(boundary)).then_some(Precision::MonthBoundary)
+            (days <= i64::from(profile.month_boundary_days)).then_some(Precision::MonthBoundary)
         }
         _ => None,
     }

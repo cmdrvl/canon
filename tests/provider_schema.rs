@@ -893,6 +893,400 @@ fn search_evidence_checks_issuer_tiers_seniority_and_currency_in_verified_pages(
 }
 
 #[test]
+fn openfigi_profiles_can_resolve_reported_misses_without_promoting_conflicts() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let row = |figi: &str, name: Option<&str>, ticker: &str, kind: Option<&str>| {
+        json!({"figi":figi, "name":name, "ticker":ticker, "securityType":kind,
+            "marketSector":"Corp", "securityDescription":"TL 1L USD"})
+    };
+    let petvet = |figi, ticker| row(figi, Some("PETVET CARE CENTERS LLC"), ticker, Some("TERM"));
+    let mut conflicting_subtype = petvet("BBG000000044", "PEVETM L 11/15/29 2");
+    conflicting_subtype["securityType2"] = json!("REV");
+    let zoom = row(
+        "BBG01YGLKWH9",
+        Some("USERZOOM TECHNOLOGIES IN"),
+        "USETEC L 04/05/29 1",
+        Some("TERM"),
+    );
+    let zoom_stub = row("BBG01KC48174", None, "USETEC L 04/05/29 1", Some("TERM"));
+    let mut zoom_conflict = row("BBG000000043", None, "USETEC L 04/05/29 1", Some("TERM"));
+    zoom_conflict["securityDescription"] = json!("TL USD");
+    let maven = row(
+        "BBG01ZWHKKF5",
+        Some("MAVENLINK INC"),
+        "MAVENL L 06/01/29 2",
+        Some("TERM"),
+    );
+    let maven_rev = row("BBG01KV7FC10", None, "MAVENL L 06/01/29 1", Some("REV"));
+    let cases = [
+        (
+            "perp",
+            "PetVet Care Centers, LLC",
+            "2029-11",
+            "TERM",
+            vec![
+                petvet("BBG01R1VNDW0", "PEVETM L 11/30/29 1"),
+                petvet("BBG00GXJHCQ3", "PEVETM L PERP 1"),
+            ],
+            "matched",
+            "matched",
+            Some("BBG01R1VNDW0"),
+        ),
+        (
+            "legal",
+            "PetVet Care Centers, LLC",
+            "2029-11-15",
+            "REV",
+            vec![row(
+                "BBG023CYGS77",
+                Some("PETVET CARE CENTERS"),
+                "PEVETM L 11/15/29 1",
+                Some("REV"),
+            )],
+            "matched",
+            "matched",
+            Some("BBG023CYGS77"),
+        ),
+        (
+            "toggle",
+            "GS AcquisitionCo, Inc.",
+            "2028-05-25",
+            "TERM",
+            vec![row(
+                "BBG01R79MNF1",
+                Some("GS ACQUISITIONCO INC"),
+                "GSACQU L 05/25/28 1",
+                Some("PIK TERM"),
+            )],
+            "no_match",
+            "matched",
+            Some("BBG01R79MNF1"),
+        ),
+        (
+            "stub",
+            "UserZoom Technologies, Inc.",
+            "2029-04-05",
+            "TERM",
+            vec![zoom.clone(), zoom_stub],
+            "ambiguous",
+            "ambiguous",
+            None,
+        ),
+        (
+            "bad_stub",
+            "UserZoom Technologies, Inc.",
+            "2029-04-05",
+            "TERM",
+            vec![zoom, zoom_conflict],
+            "ambiguous",
+            "ambiguous",
+            None,
+        ),
+        (
+            "clip",
+            "Azurite Intermediate Holdings, Inc.",
+            "2031-03-19",
+            "DDTL",
+            vec![row(
+                "BBG01RP41P97",
+                Some("AZURITE INTERMEDIATE HOL"),
+                "AZUINT L 03/19/31 1",
+                Some("DELAY-DRAW TERM"),
+            )],
+            "review",
+            "matched",
+            Some("BBG01RP41P97"),
+        ),
+        (
+            "sibling",
+            "Mavenlink, Inc.",
+            "2029-06-01",
+            "REV",
+            vec![maven.clone(), maven_rev.clone()],
+            "review",
+            "matched",
+            Some("BBG01KV7FC10"),
+        ),
+        (
+            "ticker_conflict",
+            "Mavenlink, Inc.",
+            "2029-06-01",
+            "REV",
+            vec![
+                maven,
+                maven_rev,
+                row(
+                    "BBG000000041",
+                    Some("MAVENLINK HOLDCO"),
+                    "MAVENL L 06/01/29 2",
+                    Some("TERM"),
+                ),
+            ],
+            "review",
+            "review",
+            None,
+        ),
+        (
+            "rounded",
+            "PetVet Care Centers, LLC",
+            "2029-11-15",
+            "TERM",
+            vec![petvet("BBG01R1VNDW0", "PEVETM L 11/30/29 1")],
+            "review",
+            "matched",
+            Some("BBG01R1VNDW0"),
+        ),
+        (
+            "subtype_conflict",
+            "PetVet Care Centers, LLC",
+            "2029-11-15",
+            "TERM",
+            vec![conflicting_subtype],
+            "matched",
+            "review",
+            None,
+        ),
+        (
+            "missing_maturity",
+            "PetVet Care Centers, LLC",
+            "2029-11-15",
+            "TERM",
+            vec![
+                petvet("BBG01R1VNDW0", "PEVETM L 11/15/29 1"),
+                petvet("BBG000000045", "PEVETM L UNKNOWN 2"),
+            ],
+            "ambiguous",
+            "matched",
+            Some("BBG01R1VNDW0"),
+        ),
+        (
+            "tranches",
+            "PetVet Care Centers, LLC",
+            "2029-11-15",
+            "TERM",
+            vec![
+                petvet("BBG01R1VNDW0", "PEVETM L 11/30/29 1"),
+                petvet("BBG000000042", "PEVETM L 11/15/29 2"),
+            ],
+            "ambiguous",
+            "ambiguous",
+            None,
+        ),
+        (
+            "cross_month",
+            "PetVet Care Centers, LLC",
+            "2029-12-01",
+            "TERM",
+            vec![petvet("BBG01R1VNDW0", "PEVETM L 11/30/29 1")],
+            "review",
+            "review",
+            None,
+        ),
+    ];
+    let mut captures = BTreeMap::new();
+    let mut next_pages = BTreeMap::new();
+    let mut seeds = String::new();
+    let mut filings = String::new();
+    for (id, issuer, date, subtype, records, ..) in &cases {
+        if matches!(*id, "sibling" | "ticker_conflict") {
+            captures.insert(*id, json!({"data":&records[..1], "next":id}));
+            next_pages.insert(*id, json!({"data":&records[1..]}));
+        } else {
+            captures.insert(*id, json!({"data":records}));
+        }
+        seeds.push_str(&format!("{}\n", json!({"query":id})));
+        filings.push_str(&format!(
+            "{}\n",
+            json!({
+                "obs_id":id, "entity_type":"instrument", "surface":issuer,
+                "attrs":{"openfigi_query":id, "currency":"USD", "subtype":subtype,
+                    "maturity":date, "seniority":"1L"}
+            })
+        ));
+    }
+    fs::write(root.join("seed.jsonl"), seeds).unwrap();
+    fs::write(root.join("filings.jsonl"), filings).unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("base_url=http://{}/v3/search", server.server_addr());
+    let served = thread::spawn(move || {
+        for _ in 0..captures.len() + next_pages.len() {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap();
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).unwrap();
+            let query: Value = serde_json::from_str(&body).unwrap();
+            let page = match query["start"].as_str() {
+                Some(cursor) => &next_pages[cursor],
+                None => &captures[query["query"].as_str().unwrap()],
+            };
+            request
+                .respond(tiny_http::Response::from_string(page.to_string()))
+                .unwrap();
+        }
+    });
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_canon"));
+        cmd.current_dir(root).env_remove("OPENFIGI_API_KEY");
+        cmd
+    };
+    let options = [
+        "--cache",
+        "cache",
+        "--provider-config",
+        &endpoint,
+        "--provider-config",
+        "marketSecDes=Corp",
+    ];
+    command()
+        .args([
+            "registry",
+            "search",
+            "--seed",
+            "seed.jsonl",
+            "--seed-column",
+            "query",
+            "--rate-limit-ms",
+            "1",
+        ])
+        .args(options)
+        .assert()
+        .success();
+    served.join().unwrap();
+    let replay = |profile: &str| {
+        fs::write(
+            root.join("profile.yml"),
+            format!(
+                "version: canon.openfigi.match_profile.v1\nseniority_tokens: [1L, 2L]\n{profile}"
+            ),
+        )
+        .unwrap();
+        command()
+            .args([
+                "registry",
+                "search-evidence",
+                "--observations",
+                "filings.jsonl",
+                "--profile",
+                "profile.yml",
+            ])
+            .args(options)
+            .assert()
+    };
+    for config in [
+        "distinct_subtypes: [TERM, term]",
+        "distinct_subtypes: [TERM, REV]\nsubtype_aliases: {TERM: [REV]}",
+        "distinct_subtypes: [TERM, REV]\ndescriptor_subtypes: {TERM: [REV]}",
+        "subtype_aliases: {A: [B], B: [C]}",
+        "promotion: [month_boundary]",
+    ] {
+        replay(config).failure();
+    }
+    let report = |config: &str| -> Value {
+        serde_json::from_slice(&replay(config).success().get_output().stdout).unwrap()
+    };
+    let standard = report("subtype_aliases: {DDTL: [DELAY-DRAW TERM]}");
+    let preferred = report("prefer_proven_matches: true");
+    let stub = preferred["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edge| edge["left"] == "stub")
+        .unwrap();
+    assert_eq!(stub["basis"]["figi"], "BBG01YGLKWH9");
+    assert_eq!(stub["type"], "attribute_agreement");
+    let same_month = report("promotion: [exact_day, same_month_year]");
+    let matches = same_month["evidence"].as_array().unwrap();
+    let rounded = matches
+        .iter()
+        .find(|edge| edge["left"] == "rounded")
+        .unwrap();
+    assert_eq!(rounded["basis"]["match_precision"], "same_month_year");
+    assert_eq!(rounded["type"], "attribute_agreement");
+    let configured = report(
+        "distinct_subtypes: [TERM, REV, DDTL]\nsubtype_aliases: {TERM: [PIK TERM, UNITRANCHE PIK TERM], DDTL: [DELAY-DRAW TERM]}\nprefer_proven_matches: true\ncorroborate_sibling_tickers: true\nallow_clipped_issuer_tiers: true\npromotion: [exact_day, exact_month_year, month_end_rounding, day_within_4d]\n",
+    );
+    for (id, _, _, _, _, standard_status, configured_status, figi) in &cases {
+        for (result, status) in [
+            (&standard, standard_status),
+            (&configured, configured_status),
+        ] {
+            let observed = result["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["obs_id"] == *id)
+                .unwrap();
+            assert_eq!(
+                observed["status"].as_str(),
+                Some(*status),
+                "{id}: {observed}"
+            );
+        }
+        let asserted = configured["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|edge| edge["left"] == *id && edge["type"] != "context_candidate");
+        assert_eq!(
+            asserted.and_then(|edge| edge["basis"]["figi"].as_str()),
+            *figi,
+            "{id}"
+        );
+    }
+    let evidence = configured["evidence"].as_array().unwrap();
+    let sibling = evidence
+        .iter()
+        .find(|edge| edge["left"] == "sibling")
+        .unwrap();
+    assert_eq!(sibling["basis"]["issuer_sibling"]["figi"], "BBG01ZWHKKF5");
+    assert_eq!(sibling["basis"]["issuer_sibling"]["page"], 1);
+    let sibling_match = configured["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["obs_id"] == "sibling")
+        .unwrap();
+    let witness = sibling_match["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["record"]["figi"] == "BBG01ZWHKKF5")
+        .unwrap();
+    assert_eq!(
+        sibling["basis"]["issuer_sibling"]["response_sha256"],
+        witness["response_sha256"]
+    );
+    assert_ne!(
+        sibling["basis"]["issuer_sibling"]["response_sha256"],
+        sibling["basis"]["response_sha256"]
+    );
+    let rounded = evidence
+        .iter()
+        .find(|edge| edge["left"] == "rounded")
+        .unwrap();
+    assert_eq!(rounded["basis"]["match_precision"], "month_end_rounding");
+    let perp = configured["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["obs_id"] == "perp")
+        .unwrap();
+    assert!(
+        perp["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate["record"]["figi"] == "BBG00GXJHCQ3"
+                && candidate["reason"] == "maturity_mismatch")
+    );
+}
+
+#[test]
 #[ignore = "requires the retained public Cohort 171 captures in CANON_OPENFIGI_COHORT171_DIR"]
 fn openfigi_search_replays_real_cohort171_edge_cases() {
     let root = std::path::PathBuf::from(
