@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.27.0 — 2026-12-19
+
+### Added
+
+- OpenFIGI match profiles can declare distinct subtypes, prefer a proven
+  match over an incomplete record, corroborate an unnamed issuer from a
+  sibling ticker, and allow narrowly defined issuer truncation or month-end
+  maturity rounding. Competing proven tranches stay in review.
+
+### Changed
+
+- OpenFIGI subtype spellings are now profile data. Profiles that relied on
+  the built-in TERM, REV or DDTL spellings should declare them under
+  `subtype_aliases`. See the [migration example](docs/PLAN_CANON.md#openfigi-search-evidence).
+- `registry search-evidence` can match an issuer with one omitted legal
+  suffix and rejects explicitly perpetual records against dated filings.
+
 ## 0.26.1 — 2026-12-19
 
 ### Changed
