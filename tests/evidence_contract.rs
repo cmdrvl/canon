@@ -8,7 +8,7 @@ use evidence::{
     EvidenceExtension, EvidenceExtensionValue, EvidenceKind, EvidenceMeasurement,
     EvidenceNumericMeasurement, EvidenceOperatorRef, EvidencePolicyRef, EvidenceProvenanceRef,
     EvidenceRecord, EvidenceScope, EvidenceTarget, canonical_bundle_bytes, canonicalize_bundle,
-    canonicalize_record, merge_shards,
+    canonicalize_record, derive_evidence_id, merge_shards,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -151,6 +151,13 @@ fn evidence_contract_golden_bytes_and_hash_are_stable() {
     let expected = r#"{"version":"canon.evidence.v1","record_count":2,"content_hash":"blake3:6d7d3a2d6349a2c90849dce6b783d3732dc83349dd826376da7b0b0b3a92708e","records":[{"version":"canon.evidence.v1","evidence_id":"evidence:blake3:0445b33d4b1aafdee239c691517f1d83ef92a99742b08c25a62825514e069901","kind":"pair_support","target":{"target_kind":"pair","left_id":"surface:acme","right_id":"surface:acme_holdings"},"operator":{"namespace":"namekit","operator_id":"exact_view:core_name","operator_version":"1.0.0","adapter_id":"native"},"reason_code":"exact_name_match","policy":{"policy_id":"tenant_label.default","policy_version":"0.1.0","content_hash":"blake3:policy"},"scope":{"scope_type":"profile","scope_id":"cmbs_tenant_label","namespace":"entity"},"temporal_scope":{"as_of":"2026-06-30"},"provenance":[{"source_type":"filing","source_id":"10d:acme","locator":"rows/17","content_hash":"blake3:source-a","observed_at":"2026-06-30"}],"measurements":[{"kind":"categorical","feature_id":"view_name","value":"tenant_core"},{"kind":"numeric","feature_id":"score_units","units":"score_units","scaled_value":10000,"scale":0}],"extensions":[{"namespace":"adapter.example","schema_ref":"https://example.com/evidence-extension.schema.json","payload":{"explanation":"exact core-name agreement","inputs":["acme","acme holdings"]}}]},{"version":"canon.evidence.v1","evidence_id":"evidence:blake3:8515fb77ce330641677f1e7a4d0c176ee61bee59e1375c9d7f7c492b81c99d57","kind":"anti_merge_veto","target":{"target_kind":"pair","left_id":"surface:idera_inc","right_id":"surface:idera_pharma"},"operator":{"namespace":"review","operator_id":"cannot_link:reviewed_distinctness","operator_version":"1.0.0","adapter_id":"native"},"reason_code":"reviewed_distinctness","policy":{"policy_id":"tenant_label.default","policy_version":"0.1.0","content_hash":"blake3:policy"},"authority_basis":"reviewed_constraint","scope":{"scope_type":"profile","scope_id":"cmbs_tenant_label","namespace":"entity"},"temporal_scope":{"as_of":"2026-06-30"},"provenance":[{"source_type":"review_queue","source_id":"rq:idera","locator":"decision/4","content_hash":"blake3:source-veto","observed_at":"2026-07-01"}],"measurements":[{"kind":"categorical","feature_id":"protected_tokens","value":"inc_vs_pharmaceuticals"},{"kind":"numeric","feature_id":"score_units","units":"score_units","scaled_value":10000,"scale":0}]}]}"#;
 
     assert_eq!(actual, expected);
+    let golden: EvidenceBundle = serde_json::from_str(expected).expect("golden bundle decodes");
+    for record in golden.records {
+        assert_eq!(
+            derive_evidence_id(&record).expect("golden record ID derives"),
+            record.evidence_id,
+        );
+    }
 }
 
 fn sample_records() -> Vec<EvidenceRecord> {

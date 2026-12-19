@@ -3558,6 +3558,7 @@ pub(crate) fn read_evidence_as<T>(
     // The digest of each record's canonical bytes settles whether two records
     // with one id are the same, without keeping the bytes.
     let mut records = BTreeMap::<String, (blake3::Hash, T)>::new();
+    let mut canonical_bytes = Vec::new();
     for logical_path in snapshot
         .logical_paths()
         .filter(|path| path.starts_with("evidence/") && path.ends_with(".jsonl"))
@@ -3591,7 +3592,10 @@ pub(crate) fn read_evidence_as<T>(
                         "Repair the evidence stream, then rerun canon session solve",
                     )
                 })?;
-            let record = crate::entity::evidence_ir::canonicalize_record(record).map_err(|error| {
+            let record = crate::entity::evidence_ir::canonicalize_record_with_buffer(
+                record,
+                &mut canonical_bytes,
+            ).map_err(|error| {
                 solve_refusal(
                     format!(
                         "Evidence shard {logical_path} line {} is not canonical: {error}",
@@ -3602,7 +3606,8 @@ pub(crate) fn read_evidence_as<T>(
                 )
             })?;
             let id = record.evidence_id.clone();
-            let bytes = serde_json::to_vec(&record).map_err(|error| {
+            canonical_bytes.clear();
+            serde_json::to_writer(&mut canonical_bytes, &record).map_err(|error| {
                 solve_refusal(
                     format!(
                         "Evidence shard {logical_path} line {} cannot be serialized: {error}",
@@ -3612,7 +3617,7 @@ pub(crate) fn read_evidence_as<T>(
                     "Repair the evidence stream, then rerun canon session solve",
                 )
             })?;
-            let digest = blake3::hash(&bytes);
+            let digest = blake3::hash(&canonical_bytes);
             if let Some((previous, _)) = records.insert(id.clone(), (digest, keep(record)))
                 && previous != digest
             {

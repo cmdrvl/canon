@@ -59,7 +59,14 @@ impl fmt::Display for EvidenceError {
 
 impl Error for EvidenceError {}
 
-pub fn canonicalize_record(mut record: EvidenceRecord) -> EvidenceResult<EvidenceRecord> {
+pub fn canonicalize_record(record: EvidenceRecord) -> EvidenceResult<EvidenceRecord> {
+    canonicalize_record_with_buffer(record, &mut Vec::with_capacity(128))
+}
+
+pub(crate) fn canonicalize_record_with_buffer(
+    mut record: EvidenceRecord,
+    buffer: &mut Vec<u8>,
+) -> EvidenceResult<EvidenceRecord> {
     if record.version.trim().is_empty() {
         record.version = CANON_EVIDENCE_VERSION.to_string();
     }
@@ -85,7 +92,7 @@ pub fn canonicalize_record(mut record: EvidenceRecord) -> EvidenceResult<Evidenc
         record.authority_basis.as_ref(),
     )?;
 
-    let computed = derive_evidence_id(&record)?;
+    let computed = derive_evidence_id_with_buffer(&record, buffer)?;
     if record.evidence_id.trim().is_empty() {
         record.evidence_id = computed;
     } else if record.evidence_id != computed {
@@ -102,15 +109,23 @@ pub fn canonicalize_record(mut record: EvidenceRecord) -> EvidenceResult<Evidenc
 }
 
 pub fn derive_evidence_id(record: &EvidenceRecord) -> EvidenceResult<String> {
+    derive_evidence_id_with_buffer(record, &mut Vec::with_capacity(128))
+}
+
+fn derive_evidence_id_with_buffer(
+    record: &EvidenceRecord,
+    buffer: &mut Vec<u8>,
+) -> EvidenceResult<String> {
     let mut hashable = record.clone();
     hashable.evidence_id.clear();
-    let bytes = serde_json::to_vec(&hashable).map_err(|error| {
+    buffer.clear();
+    serde_json::to_writer(&mut *buffer, &hashable).map_err(|error| {
         EvidenceError::new(
             EvidenceErrorCode::ArtifactContract,
             format!("failed to serialize evidence record for hashing: {error}"),
         )
     })?;
-    Ok(format!("evidence:blake3:{}", blake3::hash(&bytes).to_hex()))
+    Ok(format!("evidence:blake3:{}", blake3::hash(buffer).to_hex()))
 }
 
 pub fn merge_shards<I>(shards: I) -> EvidenceResult<EvidenceBundle>
