@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.26.0 — 2026-12-19
+
+### Added
+
+- Session rules can use `unless_shared_key` on a single-valued key. Every
+  observation carrying a conflicting value must supply the same authoritative
+  key. Commit retains the pairing for later sessions. Explicit vetoes, other
+  key conflicts and distinct registry IDs still block a merge.
+- OpenFIGI match profiles can declare `seniority_tokens` to distinguish
+  candidates by `attrs.seniority`. A `currency_by_security_type` suggestion
+  can produce an unkeyed review candidate when currency evidence is missing.
+
+### Changed
+
+- `registry search-evidence` recognizes equivalent legal suffixes, dotted
+  initials and normalized 22–26 character issuer prefixes. Clipped issuer
+  tiers stay in review. The default policy excludes untyped deal headers
+  even when they are the only result.
+
 ## 0.25.0 — 2026-12-19
 
 ### Added
