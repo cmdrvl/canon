@@ -48,11 +48,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod key_conflict;
 pub mod party;
 pub mod place;
 pub mod rules;
 mod settle;
 mod status;
+pub use key_conflict::SharedKey;
 use rules::{SessionRules, TIER_A_TYPES, TIER_B_TYPES, parse_rules};
 pub use settle::SessionSolveAmbiguousKey;
 pub use status::{
@@ -263,6 +265,9 @@ pub struct SessionSolveArtifact {
     /// share. None of them resolves to either entity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ambiguous_keys: Vec<SessionSolveAmbiguousKey>,
+    /// Cluster ID -> constrained key namespace -> key shared by all its carriers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_pairings: BTreeMap<String, BTreeMap<String, SharedKey>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -468,6 +473,7 @@ fn compute_solve(
     let mut registry_metadata_parts = Vec::new();
     let mut incumbents = BTreeMap::new();
     let mut incumbent_keys = BTreeMap::new();
+    let mut incumbent_pairs = key_conflict::IncumbentPairs::default();
     let mut endpoints = BTreeMap::new();
     let mut related_pairs = BTreeSet::new();
     let mut role_incumbents = Vec::new();
@@ -488,7 +494,13 @@ fn compute_solve(
             &scoped_observations,
             &evidence,
             &registry_binding.kind,
-            &rules.incumbent_attach_steps,
+            &rules,
+        )?;
+        incumbent_pairs.load(
+            Path::new(&registry_binding.path),
+            &registry_binding.kind,
+            &registry_info.incumbent_keys,
+            &rules,
         )?;
         stripped_names.extend(registry_info.stripped_names);
         registry_metadata_parts.push((registry_binding.kind.clone(), registry_info.metadata));
@@ -622,6 +634,12 @@ fn compute_solve(
     }
     let (mut nodes, observations_by_id) =
         build_nodes(observations, incumbents, incumbent_keys, endpoints.clone());
+    let key_checks = key_conflict::Checks {
+        rules: &rules,
+        observations: &observations_by_id,
+        incumbents: &incumbent_pairs,
+    };
+    let mut key_pairings = BTreeMap::new();
     let mut derived_evidence = Vec::new();
     let mut edge_facts = BTreeMap::new();
     let mut same_node_distinct = BTreeSet::new();
@@ -889,7 +907,7 @@ fn compute_solve(
                 .zip(nodes.get(&pair.1))
                 .is_some_and(|(left, right)| {
                     left.incumbent_canonical_id.is_some() != right.incumbent_canonical_id.is_some()
-                        && component_has_key_conflict(&[left, right], &rules)
+                        && key_checks.conflict(&[left, right])
                 });
         let hits = facts
             .hits
@@ -1131,7 +1149,7 @@ fn compute_solve(
             .collect::<Vec<_>>();
         let has_positive = !joining.is_empty();
         let all_tier_a = has_positive && joining.iter().all(|(_, tier)| **tier == EdgeTier::A);
-        let key_conflict = component_has_key_conflict(&member_nodes, &rules);
+        let key_conflict = key_checks.conflict(&member_nodes);
         let budget_decision = evaluate_solve_component_budget(
             SolveComponentBudgetInput::new(cluster_id.clone(), member_keys.clone()),
             SolveBudgetConfig::bounded_abstention(max_cluster_surfaces),
@@ -1386,6 +1404,10 @@ fn compute_solve(
             });
             summary.contradiction += 1;
         } else if outcome == "accepted" {
+            let pairs = key_checks.pairings(&member_nodes);
+            if !pairs.is_empty() {
+                key_pairings.insert(cluster_id.clone(), pairs);
+            }
             let existing_attachment = has_registry_endpoint && incumbent_ids.len() == 1;
             if existing_attachment {
                 summary.resolved_existing += 1;
@@ -1681,6 +1703,7 @@ fn compute_solve(
         units,
         shared_names,
         ambiguous_keys: settle::ambiguous_key_rows(ambiguities),
+        key_pairings,
     };
     let discovery_evidence_ids = if !discovery_edges.is_empty() || relationship_profile.is_some() {
         let component_pair = |left: &str, right: &str| {
@@ -1733,7 +1756,7 @@ fn compute_solve(
                 return false;
             }
             let members: Vec<_> = a_nodes.iter().chain(b_nodes).copied().collect();
-            !component_has_key_conflict(&members, &rules)
+            !key_checks.conflict(&members)
         };
         let mut ids = discovery_edges
             .into_iter()
@@ -3001,15 +3024,21 @@ fn build_commit_plan(
                     crate::entity::session_provenance::outcome_subject(&cluster),
                 )
             };
-            let material = if kind == "minted_id" {
+            let pairing = alias.rule_id.strip_prefix("SESSION_KEY_").and_then(|name| {
+                artifact
+                    .key_pairings
+                    .get(&cluster.cluster_id)?
+                    .get(&canonical_key_namespace(name))
+            });
+            let mut material = if kind == "minted_id" {
                 cluster_authority.clone()
             } else {
-                crate::entity::session_provenance::build_authority_material_for_subject(
+                crate::entity::session_provenance::build_authority_material_for_subject_with_observations(
                     provenance_context,
                     crate::entity::session_provenance::ProvenanceSubject {
                         kind,
                         subject: &subject,
-                        observation_values: &[],
+                        observation_values: if pairing.is_some() { &cluster_observations } else { &[] },
                     },
                 )
                 .map_err(|error| {
@@ -3023,6 +3052,9 @@ fn build_commit_plan(
                     )
                 })?
             };
+            if let Some(pairing) = pairing {
+                material.authority["shared_key"] = json!(pairing);
+            }
             if entry_authority.is_none() {
                 entry_authority = Some(material.clone());
             }
@@ -3838,8 +3870,9 @@ fn load_registry_info(
     observations: &[Observation],
     evidence: &[crate::entity::evidence_ir::EvidenceRecord],
     entity_type: &str,
-    incumbent_attach_steps: &[String],
+    rules: &SessionRules,
 ) -> Result<RegistryInfo, Refusal> {
+    let incumbent_attach_steps = &rules.incumbent_attach_steps;
     let loaded = registry::load_registry(registry_path).map_err(|error| Refusal {
         code: RefusalCode::EBadRegistry,
         message: format!(
@@ -4048,6 +4081,13 @@ fn load_registry_info(
         })
         .collect::<BTreeMap<_, _>>();
     let mut canonical_ids = incumbents.values().cloned().collect::<BTreeSet<_>>();
+    if rules
+        .key_rules
+        .values()
+        .any(|rule| rule.unless_shared_key.is_some())
+    {
+        canonical_ids.extend(role_incumbents.iter().map(|(_, _, id)| id.clone()));
+    }
     canonical_ids.extend(
         mappings
             .values()
@@ -5554,22 +5594,6 @@ fn has_positive_distinct(facts: &EdgeFacts) -> bool {
             .any(|evidence_type| is_positive_type(evidence_type))
 }
 
-fn component_has_key_conflict(nodes: &[&Node], rules: &SessionRules) -> bool {
-    rules.key_rules.iter().any(|(namespace, rule)| {
-        rule.single_valued
-            && (nodes
-                .iter()
-                .any(|node| node.incumbent_key_conflicts.contains(namespace))
-                || nodes
-                    .iter()
-                    .filter_map(|node| node.observed_keys.get(namespace))
-                    .flat_map(|values| values.iter())
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    > 1)
-    })
-}
-
 fn exactly_one_authoritative_value(node: &Node, rules: &SessionRules) -> bool {
     rules
         .key_rules
@@ -5672,9 +5696,9 @@ mod tests {
         CommitPlanContext, EdgeFacts, EdgeTier, RegistryRow, SessionCommitPlan, SessionRules,
         SessionSolveArtifact, SessionSolveCluster, SessionSolveInputs, SessionSolveRegistry,
         SessionSolveSummary, TIER_A_TYPES, TIER_B_TYPES, build_commit_plan, canonical_key_value,
-        classify_unit_evidence, commit_skip_reasons, component_has_key_conflict,
-        exactly_one_authoritative_value, generated_pending_id_for_many, has_positive_distinct,
-        key_values, memory_key_for_target, nodes_are_related, ordered_pair, tier_for,
+        classify_unit_evidence, commit_skip_reasons, exactly_one_authoritative_value,
+        generated_pending_id_for_many, has_positive_distinct, key_values, memory_key_for_target,
+        nodes_are_related, ordered_pair, tier_for,
     };
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
@@ -5725,6 +5749,7 @@ mod tests {
                     super::rules::KeyRule {
                         authoritative: true,
                         single_valued: true,
+                        unless_shared_key: None,
                     },
                 ),
                 (
@@ -5732,6 +5757,7 @@ mod tests {
                     super::rules::KeyRule {
                         authoritative: true,
                         single_valued: true,
+                        unless_shared_key: None,
                     },
                 ),
             ]),
@@ -5888,10 +5914,12 @@ mod tests {
             incumbent_canonical_id: Some("ORG-002".to_string()),
         };
 
-        assert!(!component_has_key_conflict(
-            &[&endpoint_a, &endpoint_b],
-            &rules()
-        ));
+        let checks = super::key_conflict::Checks {
+            rules: &rules(),
+            observations: &BTreeMap::new(),
+            incumbents: &Default::default(),
+        };
+        assert!(!checks.conflict(&[&endpoint_a, &endpoint_b]));
     }
 
     #[test]
@@ -6020,6 +6048,7 @@ mod tests {
             units: Vec::new(),
             shared_names: Vec::new(),
             ambiguous_keys: Vec::new(),
+            key_pairings: Default::default(),
         };
 
         let plan = build_commit_plan(
@@ -6110,6 +6139,7 @@ mod tests {
             scoped_aliases: Vec::new(),
             units: Vec::new(),
             shared_names: Vec::new(),
+            key_pairings: Default::default(),
             ambiguous_keys: vec![super::SessionSolveAmbiguousKey {
                 entity_type: "organisation".to_string(),
                 namespace: "cik".to_string(),

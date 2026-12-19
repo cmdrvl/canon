@@ -2,6 +2,7 @@
 
 use super::search::{SearchOptions, search};
 use crate::distribution::cache::{ContentCache, sha256_digest};
+use crate::namekit::{legal_suffix::legal_suffix_entries, normalize::fold_initialisms};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,6 +56,7 @@ struct FilingAttrs {
     issuer: Option<String>,
     openfigi_query: Option<String>,
     currency: Option<String>,
+    seniority: Option<String>,
     subtype: Option<String>,
     maturity: Option<String>,
 }
@@ -83,6 +85,10 @@ struct Profile {
     subtype_fields: Vec<SubtypeField>,
     #[serde(default)]
     descriptor_subtypes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    seniority_tokens: Vec<String>,
+    #[serde(default)]
+    currency_by_security_type: BTreeMap<String, String>,
     #[serde(default = "default_date_fields")]
     maturity_fields: Vec<DateField>,
     #[serde(default)]
@@ -158,6 +164,26 @@ impl Profile {
             || self.maturity_fields.is_empty()
         {
             return Err("OpenFIGI profile requires extraction fields, a 0–3 day month boundary, and exact-only promotion".into());
+        }
+        let mut tokens = BTreeSet::new();
+        for token in &self.seniority_tokens {
+            if token.is_empty()
+                || !token.bytes().all(|b| b.is_ascii_alphanumeric())
+                || !tokens.insert(token.to_ascii_uppercase())
+            {
+                return Err(
+                    "OpenFIGI seniority_tokens must be distinct alphanumeric tokens".into(),
+                );
+            }
+        }
+        let mut types = BTreeSet::new();
+        for (kind, currency) in &self.currency_by_security_type {
+            if kind.trim().is_empty()
+                || !types.insert(kind.trim().to_ascii_uppercase())
+                || !iso_currency(currency)
+            {
+                return Err("OpenFIGI currency_by_security_type requires distinct nonblank security types and uppercase ISO currency codes".into());
+            }
         }
         let mut tiers = BTreeSet::new();
         for group in &self.issuer_tier_equivalences {
@@ -354,7 +380,7 @@ pub(crate) fn search_evidence(
                     entry.insert(crate::registry::hash_bytes(&raw))
                 }
             };
-            let (obs_id, observation, assertion) = session_rows(
+            let (obs_id, observation, mut assertion) = session_rows(
                 filing,
                 set,
                 candidate,
@@ -366,6 +392,14 @@ pub(crate) fn search_evidence(
                 outcome.keyed,
                 &profile_sha256,
             )?;
+            if let Some(seniority) = &filing.attrs.seniority {
+                assertion["basis"]["seniority"] = json!(seniority);
+            }
+            if !outcome.keyed
+                && let Some(currency) = currency_hint(&candidate.record, set, &profile)
+            {
+                assertion["basis"]["currency_by_security_type"] = json!(currency);
+            }
             observations.insert(obs_id, observation);
             evidence.push(assertion);
         }
@@ -472,10 +506,6 @@ fn evaluate_set<'a>(
     set: &'a CandidateSet,
     profile: &Profile,
 ) -> Result<Outcome<'a>, Box<dyn Error>> {
-    let has_typed = set
-        .candidates
-        .iter()
-        .any(|candidate| !candidate.record.is_header());
     let mut diagnostics = Vec::new();
     let mut plausible = BTreeMap::new();
     let mut variants = BTreeMap::new();
@@ -486,7 +516,7 @@ fn evaluate_set<'a>(
             .page_receipts
             .get(candidate.page - 1)
             .ok_or("Missing OpenFIGI page receipt")?;
-        let assessment = if has_typed && record.is_header() && !profile.allow_deal_headers {
+        let assessment = if record.is_header() && !profile.allow_deal_headers {
             Assessment::rejected("deal_header")
         } else {
             assess(filing, record, set, profile)
@@ -532,7 +562,9 @@ fn evaluate_set<'a>(
 
 impl Instrument {
     fn is_header(&self) -> bool {
-        self.security_type.is_none() && self.security_type2.is_none()
+        [&self.security_type, &self.security_type2]
+            .into_iter()
+            .all(|kind| kind.as_deref().is_none_or(|s| s.trim().is_empty()))
     }
 }
 
@@ -582,6 +614,20 @@ fn assess(
     if currency == Some(false) {
         return Assessment::rejected("currency_mismatch");
     }
+    let inferred = currency.is_none()
+        && currency_hint(record, set, profile)
+            .zip(filing.attrs.currency.as_deref())
+            .is_some_and(|(hint, expected)| hint.eq_ignore_ascii_case(expected.trim()));
+    let seniority = filing
+        .attrs
+        .seniority
+        .as_deref()
+        .map_or(Some(true), |expected| {
+            seniority_agrees(expected, record, profile)
+        });
+    if seniority == Some(false) {
+        return Assessment::rejected("seniority_mismatch");
+    }
     let subtype = subtype_agrees(filing.attrs.subtype.as_deref(), record, profile);
     if subtype == Some(false) {
         return Assessment::rejected("subtype_mismatch");
@@ -600,8 +646,9 @@ fn assess(
     };
     for (signal, reason) in [
         (issuer, "issuer_unproven"),
-        (currency, "currency_unproven"),
+        (currency.or(inferred.then_some(true)), "currency_unproven"),
         (subtype, "subtype_unproven"),
+        (seniority, "seniority_unproven"),
     ] {
         if signal.is_none() {
             return Assessment::review(reason);
@@ -610,6 +657,14 @@ fn assess(
     let Some(precision) = maturity else {
         return Assessment::review("maturity_unproven");
     };
+    // A profile can suggest a currency but cannot supply provider evidence.
+    if inferred {
+        return Assessment {
+            verdict: Verdict::Corroboration,
+            reason: "currency_inferred_from_security_type",
+            precision: Some(precision),
+        };
+    }
     let exact = profile.promotion.contains(&precision);
     Assessment {
         verdict: if exact {
@@ -642,9 +697,43 @@ fn normalized(value: &str) -> String {
         .join(" ")
 }
 
+fn issuer_text(value: &str) -> String {
+    let folded = fold_initialisms(value);
+    let value = folded.as_deref().unwrap_or(value);
+    // A period inside a domain is omitted on the provider tape. Never
+    // join arbitrary words across punctuation (especially an issuer tier).
+    let upper = value.to_uppercase();
+    if !upper.contains('.') {
+        return normalized(&upper);
+    }
+    let mut folded = String::with_capacity(upper.len());
+    for (index, ch) in upper.char_indices() {
+        if ch == '.' && folded.ends_with(char::is_alphabetic) {
+            let tail = upper[index + 1..]
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or_default();
+            if matches!(tail, "COM" | "NET" | "ORG") {
+                continue;
+            }
+        }
+        folded.push(ch);
+    }
+    normalized(&folded)
+}
+
+fn legal_form(token: &str) -> Option<&'static str> {
+    legal_suffix_entries()
+        .iter()
+        .find(|form| {
+            !form.protected_token && form.term.trim_end_matches('.').eq_ignore_ascii_case(token)
+        })
+        .map(|form| form.normalized_term)
+}
+
 fn issuer_name(value: &str, profile: &Profile) -> String {
-    let normalized = normalized(value);
-    normalized
+    let text = issuer_text(value);
+    let mut tokens = text
         .trim_end_matches(" LIMITED PARTNERSHIP")
         .split_whitespace()
         .map(|token| match token {
@@ -652,8 +741,15 @@ fn issuer_name(value: &str, profile: &Profile) -> String {
             token if TIERS.contains(&token) => profile.tier(token),
             _ => token.to_string(),
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect::<Vec<_>>();
+    // Only normalize suffixes. "Company" in a trading name stays literal.
+    for last in tokens.iter_mut().rev() {
+        let Some(form) = legal_form(last) else {
+            break;
+        };
+        *last = form.to_uppercase();
+    }
+    tokens.join(" ")
 }
 
 fn issuer_agrees(issuer: &str, record: &Instrument, profile: &Profile) -> Option<bool> {
@@ -693,14 +789,25 @@ fn issuer_agrees(issuer: &str, record: &Instrument, profile: &Profile) -> Option
         let allowed = std::iter::once(issuer)
             .chain(aliases)
             .filter(|name| tiers(&issuer_name(name, profile)) == expected_tiers);
+        let prefix = issuer_text(name);
         let mut clipped = false;
         for value in allowed {
-            if issuer_name(value, profile) == candidate {
+            let full = issuer_name(value, profile);
+            // A provider can omit the last of two stacked legal forms.
+            // Require the first form to remain, and never drop a tier.
+            let stacked = full.rsplit_once(' ').is_some_and(|(base, last)| {
+                base == candidate
+                    && legal_form(last).is_some()
+                    && base.rsplit(' ').next().and_then(legal_form).is_some()
+            });
+            if full == candidate || stacked {
                 return Some(true);
             }
-            let prefix: String = value.chars().take(24).collect();
-            if name.chars().count() == 24 && issuer_name(&prefix, profile) == candidate {
-                if candidate_tiers == expected_tiers && !clipped_tier(value, &prefix) {
+            // Provider truncation happens after punctuation folding. Measure
+            // characters before legal-form abbreviation (a cut can split it).
+            let text = issuer_text(value);
+            if (22..=26).contains(&prefix.chars().count()) && text.starts_with(&prefix) {
+                if candidate_tiers == expected_tiers && !clipped_tier(&text, &prefix) {
                     return Some(true);
                 }
                 clipped = true;
@@ -751,6 +858,53 @@ fn iso_currency(value: &str) -> bool {
         && CURRENCIES
             .split_ascii_whitespace()
             .any(|code| code == value)
+}
+
+fn seniority_agrees(expected: &str, record: &Instrument, profile: &Profile) -> Option<bool> {
+    let expected = expected.trim().to_ascii_uppercase();
+    let declared = |word: &str| {
+        profile
+            .seniority_tokens
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(word))
+    };
+    if !declared(&expected) {
+        return None;
+    }
+    let description = normalized(record.security_description.as_deref()?);
+    let mut matches = description.split_whitespace().filter(|word| declared(word));
+    let first = matches.next()?;
+    matches
+        .all(|word| word == first)
+        .then_some(first == expected)
+}
+
+fn currency_hint<'a>(
+    record: &Instrument,
+    set: &CandidateSet,
+    profile: &'a Profile,
+) -> Option<&'a str> {
+    if profile.currency_by_security_type.is_empty()
+        || set
+            .filters
+            .get("currency")
+            .and_then(Value::as_str)
+            .is_some()
+        || record
+            .security_description
+            .as_deref()
+            .unwrap_or_default()
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(iso_currency)
+    {
+        return None;
+    }
+    let kind = record.security_type.as_deref()?.trim();
+    profile
+        .currency_by_security_type
+        .iter()
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case(kind))
+        .map(|(_, currency)| currency.as_str())
 }
 
 fn currency_agrees(

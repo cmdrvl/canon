@@ -188,6 +188,32 @@ incumbent_attach:
   name_equivalent_steps: [casefold, strip_punctuation, collapse_whitespace]
 ```
 
+#### Conditional key conflicts
+
+If a device can be reissued a serial, keep the serial single-valued by
+default and identify the authoritative key that justifies a change. Replace
+the `keys` section above with the following example.
+
+```yaml
+keys:
+  serial: {authoritative: true, single_valued: true, unless_shared_key: unit_id}
+  unit_id: {authoritative: true, single_valued: false}
+```
+
+Rows `(S1, U)` and `(S2, U)` share an authoritative `unit_id`. An extra
+row carrying `S1` without `U` leaves the cluster in `key_conflict`, even
+if another row has the same spelling. Rows without a serial cannot supply
+the missing proof. The exception adds no support and cannot cancel a
+`distinct` or a conflict on another key.
+
+Solve reports `key_pairings` by accepted cluster and key namespace. Commit
+retains the shared key on each new serial alias under `session_authority`.
+When a later session adds a different serial, the earlier aliases must
+carry the matching pairing. A registry that only lists serials and unit IDs
+separately cannot establish this. Ordinary exact lookup stays the same.
+
+#### Standalone observations
+
 For a standalone surface with authoritative identifiers from a multi-valued
 namespace, opt in under `standalone.allow_multi_valued_authoritative_keys`.
 The namespace must be declared authoritative and multi-valued for the entity

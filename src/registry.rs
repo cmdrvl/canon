@@ -792,7 +792,9 @@ fn is_valid_blake3_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn discover_mapping_file_paths(registry_dir: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+pub(crate) fn discover_mapping_file_paths(
+    registry_dir: &Path,
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let mut mapping_files = Vec::new();
 
     let entries = fs::read_dir(registry_dir)

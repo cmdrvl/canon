@@ -46,6 +46,9 @@ const INCUMBENT_ATTACH_STEPS: &[&str] = &[
 pub struct KeyRule {
     pub authoritative: bool,
     pub single_valued: bool,
+    /// Only observations carrying the constrained key can prove the exception.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unless_shared_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -392,6 +395,7 @@ fn parse_keys(
                     KeyRule {
                         authoritative: true,
                         single_valued: true,
+                        unless_shared_key: None,
                     },
                 );
             }
@@ -416,6 +420,7 @@ fn parse_keys(
                         KeyRule {
                             authoritative: true,
                             single_valued: true,
+                            unless_shared_key: None,
                         },
                     );
                 }
@@ -438,12 +443,12 @@ fn parse_keys(
                         &format!("keys.{namespace}"),
                         "value must be a YAML mapping",
                         Some(value.clone()),
-                        &["authoritative", "single_valued"],
+                        &["authoritative", "single_valued", "unless_shared_key"],
                     )
                 })?;
                 reject_unknown_keys(
                     options,
-                    &["authoritative", "single_valued"],
+                    &["authoritative", "single_valued", "unless_shared_key"],
                     path,
                     &format!("keys.{namespace}"),
                 )?;
@@ -461,11 +466,24 @@ fn parse_keys(
                     &format!("keys.{namespace}.single_valued"),
                 )?
                 .unwrap_or(false);
+                let unless_shared_key = options
+                    .contains_key("unless_shared_key")
+                    .then(|| {
+                        required_string(
+                            options,
+                            "unless_shared_key",
+                            path,
+                            &format!("keys.{namespace}.unless_shared_key"),
+                        )
+                        .map(|name| name.trim().to_ascii_lowercase())
+                    })
+                    .transpose()?;
                 rules.insert(
                     namespace,
                     KeyRule {
                         authoritative,
                         single_valued,
+                        unless_shared_key,
                     },
                 );
             }
@@ -477,6 +495,21 @@ fn parse_keys(
                 "value must be a YAML mapping or the legacy authoritative sequence",
                 Some(value.clone()),
                 &["mapping", "sequence"],
+            ));
+        }
+    }
+    for (namespace, rule) in &rules {
+        if let Some(other) = &rule.unless_shared_key
+            && (!rule.single_valued
+                || other == namespace
+                || !rules.get(other).is_some_and(|target| target.authoritative))
+        {
+            return Err(rules_refusal(
+                path,
+                &format!("keys.{namespace}.unless_shared_key"),
+                "requires single_valued: true and a different declared authoritative key",
+                Some(json!(other)),
+                &[],
             ));
         }
     }

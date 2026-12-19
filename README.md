@@ -222,6 +222,12 @@ evidence is accepted only when two different types from two independent sources
 agree (tier B). A `distinct` claim is a veto. One piece of weak evidence leaves
 the pair for review.
 
+For a key that can change under a stable identifier, set
+`keys.serial.unless_shared_key: unit_id` on a single-valued serial and declare
+`unit_id` authoritative. Every row carrying a conflicting serial must supply
+the same unit ID. A third row cannot bridge two unrelated serials. See the
+[rule example](docs/ENTITY_WORKBENCH_AGENT_GUIDE.md#conditional-key-conflicts).
+
 After `solve` and `commit`, the session reports (shortened here):
 
 ```text

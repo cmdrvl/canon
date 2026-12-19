@@ -2041,6 +2041,7 @@ mod tests {
             units: Vec::new(),
             shared_names: Vec::new(),
             ambiguous_keys: Vec::new(),
+            key_pairings: Default::default(),
         }
     }
 

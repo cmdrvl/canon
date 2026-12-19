@@ -343,6 +343,17 @@ fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
             "matched",
         ),
         (
+            "header_only",
+            "Lone Header",
+            "2031-03",
+            "TERM",
+            vec![json!({
+                "figi":"BBG000000015","name":"Lone Header","ticker":"LONE 03/11/31",
+                "securityDescription":"TERM USD"
+            })],
+            "no_match",
+        ),
+        (
             "cash",
             "Cash Buyer",
             "2030-04-12",
@@ -590,7 +601,7 @@ fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
         .assert()
         .success();
     for (verb, file, count) in [
-        ("ingest", "filings.jsonl", 12),
+        ("ingest", "filings.jsonl", 13),
         ("ingest", "providers.jsonl", 7),
         ("assert", "evidence.jsonl", 7),
     ] {
@@ -608,7 +619,7 @@ fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
         .assert()
         .success();
     let solved: Value = serde_json::from_slice(&solved.get_output().stdout).unwrap();
-    assert_eq!(solved["summary"]["node_count"], 19);
+    assert_eq!(solved["summary"]["node_count"], 20);
     assert_eq!(solved["summary"]["accepted_tier_a"], 1);
     assert_eq!(solved["summary"]["accepted_tier_b"], 4);
     assert_eq!(for_filing(weak_id)["type"], "context_candidate");
@@ -648,6 +659,236 @@ fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
                     && observations.contains(provider_for("exact")["obs_id"].as_str().unwrap())
             }),
         "{exported}"
+    );
+}
+
+#[test]
+fn search_evidence_checks_issuer_tiers_seniority_and_currency_in_verified_pages() {
+    // One synthetic provider page, replayed offline under two profiles.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let names = [
+        ("Nasuni Corporation", "NASUNI CORP", "matched"),
+        ("Northern Limited", "NORTHERN LTD", "matched"),
+        ("Delta Incorporated", "DELTA INC", "matched"),
+        ("River B.V.", "RIVER BV", "matched"),
+        (
+            "Patriot Acquireco L.L.C.",
+            "PATRIOT ACQUIRECO LLC",
+            "matched",
+        ),
+        ("Isotope FinCo S.a r.l.", "ISOTOPE FINCO SARL", "matched"),
+        (
+            "L.A. Specialty Produce Co., LLC",
+            "LA SPECIALTY PRODUCE CO",
+            "matched",
+        ),
+        ("Businessolver.com, Inc.", "BUSINESSOLVERCOM INC", "matched"),
+        (
+            "Choice Health at Home, LLC",
+            "CHOICE HEALTH AT HOME LL",
+            "matched",
+        ),
+        (
+            "Greenlight Intermediate II, Inc.",
+            "GREENLIGHT INTERMEDIATE",
+            "matched",
+        ),
+        (
+            "Hunter Communications & Technologies LLC",
+            "HUNTER COMMUNICATIONS &",
+            "matched",
+        ),
+        (
+            "Project Ruby Ultimate Parent Corp.",
+            "PROJECT RUBY ULTIMATE PARE",
+            "review",
+        ),
+        (
+            "Process Insights Acquisition, Inc.",
+            "PROCESS INSIGHTS ACQUI",
+            "review",
+        ),
+        (
+            "Some Long Name Trading HoldCo",
+            "SOME LONG NAME TRADING",
+            "review",
+        ),
+        ("Alpha HoldCo", "ALPHA OPCO", "no_match"),
+        ("Short Issuer Services", "SHORT ISSUER", "no_match"),
+        ("River Company", "RIVER INC", "no_match"),
+    ];
+    let record = |index: usize, name: &str, kind: &str, description: &str| {
+        json!({
+            "figi":format!("BBG{index:09}"),"name":name,"securityType":kind,"marketSector":"Corp",
+            "ticker":"TEST 12/22/32","securityDescription":description
+        })
+    };
+    let mut records: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, (_, name, _))| record(i, name, "TERM", "TL USD"))
+        .collect();
+    records.extend([
+        record(50,"Dual Borrower","TERM","TL 1L USD"),
+        record(51,"Dual Borrower","TERM","TL 2L USD"),
+        record(52,"Unknown Rank","TERM","TL 11L USD"),
+        record(53,"Mixed Rank","TERM","TL 1L 2L USD"),
+        record(54,"PPT Purchaser","PRIV PLACEMENT","VICPUR Float 12/22/32"),
+        record(55,"Other Placement","PRIV PLACEMENT","VICPUR EUR 12/22/32"),
+        record(56,"Domestic Note","DOMESTIC","Float 12/22/32"),
+        json!({"figi":"BBG000000057","name":"Dual Borrower","securityDescription":"TL 1L USD","ticker":"TEST 12/22/32"}),
+    ]);
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("base_url=http://{}/v3/search", server.server_addr());
+    let served = thread::spawn(move || {
+        let req = server
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+        req.respond(tiny_http::Response::from_string(
+            json!({"data":records}).to_string(),
+        ))
+        .unwrap();
+    });
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_canon"));
+        cmd.current_dir(root).env_remove("OPENFIGI_API_KEY");
+        cmd
+    };
+    let options = [
+        "--cache",
+        "cache",
+        "--provider-config",
+        &endpoint,
+        "--provider-config",
+        "marketSecDes=Corp",
+    ];
+    fs::write(root.join("seed.jsonl"), "{\"query\":\"comparison\"}\n").unwrap();
+    command()
+        .args([
+            "registry",
+            "search",
+            "--seed",
+            "seed.jsonl",
+            "--seed-column",
+            "query",
+        ])
+        .args(options)
+        .assert()
+        .success();
+    served.join().unwrap();
+    let mut filings = String::new();
+    let mut add = |id: &str, issuer: &str, kind: &str, rank: Option<&str>| {
+        let row = json!({"obs_id":id, "entity_type":"instrument", "surface":issuer,
+            "attrs":{"openfigi_query":"comparison","currency":"USD","subtype":kind,"maturity":"2032-12-22","seniority":rank}});
+        filings.push_str(&format!("{row}\n"));
+    };
+    for (issuer, _, _) in names {
+        add(issuer, issuer, "TERM", None);
+    }
+    add("first", "Dual Borrower", "TERM", Some("1L"));
+    add("second", "Dual Borrower", "TERM", Some("2L"));
+    add("undeclared", "Dual Borrower", "TERM", Some("other"));
+    add("unspecified", "Dual Borrower", "TERM", None);
+    add("unknown", "Unknown Rank", "TERM", Some("1L"));
+    add("mixed", "Mixed Rank", "TERM", Some("1L"));
+    add("placement", "PPT Purchaser", "PRIV PLACEMENT", None);
+    add("conflict", "Other Placement", "PRIV PLACEMENT", None);
+    add("domestic", "Domestic Note", "DOMESTIC", None);
+    fs::write(root.join("rows.jsonl"), filings).unwrap();
+    let replay_command = |settings: &str| {
+        fs::write(
+            root.join("profile.yaml"),
+            format!("version: canon.openfigi.match_profile.v1\n{settings}"),
+        )
+        .unwrap();
+        let mut cmd = command();
+        cmd.args([
+            "registry",
+            "search-evidence",
+            "--observations",
+            "rows.jsonl",
+            "--profile",
+            "profile.yaml",
+        ])
+        .args(options);
+        cmd
+    };
+    for settings in [
+        "seniority_tokens: [1L, 1l]",
+        "seniority_tokens: ['1 L']",
+        "currency_by_security_type: {TERM: ZZZ}",
+        "currency_by_security_type: {TERM: USD, term: CAD}",
+    ] {
+        replay_command(settings).assert().failure();
+    }
+    let replay = |settings: &str| -> Value {
+        let output = replay_command(settings).assert().success();
+        serde_json::from_slice(&output.get_output().stdout).unwrap()
+    };
+    let report = replay(
+        "seniority_tokens: [1L, 2L, SUB, UNSEC]\ncurrency_by_security_type: {PRIV PLACEMENT: USD}\n",
+    );
+    let row = |id: &str| {
+        report["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["obs_id"] == id)
+            .unwrap()
+    };
+    for (issuer, _, status) in names {
+        assert_eq!(row(issuer)["status"], status, "{issuer}");
+    }
+    for (id, status) in [
+        ("first", "matched"),
+        ("second", "matched"),
+        ("undeclared", "ambiguous"),
+        ("unspecified", "ambiguous"),
+        ("unknown", "review"),
+        ("mixed", "review"),
+        ("placement", "review"),
+        ("conflict", "no_match"),
+        ("domestic", "review"),
+    ] {
+        assert_eq!(row(id)["status"], status, "{id}");
+    }
+    let evidence = |id: &str| {
+        report["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["left"] == id)
+            .unwrap()
+    };
+    assert_eq!(evidence("first")["basis"]["figi"], "BBG000000050");
+    assert_eq!(evidence("second")["basis"]["figi"], "BBG000000051");
+    assert_eq!(evidence("first")["basis"]["seniority"], "1L");
+    assert!(
+        row("first")["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["reason"] == "deal_header")
+    );
+    let hint = evidence("placement");
+    assert_eq!(hint["type"], "context_candidate");
+    assert_eq!(hint["basis"]["currency_by_security_type"], "USD");
+    let provider = report["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["obs_id"] == hint["right"])
+        .unwrap();
+    assert_eq!(provider["keys"], json!({}));
+    let plain = replay("");
+    assert!(
+        !plain["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["left"] == "placement")
     );
 }
 

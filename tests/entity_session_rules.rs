@@ -269,6 +269,353 @@ fn legacy_authoritative_key_list_remains_accepted() {
     assert!(rules.key_rules["cik"].single_valued);
 }
 
+const PAIRED: &str = r#"version: canon.entity.session.rules.v1
+keys:
+  serial: {authoritative: true, single_valued: true, unless_shared_key: unit_id}
+  unit_id: {authoritative: true, single_valued: false}
+  owner: {single_valued: true}
+tier_a:
+  evidence_types: [same_key, asserted_alias]
+tier_b:
+  eligible_evidence_types: [same_slot, name_equivalent]
+  min_distinct_evidence_types: 2
+  min_distinct_lineages: 2
+standalone:
+  mint_when_authoritative_key: true
+"#;
+
+#[test]
+fn unless_shared_key_validates_the_reference_and_participates_in_the_rules_hash() {
+    let temp = TempDir::new().unwrap();
+    let path = rules_file(&temp, PAIRED);
+    canon_command()
+        .args(["session", "rules", "validate"])
+        .arg(&path)
+        .assert()
+        .success();
+    let paired = validate_rules(&path).unwrap();
+    let ordinary = validate_rules(&rules_file(
+        &temp,
+        &PAIRED.replace(", unless_shared_key: unit_id", ""),
+    ))
+    .unwrap();
+    assert_ne!(paired.rules_hash, ordinary.rules_hash);
+    for (before, after) in [
+        ("key: unit_id", "key: unknown"),
+        ("key: unit_id", "key: owner"),
+        ("key: unit_id", "key: SERIAL"),
+        ("key: unit_id", "key: '  '"),
+        ("key: unit_id", "key: [unit_id]"),
+        ("true, unless", "false, unless"),
+    ] {
+        let err = validate_rules(&rules_file(&temp, &PAIRED.replace(before, after))).unwrap_err();
+        assert_eq!(err.detail["yaml_path"], "keys.serial.unless_shared_key");
+    }
+}
+
+fn assert_claims(temp: &TempDir, session: &Path, claims: &[Value]) {
+    canon_command()
+        .args(["session", "assert"])
+        .arg(session)
+        .arg(write_jsonl(temp, "claims.jsonl", claims))
+        .assert()
+        .success();
+}
+
+fn alias(left: &str, right: &str) -> Value {
+    json!({
+        "type":"asserted_alias", "left":left, "right":right,
+        "basis":{"reason":"claimed alternate spelling"},
+        "source":{"channel":"human","id":"reviewer"}, "asserted_by":"human:reviewer"
+    })
+}
+
+fn commit(session: &Path) -> Value {
+    let result = canon_command()
+        .args(["session", "commit"])
+        .arg(session)
+        .args(["--bump", "patch"])
+        .assert()
+        .success();
+    serde_json::from_slice(&result.get_output().stdout).unwrap()
+}
+
+#[test]
+fn every_carrier_must_supply_the_same_witness_even_inside_one_surface_or_across_a_bridge() {
+    let temp = TempDir::new().unwrap();
+    let rules = rules_file(&temp, PAIRED);
+    for (label, left, right, extra, bridge) in [
+        (
+            "missing",
+            json!({"serial":"S1"}),
+            json!({"serial":"S2"}),
+            None,
+            false,
+        ),
+        (
+            "empty",
+            json!({"serial":"S1", "unit_id":" "}),
+            json!({"serial":"S2","unit_id":"U"}),
+            None,
+            false,
+        ),
+        (
+            "different",
+            json!({"serial":"S1","unit_id":"U"}),
+            json!({"serial":"S2","unit_id":"V"}),
+            None,
+            false,
+        ),
+        (
+            "bridge",
+            json!({"serial":"S1"}),
+            json!({"serial":"S2"}),
+            Some(("Middle", json!({"unit_id":"U"}))),
+            true,
+        ),
+        (
+            "pooled",
+            json!({"serial":"S1"}),
+            json!({"serial":"S2","unit_id":"U"}),
+            Some(("Left", json!({"unit_id":"U"}))),
+            false,
+        ),
+        (
+            "third",
+            json!({"serial":"S1","unit_id":"U"}),
+            json!({"serial":"S2","unit_id":"U"}),
+            Some(("Middle", json!({"serial":"S3"}))),
+            true,
+        ),
+        (
+            "other",
+            json!({"serial":"S1","unit_id":"U","owner":"X"}),
+            json!({"serial":"S2","unit_id":"U","owner":"Y"}),
+            None,
+            false,
+        ),
+    ] {
+        let session = init_session(&temp, label);
+        let mut rows = vec![
+            observation("a", "Left", "1", left),
+            observation("b", "Right", "2", right),
+        ];
+        if let Some((name, keys)) = extra {
+            rows.push(observation("c", name, "3", keys));
+        }
+        ingest(&session, &write_jsonl(&temp, "observations.jsonl", &rows));
+        if bridge {
+            assert_claims(&temp, &session, &[alias("a", "c"), alias("c", "b")]);
+        } else {
+            assert_claims(&temp, &session, &[alias("a", "b")]);
+        }
+        let result = solve(&session, &rules);
+        assert_eq!(result["summary"]["contradiction"], 1, "{label}: {result}");
+        assert_eq!(
+            result["clusters"][0]["reason"], "key_conflict",
+            "{label}: {result}"
+        );
+        assert_eq!(result["clusters"][0]["observation_count"], rows.len());
+        assert_eq!(result["summary"]["accepted_tier_a"], 0);
+    }
+}
+
+#[test]
+fn a_witness_only_waives_one_conflict_and_cannot_cancel_distinct() {
+    let temp = TempDir::new().unwrap();
+    let rules = rules_file(&temp, PAIRED);
+    let session = init_session(&temp, "veto");
+    ingest(
+        &session,
+        &write_jsonl(
+            &temp,
+            "rows.jsonl",
+            &[
+                observation("a", "Left", "1", json!({"serial":"S1","unit_id":"U"})),
+                observation("b", "Right", "2", json!({"serial":"S2","unit_id":"U"})),
+            ],
+        ),
+    );
+    assert_claims(
+        &temp,
+        &session,
+        &[json!({
+            "type":"distinct", "left":"a","right":"b",
+            "basis":{"authority":"authoritative_incompatibility"},
+            "source":{"channel":"human","id":"reviewer"},"asserted_by":"human:reviewer"
+        })],
+    );
+    let result = solve(&session, &rules);
+    assert_eq!(result["clusters"][0]["reason"], "distinct", "{result}");
+    assert_eq!(result["clusters"][0]["outcome"], "contradiction");
+}
+
+fn next_session(temp: &TempDir, registry: &Path, name: &str, row: Value) -> PathBuf {
+    let session = temp.path().join(name);
+    canon_command()
+        .args(["session", "init", "--goal", "attach", "--registry"])
+        .arg(registry)
+        .arg("--work-dir")
+        .arg(&session)
+        .assert()
+        .success();
+    ingest(&session, &write_jsonl(temp, "next.jsonl", &[row]));
+    session
+}
+
+#[test]
+fn paired_keys_commit_replay_and_attach_with_proof_across_sessions() {
+    let temp = TempDir::new().unwrap();
+    let rules = rules_file(&temp, PAIRED);
+    let session = init_session(&temp, "devices");
+    let registry = temp.path().join("devices-registry");
+    let mut rows = vec![
+        observation("a", "Left", "1", json!({"serial":"S1","unit_id":"U"})),
+        observation("b", "Right", "2", json!({"serial":"S2","unit_id":"U"})),
+    ];
+    ingest(&session, &write_jsonl(&temp, "rows.jsonl", &rows));
+    let first = solve(&session, &rules);
+    assert_eq!(first["summary"]["accepted_tier_a"], 1, "{first}");
+    assert_eq!(first["clusters"][0]["keys"]["serial"], json!(["S1", "S2"]));
+    rows.reverse();
+    let reverse = init_session(&temp, "reverse");
+    ingest(&reverse, &write_jsonl(&temp, "reverse.jsonl", &rows));
+    let reversed = solve(&reverse, &rules);
+    assert_eq!(first["clusters"], reversed["clusters"]);
+    assert_eq!(first["key_pairings"], reversed["key_pairings"]);
+    let receipt = commit(&session);
+    let id = receipt["minted"][0]["canonical_id"].as_str().unwrap();
+    let third = next_session(
+        &temp,
+        &registry,
+        "third",
+        observation(
+            "c",
+            "New spelling",
+            "3",
+            json!({"serial":"S3","unit_id":"U"}),
+        ),
+    );
+    let solved = solve(&third, &rules);
+    assert!(
+        solved["clusters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["incumbent_canonical_id"] == id && c["outcome"] == "accepted"),
+        "{solved}"
+    );
+    commit(&third);
+    let tape = temp.path().join("tape.csv");
+    fs::write(&tape, "key\nS1\nS2\nS3\nU\n").unwrap();
+    let output = canon_command()
+        .arg(tape)
+        .arg("--registry")
+        .arg(&registry)
+        .args(["--column", "key", "--explicit", "--plain-json-values"])
+        .assert()
+        .success();
+    let replay: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let mappings = replay["mappings"].as_array().unwrap();
+    assert_eq!(mappings.len(), 4);
+    assert!(mappings.iter().all(|row| row["canonical_id"] == id));
+    for (name, unit, expected) in [
+        ("matched", "U", "accepted"),
+        ("mismatch", "V", "contradiction"),
+    ] {
+        let next = next_session(
+            &temp,
+            &registry,
+            name,
+            observation("d", "Left", "4", json!({"serial":"S4","unit_id":unit})),
+        );
+        let result = solve(&next, &rules);
+        let cluster = result["clusters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["surfaces"].as_array().unwrap().contains(&json!("Left")))
+            .unwrap();
+        assert_eq!(cluster["outcome"], expected, "{result}");
+    }
+    // An exact serial alone cannot justify joining its other incumbent serials.
+    let missing = next_session(
+        &temp,
+        &registry,
+        "missing",
+        observation("e", "Left", "5", json!({"serial":"S1"})),
+    );
+    let result = solve(&missing, &rules);
+    assert_eq!(result["contradictions"][0]["reason"], "key_conflict");
+}
+
+#[test]
+fn newly_shared_key_cannot_unify_distinct_incumbent_ids() {
+    let temp = TempDir::new().unwrap();
+    let rules = rules_file(&temp, PAIRED);
+    let session = init_session(&temp, "separate");
+    let registry = temp.path().join("separate-registry");
+    let rows = [
+        observation("a", "Left", "1", json!({"serial":"S1","unit_id":"U1"})),
+        observation("b", "Right", "2", json!({"serial":"S2","unit_id":"U2"})),
+    ];
+    ingest(&session, &write_jsonl(&temp, "rows.jsonl", &rows));
+    solve(&session, &rules);
+    let receipt = commit(&session);
+    assert_eq!(receipt["minted"].as_array().unwrap().len(), 2);
+    let next = next_session(
+        &temp,
+        &registry,
+        "joined",
+        observation("c", "Left", "3", json!({"serial":"S1","unit_id":"U"})),
+    );
+    let right = observation("d", "Right", "4", json!({"serial":"S2","unit_id":"U"}));
+    ingest(&next, &write_jsonl(&temp, "right.jsonl", &[right]));
+    let result = solve(&next, &rules);
+    assert_eq!(
+        result["contradictions"][0]["reason"], "incumbent_conflict",
+        "{result}"
+    );
+    assert_eq!(result["summary"]["accepted_tier_a"], 0);
+}
+
+#[test]
+fn flat_incumbent_aliases_cannot_prove_a_key_pair_even_via_a_registry_endpoint() {
+    let temp = TempDir::new().unwrap();
+    let legacy = rules_file(&temp, &PAIRED.replace(", unless_shared_key: unit_id", ""));
+    let session = init_session(&temp, "legacy");
+    ingest(
+        &session,
+        &write_jsonl(
+            &temp,
+            "old.jsonl",
+            &[observation(
+                "a",
+                "Old name",
+                "1",
+                json!({"serial":"S1","unit_id":"U"}),
+            )],
+        ),
+    );
+    let result = solve(&session, &legacy);
+    assert!(result.get("key_pairings").is_none());
+    assert_eq!(commit(&session)["minted"].as_array().unwrap().len(), 1);
+    let rules = rules_file(&temp, PAIRED);
+    for name in ["Old name", "New name"] {
+        let next = next_session(
+            &temp,
+            &temp.path().join("legacy-registry"),
+            name,
+            observation("b", name, "2", json!({"serial":"S2","unit_id":"U"})),
+        );
+        let result = solve(&next, &rules);
+        assert_eq!(
+            result["contradictions"][0]["reason"], "key_conflict",
+            "{result}"
+        );
+    }
+}
+
 #[test]
 fn known_empty_ancestry_is_rejected_during_observation_ingest() {
     let temp = TempDir::new().expect("temp root");
