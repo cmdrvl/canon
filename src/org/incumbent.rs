@@ -537,9 +537,11 @@ where
     })?;
 
     let mut records = Vec::new();
-    for (line_index, line_result) in BufReader::new(file).lines().enumerate() {
-        let line_number = line_index + 1;
-        let line = line_result.map_err(|error| {
+    let mut reader = BufReader::new(file);
+    let mut buffer = String::new();
+    for line_number in 1.. {
+        buffer.clear();
+        let bytes_read = reader.read_line(&mut buffer).map_err(|error| {
             registry_error(
                 format!("Failed to read {context} sidecar '{}'", path.display()),
                 json!({
@@ -549,12 +551,19 @@ where
                 }),
             )
         })?;
+        if bytes_read == 0 {
+            break;
+        }
+        // Match BufRead::lines, including the line presented to JSON diagnostics.
+        let line = buffer.strip_suffix('\n').map_or(buffer.as_str(), |line| {
+            line.strip_suffix('\r').unwrap_or(line)
+        });
 
         if line.trim().is_empty() {
             continue;
         }
 
-        let record = serde_json::from_str::<T>(&line).map_err(|error| {
+        let record = serde_json::from_str::<T>(line).map_err(|error| {
             registry_error(
                 format!("Invalid {context} sidecar record"),
                 json!({
@@ -842,6 +851,22 @@ mod tests {
         .unwrap();
         let changed = escrow_snapshot_hash(temp_dir.path()).unwrap();
         assert_ne!(first.registry.escrow_snapshot_hash, changed);
+    }
+
+    #[test]
+    fn sidecar_reader_preserves_physical_line_numbers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sidecar.jsonl");
+        fs::write(&path, "1\r\n  \r\n2").unwrap();
+        assert_eq!(
+            read_jsonl::<u32>(&path, "test").unwrap(),
+            vec![(1, 1), (3, 2)]
+        );
+
+        fs::write(&path, b"1\r\n\r\n\xff").unwrap();
+        let error = read_jsonl::<u32>(&path, "test").unwrap_err();
+        assert!(error.message.starts_with("Failed to read test sidecar"));
+        assert_eq!(error.detail.unwrap()["line"], 3);
     }
 
     #[test]
