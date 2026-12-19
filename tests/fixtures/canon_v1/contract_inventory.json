@@ -845,7 +845,7 @@
       "family": "entity",
       "clap_path": "session assert",
       "operator_name": "session assert",
-      "primary_contracts": ["canon.entity.session.assert.v1"],
+      "primary_contracts": ["canon.entity.session.assert.v1", "canon.session.adjudications.v1"],
       "action": "preserve"
     },
     {
@@ -1491,6 +1491,7 @@
     { "id": "canon.entity.session.entity-types.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.relations.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.session.registries.v1", "family": "entity", "action": "preserve" },
+    { "id": "canon.session.adjudications.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.id.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.sample.score.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.authority.v1", "family": "entity", "action": "preserve" },
