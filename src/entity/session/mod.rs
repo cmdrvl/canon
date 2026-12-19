@@ -1110,11 +1110,16 @@ fn compute_solve(
             .iter()
             .filter_map(|key| nodes.get(key))
             .collect::<Vec<_>>();
-        let joining = tiered_edges
+        // Sorted members let us walk their edge ranges in the map's order.
+        let joining = member_keys
             .iter()
-            .filter(|((left, right), tier)| {
+            .flat_map(|member| {
+                tiered_edges
+                    .range((member.clone(), String::new())..)
+                    .take_while(move |((left, _), _)| left == member)
+            })
+            .filter(|((_, right), tier)| {
                 matches!(tier, EdgeTier::A | EdgeTier::B)
-                    && member_keys.binary_search(left).is_ok()
                     && member_keys.binary_search(right).is_ok()
             })
             .collect::<Vec<_>>();
