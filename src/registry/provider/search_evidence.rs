@@ -108,6 +108,8 @@ struct Profile {
     #[serde(default)]
     allow_clipped_issuer_tiers: bool,
     #[serde(default)]
+    word_boundary_truncation_limit: Option<usize>,
+    #[serde(default)]
     month_boundary_days: u8,
     #[serde(default = "default_promotion")]
     promotion: Vec<Precision>,
@@ -174,6 +176,12 @@ impl Profile {
         }
         if self.promotion.contains(&Precision::MonthBoundary) {
             return Err("OpenFIGI cross-month dates can only corroborate a match".into());
+        }
+        if self
+            .word_boundary_truncation_limit
+            .is_some_and(|limit| limit < 12)
+        {
+            return Err("OpenFIGI word_boundary_truncation_limit must be at least 12".into());
         }
         let mut tokens = BTreeSet::new();
         for token in &self.seniority_tokens {
@@ -806,11 +814,28 @@ fn issuer_text(value: &str) -> String {
     // A period inside a domain is omitted on the provider tape. Never
     // join arbitrary words across punctuation (especially an issuer tier).
     let upper = value.to_uppercase();
-    if !upper.contains('.') {
+    if !upper.contains(['.', '\'', '’']) {
         return normalized(&upper);
     }
     let mut folded = String::with_capacity(upper.len());
     for (index, ch) in upper.char_indices() {
+        if matches!(ch, '\'' | '’') {
+            let left = &upper[..index];
+            let right = &upper[index + ch.len_utf8()..];
+            if left.ends_with(char::is_alphabetic)
+                && right.starts_with(char::is_alphabetic)
+                && !left
+                    .rsplit(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .is_some_and(truncation_tier)
+                && !right
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .is_some_and(truncation_tier)
+            {
+                continue;
+            }
+        }
         if ch == '.' && folded.ends_with(char::is_alphabetic) {
             let tail = upper[index + 1..]
                 .split(|c: char| !c.is_alphanumeric())
@@ -905,6 +930,14 @@ fn issuer_agrees(issuer: &str, record: &Instrument, profile: &Profile) -> Option
             // Provider truncation happens after punctuation folding. Measure
             // characters before legal-form abbreviation (a cut can split it).
             let text = issuer_text(value);
+            if candidate_tiers == expected_tiers
+                && profile
+                    .word_boundary_truncation_limit
+                    .is_some_and(|limit| matches_word_boundary_truncation(&text, &prefix, limit))
+                && truncation_tiers(&candidate) == truncation_tiers(&expected)
+            {
+                return Some(true);
+            }
             if (22..=26).contains(&prefix.chars().count()) && text.starts_with(&prefix) {
                 let clipped_token = clipped_tier(&text, &prefix);
                 if candidate_tiers == expected_tiers && clipped_token.is_none() {
@@ -927,6 +960,40 @@ fn issuer_agrees(issuer: &str, record: &Instrument, profile: &Profile) -> Option
         return (!clipped).then_some(false);
     }
     ticker_corroborates(&expected, record, profile).then_some(true)
+}
+
+fn truncation_tier(word: &str) -> bool {
+    TIERS.contains(&word)
+        || matches!(
+            word,
+            "HOLDING" | "MIDCO" | "TOPCO" | "BUYER" | "PURCHASER" | "FINANCE"
+        )
+}
+
+fn truncation_tiers(name: &str) -> BTreeSet<&str> {
+    name.split_whitespace()
+        .filter(|word| truncation_tier(word))
+        .collect()
+}
+
+fn matches_word_boundary_truncation(text: &str, prefix: &str, limit: usize) -> bool {
+    let length = prefix.chars().count();
+    if !(12..=limit).contains(&length) || !prefix.contains(' ') {
+        return false;
+    }
+    let Some(remainder) = text
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(' '))
+    else {
+        return false;
+    };
+    let mut dropped = remainder.split_whitespace();
+    let Some(next) = dropped.next() else {
+        return false;
+    };
+    next.chars().count() >= limit - length
+        && !truncation_tier(next)
+        && !dropped.any(truncation_tier)
 }
 
 fn clipped_tier(value: &str, prefix: &str) -> Option<String> {
@@ -1342,4 +1409,97 @@ fn session_rows(
         "source": source, "asserted_by": "script:canon.openfigi_v3_search",
     });
     Ok((obs_id, observation, assertion))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(settings: &str) -> Profile {
+        let profile: Profile = serde_yaml::from_str(&format!(
+            "version: canon.openfigi.match_profile.v1\n{settings}"
+        ))
+        .unwrap();
+        profile.validate().unwrap();
+        profile
+    }
+
+    fn compare(filing: &str, provider: &str, profile: &Profile) -> Option<bool> {
+        let record =
+            serde_json::from_value(json!({"figi":"BBG01F5MDVR9","name":provider})).unwrap();
+        issuer_agrees(filing, &record, profile)
+    }
+
+    #[test]
+    fn folds_only_intra_word_issuer_apostrophes() {
+        let profile = profile("");
+        for (filing, provider) in [
+            ("Sonny's Enterprises, LLC", "SONNYS ENTERPRISES LLC"),
+            ("Randy’s Holdings, Inc.", "RANDYS HOLDINGS INC"),
+            ("O'Reilly Automotive, Inc.", "OREILLY AUTOMOTIVE INC"),
+        ] {
+            assert_eq!(compare(filing, provider, &profile), Some(true), "{filing}");
+        }
+        assert_eq!(
+            compare("Randy’s Holdings, Inc.", "RANDYS OPCO INC", &profile),
+            Some(false)
+        );
+        assert_eq!(
+            compare("Randy’s Holdings, Inc.", "RANDYS INC", &profile),
+            Some(false)
+        );
+        for (input, expected) in [
+            ("Alpha 'Beta", "ALPHA BETA"),
+            ("North2'West", "NORTH2 WEST"),
+            ("East’3West", "EAST 3WEST"),
+            ("Alpha-'Beta", "ALPHA BETA"),
+            ("Alpha’/Beta", "ALPHA BETA"),
+            ("Randy'HOLDCO", "RANDY HOLDCO"),
+        ] {
+            assert_eq!(issuer_text(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn legacy_word_boundary_truncation_requires_overflow_and_keeps_tiers() {
+        let strict = profile("");
+        let legacy = profile("word_boundary_truncation_limit: 20");
+        for (filing, provider) in [
+            ("Premier Care Dental Management LLC", "PREMIER CARE DENTAL"),
+            ("Cornerstone Building Brands, Inc.", "CORNERSTONE BUILDING"),
+        ] {
+            assert_eq!(compare(filing, provider, &strict), Some(false));
+            assert_eq!(compare(filing, provider, &legacy), Some(true));
+        }
+        for tier in [
+            "HOLDINGS",
+            "PARENT",
+            "MIDCO",
+            "BUYER",
+            "TOPCO",
+            "PURCHASER",
+            "FINANCE",
+        ] {
+            let filing = format!("Premier Care Dental Management {tier} LLC");
+            assert_eq!(
+                compare(&filing, "PREMIER CARE DENTAL", &legacy),
+                Some(false),
+                "{tier}"
+            );
+        }
+        for (filing, provider) in [
+            ("Extraordinary Technologies LLC", "EXTRAORDINARY"),
+            ("Global Dental Team LLC", "GLOBAL DENTAL"),
+            (
+                "Premier Care DentalCare Management LLC",
+                "PREMIER CARE DENTAL",
+            ),
+            (
+                "Premier Care Buyer Management Buyer LLC",
+                "PREMIER CARE BUYER",
+            ),
+        ] {
+            assert_eq!(compare(filing, provider, &legacy), Some(false), "{filing}");
+        }
+    }
 }

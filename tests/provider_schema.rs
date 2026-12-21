@@ -673,6 +673,21 @@ fn search_evidence_checks_issuer_tiers_seniority_and_currency_in_verified_pages(
         ("Delta Incorporated", "DELTA INC", "matched"),
         ("River B.V.", "RIVER BV", "matched"),
         (
+            "Sonny's Enterprises, LLC",
+            "SONNYS ENTERPRISES LLC",
+            "matched",
+        ),
+        (
+            "Premier Care Dental Management LLC",
+            "PREMIER CARE DENTAL",
+            "no_match",
+        ),
+        (
+            "Cornerstone Building Brands, Inc.",
+            "CORNERSTONE BUILDING",
+            "no_match",
+        ),
+        (
             "Patriot Acquireco L.L.C.",
             "PATRIOT ACQUIRECO LLC",
             "matched",
@@ -787,6 +802,12 @@ fn search_evidence_checks_issuer_tiers_seniority_and_currency_in_verified_pages(
     for (issuer, _, _) in names {
         add(issuer, issuer, "TERM", None);
     }
+    add(
+        "legacy_tier",
+        "Cornerstone Building Midco, Inc.",
+        "TERM",
+        None,
+    );
     add("first", "Dual Borrower", "TERM", Some("1L"));
     add("second", "Dual Borrower", "TERM", Some("2L"));
     add("undeclared", "Dual Borrower", "TERM", Some("other"));
@@ -820,6 +841,7 @@ fn search_evidence_checks_issuer_tiers_seniority_and_currency_in_verified_pages(
         "seniority_tokens: ['1 L']",
         "currency_by_security_type: {TERM: ZZZ}",
         "currency_by_security_type: {TERM: USD, term: CAD}",
+        "word_boundary_truncation_limit: 11",
     ] {
         replay_command(settings).assert().failure();
     }
@@ -890,6 +912,20 @@ fn search_evidence_checks_issuer_tiers_seniority_and_currency_in_verified_pages(
             .iter()
             .any(|r| r["left"] == "placement")
     );
+    let legacy = replay("word_boundary_truncation_limit: 20");
+    for (issuer, expected) in [
+        ("Premier Care Dental Management LLC", "matched"),
+        ("Cornerstone Building Brands, Inc.", "matched"),
+        ("legacy_tier", "no_match"),
+    ] {
+        let matched = legacy["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["obs_id"] == issuer)
+            .unwrap();
+        assert_eq!(matched["status"], expected, "{issuer}");
+    }
 }
 
 #[test]
