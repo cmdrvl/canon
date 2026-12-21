@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.27.1 — 2026-12-20
+
+### Fixed
+
+- OpenFIGI issuer matching folds straight and curly intra-word apostrophes
+  while preserving protected tier boundaries.
+- Profiles can set `word_boundary_truncation_limit: 20` to recover legacy
+  issuer names cut at a whole word. The next word must exceed the configured
+  width, and the cut must preserve every protected issuer tier.
+
 ## 0.27.0 — 2026-12-19
 
 ### Added
