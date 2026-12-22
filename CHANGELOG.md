@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.27.2 — 2026-12-22
+
+### Fixed
+
+- A shared trade name needs corroboration to join entities during session solve.
+  This also applies to earlier sessions that stored derived DBA matches as
+  asserted aliases. Matches to the primary legal name and explicit renames
+  retain their existing evidence strength.
+- A reviewed `distinct` adjudication can veto derived trade-name support for
+  its pair. Canon retains the original evidence and applies its existing
+  conflict and review rules to other evidence.
+
 ## 0.27.1 — 2026-12-20
 
 ### Fixed

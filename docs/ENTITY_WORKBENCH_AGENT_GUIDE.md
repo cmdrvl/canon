@@ -1383,8 +1383,14 @@ evidence:
 - `X (dba Y)`, `X, f/k/a Y`, `X aka Y` (markers: dba, d/b/a, doing business as,
   trading as, fka, f/k/a, formerly known as, aka, a/k/a; `formerly` and `t/a`
   only in parentheses or after a comma): `asserted_alias` to an observation
-  whose whole surface equals Y or X after the listed steps. The citation is the
-  observation itself; the basis holds marker, primary and alternate.
+  whose whole surface equals X after the listed steps. A match to Y is also
+  `asserted_alias` for rename and alias markers. For trade names, a match to
+  Y supplies `name_equivalent` evidence that needs corroboration to join
+  entities. Solve applies this rule to previously derived trade-name
+  assertions too. An imported `distinct` adjudication for the pair excludes
+  the derived trade-name support from solve and retains the source evidence.
+  The observation itself is the citation, and the basis holds the marker,
+  primary and alternate.
 - Lists (`;`, ` / `, newline, or ` and ` / ` & ` only when every side ends in a
   legal form): the surface is `multi_party`. `related` (co_borrower_of) to the
   observations equal to a member, never `name_equivalent`; two lists are

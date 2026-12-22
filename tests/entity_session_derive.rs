@@ -2742,7 +2742,7 @@ fn an_incumbent_only_accepts_the_alias_with_independent_eligible_corroboration()
 }
 
 #[test]
-fn a_stated_dba_is_an_asserted_alias_to_the_alternate_and_nothing_else_links() {
+fn a_stated_dba_needs_corroboration_for_the_trade_name() {
     let case = names_case(RULES);
     case.ingest(&[
         observation("r2", "fundA", "Mozart Borrower LP (dba Medline)", json!({})),
@@ -2760,14 +2760,15 @@ fn a_stated_dba_is_an_asserted_alias_to_the_alternate_and_nothing_else_links() {
     ]);
     let derived = case.derive(&structure_profile(), 0);
     eprintln!("structure derive: {derived}");
-    // Only the one stated alias: the dba "Medline" equals the whole surface of r_med.
-    assert_eq!(count(&derived, "asserted_alias"), 1, "{derived}");
+    assert_eq!(count(&derived, "asserted_alias"), 0, "{derived}");
+    assert_eq!(count(&derived, "name_equivalent"), 1, "{derived}");
     let structure = &derived["structure"];
     assert_eq!(structure["surfaces_with_alternates"], 2, "{derived}");
     assert_eq!(structure["alternates_by_marker"]["dba"], 2);
+    assert_eq!(structure["trade_name_records"], 1);
     assert_eq!(structure["multi_party"].as_array().unwrap().len(), 0);
     assert_eq!(structure["ambiguous_conjunctions"], 2, "{derived}");
-    let records = records_of(&case, "r2", "asserted_alias");
+    let records = records_of(&case, "r2", "name_equivalent");
     assert_eq!(records.len(), 1, "{records:?}");
     let basis = &records[0]["basis"];
     assert_eq!(basis["marker"], "dba");
@@ -2782,9 +2783,24 @@ fn a_stated_dba_is_an_asserted_alias_to_the_alternate_and_nothing_else_links() {
             .any(|step| step == "name_structure:marker:dba"),
         "{basis}"
     );
-    // One tier A cluster of the two rows; every other row stays alone.
     let solved = case.solve();
-    assert_eq!(solved["summary"]["accepted_tier_a"], 1, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+    assert!(cluster_sets(&solved).iter().all(|set| set.len() == 1));
+
+    assert_lines(
+        &case,
+        "corroboration.jsonl",
+        &[json!({
+            "type": "attribute_agreement", "left": "r2", "right": "r_med",
+            "basis": {"left_value": "license-42", "right_value": "license-42",
+                "steps": ["identity"], "explanation": "Same registration number"},
+            "source": {"channel": "file", "id": "licensing-register", "lineage": "register"},
+            "asserted_by": "agent:corroboration"
+        })],
+    );
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_b"], 1, "{solved}");
     let sets = cluster_sets(&solved);
     assert!(
         sets.contains(&vec![
@@ -2798,6 +2814,181 @@ fn a_stated_dba_is_an_asserted_alias_to_the_alternate_and_nothing_else_links() {
         1,
         "{sets:?}"
     );
+}
+
+#[test]
+fn a_shared_trade_name_does_not_bridge_two_incumbents() {
+    let first = init(RULES);
+    first.ingest(&[
+        observation(
+            "operations",
+            "source-a",
+            "Northwind Operations LLC",
+            json!({"cik": "100"}),
+        ),
+        observation(
+            "holding",
+            "source-b",
+            "Northwind Holdings LLC",
+            json!({"cik": "200"}),
+        ),
+    ]);
+    first.solve();
+    first.commit("0.2.0", 0);
+    let owners = registry_inputs(&first)
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let case = first.second("shared-trade-name");
+    case.ingest(&[
+        observation(
+            "operations",
+            "source-a",
+            "Northwind Operations LLC",
+            json!({}),
+        ),
+        observation("holding", "source-b", "Northwind Holdings LLC", json!({})),
+        observation(
+            "ops_dba",
+            "source-c",
+            "Northwind Operations LLC (dba Northwind)",
+            json!({}),
+        ),
+        observation(
+            "hold_dba",
+            "source-d",
+            "Northwind Holdings LLC (dba Northwind)",
+            json!({}),
+        ),
+        observation("shared", "source-e", "Northwind", json!({})),
+        observation(
+            "renamed",
+            "source-f",
+            "Northwind Operations LLC (fka Dock Services)",
+            json!({}),
+        ),
+        observation("former", "source-g", "Dock Services", json!({})),
+    ]);
+    let derived = case.derive(&structure_profile(), 0);
+    assert_eq!(derived["structure"]["trade_name_records"], 2, "{derived}");
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["contradiction"], 0, "{solved}");
+    let clusters = solved["clusters"].as_array().unwrap();
+    for (primary, alias) in [
+        (
+            "Northwind Operations LLC",
+            "Northwind Operations LLC (dba Northwind)",
+        ),
+        (
+            "Northwind Holdings LLC",
+            "Northwind Holdings LLC (dba Northwind)",
+        ),
+    ] {
+        assert!(
+            clusters.iter().any(|cluster| {
+                cluster["incumbent_canonical_id"] == owners[primary]
+                    && cluster["surfaces"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(alias))
+            }),
+            "{solved}"
+        );
+    }
+    assert!(
+        clusters.iter().any(|cluster| {
+            cluster["incumbent_canonical_id"] == owners["Northwind Operations LLC"]
+                && cluster["surfaces"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("Dock Services"))
+        }),
+        "{solved}"
+    );
+    assert!(cluster_sets(&solved).contains(&vec!["Northwind".to_string()]));
+}
+
+#[test]
+fn a_distinct_adjudication_overrides_legacy_trade_name_support_only() {
+    let rules = RULES.replace(
+        "min_distinct_evidence_types: 1",
+        "min_distinct_evidence_types: 2",
+    );
+    let case = init(&rules);
+    case.ingest(&[
+        observation(
+            "left",
+            "source-a",
+            "Harbor Buyer LLC (dba Heartland)",
+            json!({}),
+        ),
+        observation("right", "source-b", "Heartland", json!({})),
+        observation("primary", "source-c", "Harbor Buyer LLC", json!({})),
+    ]);
+    case.derive(&structure_profile(), 0);
+    let mut legacy = fs::read_to_string(case.session.join("derive-work/assertions.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|record| record["basis"]["matched"] == "alternate")
+        .unwrap();
+    legacy["type"] = json!("asserted_alias");
+    assert_lines(&case, "old-derive.jsonl", &[legacy]);
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_a"], 1, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+
+    let mut independent = json!({
+        "type": "attribute_agreement", "left": "left", "right": "right",
+        "basis": {"left_value": "shared address", "right_value": "shared address",
+            "steps": ["identity"], "explanation": "Shared address in the directory"},
+        "source": {"channel": "file", "id": "directory", "lineage": "directory"},
+        "asserted_by": "agent:directory"
+    });
+    assert_lines(&case, "directory.jsonl", &[independent.clone()]);
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["accepted_tier_b"], 1, "{solved}");
+
+    let adjudication = case.root.join("distinct.yaml");
+    fs::write(
+        &adjudication,
+        r#"schema_version: canon.session.adjudications.v1
+asserted_by: human:reviewer
+decisions:
+  - id: separate-entities
+    type: distinct
+    left: {observation_id: left}
+    right: {observation_id: right}
+    rationale: Separate legal entities trade under this name.
+    citations: ['filing:separate-registrations']
+"#,
+    )
+    .unwrap();
+    run_json(
+        &[
+            "session",
+            "assert",
+            p(&case.session),
+            "--adjudications",
+            p(&adjudication),
+        ],
+        0,
+    );
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["contradiction"], 0, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_a"], 1, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_b"], 0, "{solved}");
+    assert_eq!(cluster_sets(&solved).len(), 2, "{solved}");
+    assert!(
+        records_of(&case, "left", "asserted_alias")
+            .iter()
+            .any(|record| { record["basis"]["matched"] == "alternate" })
+    );
+
+    independent["type"] = json!("asserted_alias");
+    independent["asserted_by"] = json!("human:other-reviewer");
+    assert_lines(&case, "independent-alias.jsonl", &[independent]);
+    let solved = case.solve();
+    assert_eq!(solved["summary"]["contradiction"], 1, "{solved}");
 }
 
 #[test]

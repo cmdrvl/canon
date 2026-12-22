@@ -4,9 +4,9 @@
 //! `name_structure` operator. Then derive parses every surface with
 //! `namekit::structure` and turns only what the source string itself states
 //! into evidence:
-//! - a surface "P (dba Y)" is `asserted_alias` to an observation whose whole
-//!   surface, after the listed steps, equals Y or P (the citation is the
-//!   observation itself, with the marker text in the basis),
+//! - a surface "P (dba Y)" is `name_equivalent` to Y and `asserted_alias`
+//!   to P after the listed steps. The observation itself is the citation,
+//!   with the marker text in the basis.
 //! - a list "A and B" is `multi_party`: `related` (co_borrower_of) to the
 //!   observations equal to a member, never `name_equivalent`; two lists are
 //!   equivalent only when their member sets are equal.
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::entity::profile::EntityProfileDocument;
 use crate::namekit::structure::{
-    NameStructure, parse_name_structure, parse_part_of, structure_key,
+    MarkerKind, NameStructure, parse_name_structure, parse_part_of, structure_key,
 };
 use crate::witness::hash_bytes;
 
@@ -61,6 +61,7 @@ pub struct StructureStats {
     /// Surfaces where "and" / "&" was seen and not treated as a list.
     pub ambiguous_conjunctions: usize,
     pub asserted_alias_records: usize,
+    pub trade_name_records: usize,
     pub co_borrower_records: usize,
     pub list_equivalence_records: usize,
     /// `part_of` records from a unit phrase ("X, a division of Y").
@@ -230,7 +231,7 @@ pub fn structure_assertions(
         }
     }
 
-    // Alternates: asserted_alias to a surface equal to the alternate or the primary.
+    // The primary still names the entity. A trade name by itself may be shared.
     for item in &parsed {
         let primary = (!item.structure.primary.is_empty())
             .then_some(("primary", item.structure.primary.as_str()));
@@ -267,9 +268,16 @@ pub fn structure_assertions(
                     line_basis.insert("alternate".to_string(), json!(alternate.name));
                     line_basis.insert("matched".to_string(), json!(matched));
                     line_basis.insert("citing_observation".to_string(), json!(item.node.obs_id));
-                    stats.asserted_alias_records += 1;
+                    let evidence_type =
+                        if alternate.marker == MarkerKind::Dba && matched == "alternate" {
+                            stats.trade_name_records += 1;
+                            "name_equivalent"
+                        } else {
+                            stats.asserted_alias_records += 1;
+                            "asserted_alias"
+                        };
                     lines.push(line(
-                        "asserted_alias",
+                        evidence_type,
                         left.node.obs_id,
                         right.node.obs_id,
                         line_basis,

@@ -11,6 +11,7 @@ use crate::{
     entity::runtime::{AnchorValue, CannotLinkFact, PendingClusterRecord},
     entity::{
         edge::{EdgeEvidenceHit, build_edge_evidence_record},
+        evidence_ir::{EvidenceAuthorityBasis, EvidenceRecord},
         graph::{SignedEvidenceGraphInput, SurfaceIncumbentId, build_signed_evidence_graph},
         publication::{
             EntityPublicationFileInput, EntityPublicationRequest, EntityPublicationSnapshot,
@@ -371,6 +372,8 @@ struct EdgeFacts {
     /// ID has a name with the same stripped form.
     ambiguous_suffix_match: bool,
     authoritative_same_key: bool,
+    trade_name: bool,
+    ordinary_name_equivalent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,6 +704,17 @@ fn compute_solve(
         .iter()
         .map(|record| (record.evidence_id.clone(), unit_evidence_info(record)))
         .collect::<BTreeMap<_, _>>();
+    let adjudicated_distinct_pairs = evidence
+        .iter()
+        .filter(|record| is_distinct_adjudication(record))
+        .filter_map(|record| {
+            let (left, right) = pair_target(record)?;
+            let left = resolve_target(left, &observations_by_id, &endpoints)?;
+            let right = resolve_target(right, &observations_by_id, &endpoints)?;
+            Some(ordered_pair(&left.node_key, &right.node_key))
+        })
+        .collect::<BTreeSet<_>>();
+    let mut suppressed_trade_name_pairs = BTreeSet::new();
     let mut dangling_evidence_count = 0;
     let mut discovery_edges = Vec::new();
     let mut grain_mismatches: Vec<SessionSolveContradiction> = Vec::new();
@@ -791,7 +805,7 @@ fn compute_solve(
         }
         let left_node = left_target.node_key.clone();
         let right_node = right_target.node_key.clone();
-        let evidence_type = evidence_type(&record);
+        let mut evidence_type = evidence_type(&record);
         if evidence_type.is_empty() {
             continue;
         }
@@ -803,6 +817,17 @@ fn compute_solve(
         }
         reviews.record(&record, &left_node, &right_node);
         let (left, right) = ordered_pair(&left_node, &right_node);
+        let trade_name = matches!(evidence_type.as_str(), "asserted_alias" | "name_equivalent")
+            && is_derived_trade_name(&record);
+        if trade_name {
+            if adjudicated_distinct_pairs.contains(&(left.clone(), right.clone())) {
+                // Keep the assertion in the evidence stream, outside the merge graph.
+                suppressed_trade_name_pairs.insert((left, right));
+                continue;
+            }
+            // Sessions created before 0.27.2 recorded these as asserted aliases.
+            evidence_type = "name_equivalent".to_string();
+        }
         if matches!(evidence_type.as_str(), "name_similar" | "context_candidate") {
             discovery_edges.push((record.evidence_id.clone(), (left.clone(), right.clone())));
         }
@@ -816,6 +841,8 @@ fn compute_solve(
                 right,
                 ..EdgeFacts::default()
             });
+        facts.trade_name |= trade_name;
+        facts.ordinary_name_equivalent |= !trade_name && evidence_type == "name_equivalent";
         facts.evidence_types.insert(evidence_type.clone());
         if rules.tier_b_types.contains(&evidence_type) {
             let mut origin_components = BTreeSet::new();
@@ -844,12 +871,16 @@ fn compute_solve(
         facts.obs_ids.insert(left_target_id.to_string());
         facts.obs_ids.insert(right_target_id.to_string());
         facts.positive |= is_positive_type(&evidence_type);
-        match incumbent_variant(
-            &record,
-            &left_target,
-            &right_target,
-            &rules.incumbent_attach_steps,
-        ) {
+        match if trade_name {
+            IncumbentVariant::No
+        } else {
+            incumbent_variant(
+                &record,
+                &left_target,
+                &right_target,
+                &rules.incumbent_attach_steps,
+            )
+        } {
             IncumbentVariant::No => {}
             IncumbentVariant::Yes => facts.variant_of_incumbent = true,
             IncumbentVariant::BySuffix(committed) => {
@@ -897,7 +928,10 @@ fn compute_solve(
         // plus the imported `distinct` evidence). Keep that positive edge in
         // the signed graph so the anti-merge fact is evaluated inside its
         // existing evidence component instead of against two singleton nodes.
-        let distinct_positive_edge = has_positive_distinct(facts);
+        // If an adjudication removed a trade-name match, remaining review
+        // hints must qualify on their own to dispute it.
+        let distinct_positive_edge =
+            !suppressed_trade_name_pairs.contains(pair) && has_positive_distinct(facts);
         // A review-only incumbent comparison can expose a hard key conflict.
         // Retain only those negative cases so the disputed keyed row cannot
         // bypass the conflict by minting as a standalone observation.
@@ -5114,6 +5148,22 @@ fn basis_string<'a>(
     })
 }
 
+fn is_derived_trade_name(record: &EvidenceRecord) -> bool {
+    basis_string(record, "marker") == Some("dba")
+        && basis_string(record, "matched") == Some("alternate")
+        && record.provenance.iter().any(|source| {
+            source.source_type == "canon" && source.source_id.starts_with("derive:name_structure:")
+        })
+}
+
+fn is_distinct_adjudication(record: &EvidenceRecord) -> bool {
+    record.operator.operator_id == "distinct"
+        && record.authority_basis == Some(EvidenceAuthorityBasis::ReviewedConstraint)
+        && record.provenance.iter().any(|source| {
+            source.source_type == "adjudications" && source.locator.starts_with("adjudication:")
+        })
+}
+
 fn normalize_name(value: &str, steps: &[String]) -> String {
     steps
         .iter()
@@ -5567,14 +5617,21 @@ fn tier_for(facts: &EdgeFacts, rules: &SessionRules) -> Option<EdgeTier> {
             .filter(|kind| rules.tier_b_types.contains(kind))
             .collect::<BTreeSet<_>>();
         let independent_origins = facts.tier_b_origins.len();
-        let tier_b = rules.tier_b_alternatives.iter().any(|alternative| {
-            alternative
-                .required_evidence_types
+        let trade_name_alone = facts.trade_name
+            && !facts.ordinary_name_equivalent
+            && evidence_types.len() == 1
+            && evidence_types
                 .iter()
-                .all(|kind| evidence_types.contains(kind))
-                && evidence_types.len() >= alternative.min_evidence_types
-                && independent_origins >= alternative.min_independent_origins
-        });
+                .any(|kind| kind.as_str() == "name_equivalent");
+        let tier_b = !trade_name_alone
+            && rules.tier_b_alternatives.iter().any(|alternative| {
+                alternative
+                    .required_evidence_types
+                    .iter()
+                    .all(|kind| evidence_types.contains(kind))
+                    && evidence_types.len() >= alternative.min_evidence_types
+                    && independent_origins >= alternative.min_independent_origins
+            });
         if tier_b {
             Some(EdgeTier::B)
         } else {
