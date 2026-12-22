@@ -284,11 +284,11 @@ fn derive_without_a_profile_or_strategy_runs_the_built_in_name_profile() {
     let derived = run_json(&["entity", "session", "derive", p(&case.session)], 0);
     eprintln!("derive: {derived}");
     assert_eq!(derived["profile"], "canon_session_default");
-    assert_eq!(count(&derived, "name_equivalent"), 1, "{derived}");
+    assert_eq!(count(&derived, "name_equivalent"), 2, "{derived}");
+    assert_eq!(count(&derived, "asserted_alias"), 0, "{derived}");
     assert_eq!(
-        count(&derived, "asserted_alias"),
-        1,
-        "the stated alternate is read out of the surface: {derived}"
+        derived["structure"]["trade_name_records"], 1,
+        "the built-in profile records a DBA as trade-name evidence: {derived}"
     );
 
     // The same run again adds nothing.
@@ -297,7 +297,13 @@ fn derive_without_a_profile_or_strategy_runs_the_built_in_name_profile() {
 
     let solved = case.solve();
     assert_eq!(solved["summary"]["accepted_tier_b"], 1, "{solved}");
-    assert_eq!(solved["summary"]["accepted_tier_a"], 1, "{solved}");
+    assert_eq!(solved["summary"]["accepted_tier_a"], 0, "{solved}");
+    let sets = cluster_sets(&solved);
+    assert!(sets.contains(&vec!["Medline".to_string()]), "{solved}");
+    assert!(
+        sets.contains(&vec!["Mozart Borrower LP (dba Medline)".to_string()]),
+        "{solved}"
+    );
 
     // Either flag alone still works; the other falls back to the built-in.
     let profile_path = case.root.join("explicit-profile.yaml");
