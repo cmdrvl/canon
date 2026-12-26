@@ -164,15 +164,23 @@ impl ReasonCode {
     }
 }
 
-impl TryFrom<&str> for ReasonCode {
-    type Error = String;
+impl std::str::FromStr for ReasonCode {
+    type Err = String;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .iter()
             .copied()
             .find(|code| code.as_str() == value)
             .ok_or_else(|| format!("unknown namekit reason code: {value}"))
+    }
+}
+
+impl TryFrom<&str> for ReasonCode {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 

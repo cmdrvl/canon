@@ -31,8 +31,6 @@ use std::{
 
 pub const SESSION_EXPLAIN_VERSION: &str = "canon.entity.session.explain.v1";
 
-pub(crate) const TIER_B_TYPES: &[&str] = &["same_slot", "attribute_agreement", "name_equivalent"];
-
 #[derive(Debug, Clone)]
 pub struct SessionExplainRequest {
     pub session: PathBuf,
@@ -125,9 +123,11 @@ pub struct SessionExplainRelation {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionExplainNext {
+    pub requests: Vec<super::session_guidance::EvidenceRequest>,
     pub edge: String,
     pub needs: String,
     pub accepted_types: Vec<String>,
+    pub requirements: Option<crate::entity::session::EvidenceRequirements>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,6 +174,8 @@ pub struct SessionWhatIfRejected {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ObservationView {
+    pub(crate) grain: String,
+    pub(crate) restricted: bool,
     pub(crate) obs_id: String,
     pub(crate) surface: String,
     pub(crate) lineages: BTreeSet<String>,
@@ -186,6 +188,10 @@ pub(crate) struct ObservationView {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 struct RawObservation {
+    #[serde(default)]
+    entity_type: String,
+    #[serde(default)]
+    sensitivity: Option<String>,
     #[serde(default)]
     obs_id: String,
     #[serde(default)]
@@ -202,6 +208,8 @@ struct RawObservation {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 struct RawSource {
+    #[serde(default)]
+    sensitivity: Option<String>,
     #[serde(default)]
     lineage: Option<String>,
     #[serde(default)]
@@ -294,7 +302,7 @@ pub fn explain(request: SessionExplainRequest) -> Result<SessionExplainOutput, R
     let to_move_up = edges
         .iter()
         .filter(|edge| edge.tier.as_deref() == Some("C"))
-        .filter_map(|edge| next_for_edge(&target.surface, edge, &solve))
+        .filter_map(|edge| next_for_edge(&target.surface, edge, &solve, &observations))
         .collect::<Vec<_>>();
     let contradictions = solve
         .contradictions
@@ -679,6 +687,7 @@ fn next_for_edge(
     target_surface: &str,
     edge: &SessionExplainEdge,
     solve: &SessionSolveArtifact,
+    observations: &[ObservationView],
 ) -> Option<SessionExplainNext> {
     let review = solve.review.iter().find(|review| {
         (review.left_surface == target_surface && review.right_surface == edge.other_surface)
@@ -686,12 +695,32 @@ fn next_for_edge(
     })?;
     let needs = review.missing.clone();
     Some(SessionExplainNext {
+        requests: review
+            .requirements
+            .as_ref()
+            .map(|requirements| {
+                let mut scoped = BTreeMap::<&str, Vec<&ObservationView>>::new();
+                for row in observations {
+                    if requirements
+                        .endpoints
+                        .iter()
+                        .flatten()
+                        .any(|id| id == &row.obs_id)
+                    {
+                        scoped.entry(row.surface.as_str()).or_default().push(row);
+                    }
+                }
+                super::session_guidance::requests(solve, requirements, &scoped)
+            })
+            .unwrap_or_default(),
         edge: format!("{target_surface} <> {}", edge.other_surface),
         needs,
-        accepted_types: TIER_B_TYPES
-            .iter()
-            .map(|kind| (*kind).to_string())
-            .collect(),
+        accepted_types: review
+            .requirements
+            .as_ref()
+            .map(|r| r.needed_kinds())
+            .unwrap_or_default(),
+        requirements: review.requirements.clone(),
     })
 }
 
@@ -734,15 +763,21 @@ pub(crate) fn read_solve_hashed(session: &Path) -> Result<(SessionSolveArtifact,
             )
         })?;
     let solve_hash = crate::witness::hash_bytes(bytes);
-    serde_json::from_slice(bytes)
-        .map(|solve| (solve, solve_hash))
-        .map_err(|error| {
-            explain_refusal(
-                format!("Session solve artifact is invalid: {error}"),
-                json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": false}),
-                "Run canon session solve, then rerun explain",
-            )
-        })
+    let mut solve: SessionSolveArtifact = serde_json::from_slice(bytes).map_err(|error| {
+        explain_refusal(
+            format!("Session solve artifact is invalid: {error}"),
+            json!({"stream": SESSION_SOLVE_STREAM_ID, "writes_performed": false}),
+            "Run canon session solve, then rerun explain",
+        )
+    })?;
+    if solve.review.iter().any(|r| r.requirements.is_some())
+        && !crate::entity::session::retained_policy_matches(&snapshot, &solve)
+    {
+        for review in &mut solve.review {
+            review.requirements = None;
+        }
+    }
+    Ok((solve, solve_hash))
 }
 
 pub(crate) fn read_manifest(session: &Path) -> Result<SessionManifest, Refusal> {
@@ -824,6 +859,12 @@ pub(crate) fn read_observations(
             observations.insert(
                 raw.obs_id.clone(),
                 ObservationView {
+                    grain: raw.entity_type,
+                    restricted: raw
+                        .sensitivity
+                        .as_ref()
+                        .or(raw.source.sensitivity.as_ref())
+                        .is_some_and(|value| !matches!(value.trim(), "" | "public" | "not_public")),
                     obs_id: raw.obs_id,
                     surface: raw.surface,
                     lineages,
@@ -1022,7 +1063,7 @@ fn read_memory_pairs(registry: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-fn edge_changes(
+pub(crate) fn edge_changes(
     before: &SessionSolveArtifact,
     after: &SessionSolveArtifact,
 ) -> Vec<SessionWhatIfChange> {

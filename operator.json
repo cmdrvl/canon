@@ -3586,6 +3586,7 @@
       },
       "leaves": [
         "session frontier claim",
+        "session frontier record",
         "session frontier release"
       ],
       "name": "session frontier",
@@ -3621,6 +3622,12 @@
           "flag": "--include-candidates",
           "name": "include_candidates",
           "type": "boolean"
+        },
+        {
+          "description": "Read a local canon.session.guidance.v1 JSON inventory, budget and conditional scenarios. Limit applies to ranked requests.",
+          "flag": "--guidance",
+          "name": "guidance",
+          "type": "file_path"
         },
         {
           "default": "json",
@@ -3659,7 +3666,7 @@
         "writes_work_dir": false
       },
       "status": "implemented",
-      "usage": "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--emit json|summary]"
+      "usage": "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--guidance <FILE>] [--emit json|summary]"
     },
     {
       "description": "Claim a disjoint batch of unclaimed frontier items for one worker under a time-limited lease, appended to the session's frontier lease stream and bound to the current solve; items held by another live claim are skipped, an expired lease frees its items, and when nothing is claimable the output carries claim_id null and no items",
@@ -3749,6 +3756,68 @@
       },
       "status": "implemented",
       "usage": "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--include-candidates] [--emit json|summary]"
+    },
+    {
+      "description": "Record actual acquisition attempts under their active worker claims. Identical retries are idempotent.",
+      "exit_codes": {
+        "0": {
+          "domain": "positive",
+          "meaning": "Number of new attempts recorded"
+        },
+        "2": {
+          "domain": "error",
+          "meaning": "Invalid attempts or unavailable claim"
+        }
+      },
+      "name": "session frontier record",
+      "next_command": "canon session frontier <SESSION> --guidance <FILE>",
+      "options": [
+        {
+          "description": "Session work directory",
+          "name": "session",
+          "position": 0,
+          "required": true,
+          "type": "directory_path"
+        },
+        {
+          "description": "Guidance JSON with scoped attempts",
+          "flag": "--guidance",
+          "name": "guidance",
+          "required": true,
+          "type": "file_path"
+        }
+      ],
+      "output_mode": "json",
+      "output_schema": "canon.entity.session.frontier.attempts.v1",
+      "read_only": false,
+      "recovery": {
+        "next_command": "Check the active claim and the attempt IDs",
+        "refusal_exit_code": 2
+      },
+      "safety": {
+        "concurrency_class": "CacheRaceSafe",
+        "declaration_command": "entity workbench",
+        "mutation_class": "OwnedOutput",
+        "network_class": "Offline",
+        "notes": "Appends attempts to the session lease stream with bounded retries.",
+        "owned_temp_fixtures_only": true,
+        "platform_classes": [
+          "PortablePathUtf8",
+          "SameFilesystemAtomicReplace"
+        ]
+      },
+      "side_effects": {
+        "appends_witness_ledger": false,
+        "reads_input_files": true,
+        "reads_registry_files": false,
+        "reads_stdin": false,
+        "uses_network": false,
+        "writes_output_files": false,
+        "writes_registry_files": false,
+        "writes_work_dir": true
+      },
+      "status": "implemented",
+      "usage": "canon session frontier record <SESSION> --guidance <FILE>"
     },
     {
       "description": "Release an active frontier lease so its items can be claimed again; releasing a claim that is unknown, already released or expired succeeds with released false and writes nothing",
@@ -4084,9 +4153,10 @@
       "canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]",
       "canon session status <SESSION> [--rules <RULES.yaml>] [--emit json|summary]",
       "canon session explain <SESSION> <OBS_ID|SURFACE|cluster:CLUSTER_ID> [--relationship-profile <YAML>] [--emit json|summary]",
-      "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--emit json|summary]",
+      "canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--guidance <FILE>] [--emit json|summary]",
       "canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--include-candidates] [--emit json|summary]",
       "canon session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]",
+      "canon session frontier record <SESSION> --guidance <FILE>",
       "canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]",
       "canon session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]",
       "canon session derive <SESSION> [--profile <PROFILE.yaml> | --builtin-profile organization-name-review] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary] | canon session derive --show-profile organization-name-review",

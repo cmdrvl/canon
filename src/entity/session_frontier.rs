@@ -21,12 +21,12 @@ use crate::{
             publish_stream_patch_at_head,
         },
         session::{
-            DISCOVERY_ELIGIBILITY_PATH, SESSION_SOLVE_STREAM_ID, SessionSolveArtifact,
-            SessionSolveCluster, read_evidence_as,
+            DISCOVERY_ELIGIBILITY_PATH, EvidenceRequirements, SESSION_SOLVE_STREAM_ID,
+            SessionSolveArtifact, SessionSolveCluster, read_evidence_as,
         },
         session_explain::{
-            ObservationView, TIER_B_TYPES, explain_refusal, extension_value, open_stream,
-            read_observations, read_solve_hashed, stale_reasons,
+            ObservationView, explain_refusal, extension_value, open_stream, read_observations,
+            read_solve_hashed, stale_reasons,
         },
     },
     session::{
@@ -96,6 +96,10 @@ impl std::str::FromStr for FrontierShard {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionFrontierOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<super::session_guidance::Guidance>,
+    pub rules_hash: String,
+    pub registry_snapshot: String,
     pub version: String,
     pub solve_hash: String,
     pub coverage: Vec<FrontierCoverage>,
@@ -122,6 +126,8 @@ pub struct FrontierDiscovery {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FrontierCandidate {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<super::session_guidance::EvidenceRequest>,
     pub frontier_id: String,
     pub endpoints: [String; 2],
     pub surfaces: [String; 2],
@@ -142,6 +148,8 @@ pub struct FrontierPartition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FrontierWorkItem {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<super::session_guidance::EvidenceRequest>,
     pub frontier_id: String,
     pub missing: String,
     pub surfaces: Vec<String>,
@@ -151,6 +159,10 @@ pub struct FrontierWorkItem {
     pub existing_partial_evidence: Vec<String>,
     pub cannot_link_vetoes: Vec<FrontierCannotLinkVeto>,
     pub needed_evidence_kinds: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<EvidenceRequirements>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hard_stop: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -207,11 +219,16 @@ pub struct SessionFrontierReleaseOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum FrontierClaimEvent {
+    Attempts {
+        entries: Vec<super::session_guidance::Attempt>,
+    },
     Claim {
         claim_id: String,
         worker: String,
         solve_hash: String,
         frontier_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        request_ids: Vec<String>,
         expires_at_unix_secs: u64,
     },
     Release {
@@ -307,6 +324,12 @@ impl SessionFrontierOutput {
             self.solve_hash,
             self.components.len()
         )];
+        if let Some(guide) = &self.guidance {
+            lines.push(format!(
+                "guidance {}",
+                serde_json::to_string(guide).expect("guidance serializes")
+            ));
+        }
         if let Some(discovery) = &self.discovery {
             lines.push(format!(
                 "discovery eligible_pairs={} shown={} omitted_pairs={}",
@@ -333,6 +356,17 @@ impl SessionFrontierOutput {
                 group.observation_count,
                 group.settles_with.join(",")
             ));
+        }
+        for item in &self.work_items {
+            if let Some(requirements) = &item.requirements {
+                lines.push(format!(
+                    "requirements item={} rules_hash={} alternatives={}",
+                    item.frontier_id,
+                    self.rules_hash,
+                    serde_json::to_string(&requirements.alternatives)
+                        .expect("requirements serialize")
+                ));
+            }
         }
         for row in &self.coverage {
             lines.push(format!(
@@ -410,6 +444,51 @@ fn history_line(label: &str, request: &FrontierHistoryRequest) -> String {
 
 pub fn frontier(request: SessionFrontierRequest) -> Result<SessionFrontierOutput, Refusal> {
     frontier_partitioned(request, None, None)
+}
+
+pub fn guided_frontier(
+    request: SessionFrontierRequest,
+    shard: Option<FrontierShard>,
+    limit: Option<usize>,
+    path: &Path,
+) -> Result<SessionFrontierOutput, Refusal> {
+    let mut input = super::session_guidance::Input::read(path)?;
+    let session = absolute(&request.session)?;
+    let mut output = frontier_partitioned(request, shard, None)?;
+    let (solve, hash) = read_solve_hashed(&session)?;
+    if hash != output.solve_hash {
+        return Err(explain_refusal(
+            "Solve changed during guidance",
+            json!({"reason":"stale_solve"}),
+            "Rerun frontier",
+        ));
+    }
+    let now = unix_time_secs()?;
+    let log = read_claim_log(&session)?;
+    input.attempts.extend(
+        log.events
+            .iter()
+            .flat_map(|event| match event {
+                FrontierClaimEvent::Attempts { entries } => entries.as_slice(),
+                _ => &[],
+            })
+            .cloned(),
+    );
+    input.validate_attempts()?;
+    let leases = active_claims(&log.events, now)
+        .into_values()
+        .flat_map(|claim| claim.frontier_ids)
+        .collect::<BTreeSet<_>>();
+    let guidance = input.evaluate(&session, &solve, &output, &leases, now, limit)?;
+    if read_solve_hashed(&session)?.1 != hash || !stale_reasons(&session, &solve)?.is_empty() {
+        return Err(explain_refusal(
+            "Inputs changed during guidance",
+            json!({"reason":"stale_solve"}),
+            "Rerun frontier",
+        ));
+    }
+    output.guidance = Some(guidance);
+    Ok(output)
 }
 
 pub fn frontier_partitioned(
@@ -517,6 +596,14 @@ pub fn claim_frontier(
     }
 
     for attempt in 0..SESSION_FRONTIER_CLAIMS_MAX_ATTEMPTS {
+        let (current_solve, current_hash) = read_solve_hashed(&session)?;
+        if current_hash != solve_hash || !stale_reasons(&session, &current_solve)?.is_empty() {
+            return Err(explain_refusal(
+                "Solve changed while claiming frontier work",
+                json!({"reason":"stale_solve","writes_performed":false}),
+                "Rerun frontier claim",
+            ));
+        }
         let now = unix_time_secs()?;
         let expires_at_unix_secs = now.checked_add(request.ttl_secs).ok_or_else(|| {
             explain_refusal(
@@ -562,11 +649,26 @@ pub fn claim_frontier(
         ))
         .expect("claim identity fields serialize");
         let claim_id = format!("frontier-claim:{}", blake3::hash(&claim_material).to_hex());
+        let request_ids = frontier
+            .work_items
+            .iter()
+            .map(|item| (&item.frontier_id, &item.requests))
+            .chain(
+                frontier
+                    .discovery
+                    .iter()
+                    .flat_map(|d| &d.candidates)
+                    .map(|c| (&c.frontier_id, &c.requests)),
+            )
+            .filter(|(id, _)| selected.contains(id))
+            .flat_map(|(_, requests)| requests.iter().map(|r| r.request_id.clone()))
+            .collect::<BTreeSet<_>>();
         let event = FrontierClaimEvent::Claim {
             claim_id: claim_id.clone(),
             worker: request.worker.clone(),
             solve_hash: solve_hash.clone(),
             frontier_ids: selected.clone(),
+            request_ids: request_ids.into_iter().collect(),
             expires_at_unix_secs,
         };
         match append_claim_event(&session, &current, &event) {
@@ -622,6 +724,83 @@ pub fn claim_frontier(
         json!({"stream": SESSION_FRONTIER_CLAIMS_STREAM_ID, "writes_performed": true}),
         "Retry the frontier claim after the concurrent claim writers finish",
     ))
+}
+
+/// Append a whole batch against the lease stream head. An identical retry
+/// remains a no-op after expiry. A late result cannot release another lease.
+pub fn record_attempts(session: &Path, guidance: &Path) -> Result<usize, Refusal> {
+    let session = absolute(session)?;
+    let input = super::session_guidance::Input::read(guidance)?;
+    let reject = |message: &str| {
+        explain_refusal(
+            message,
+            json!({"writes_performed":false}),
+            "Check the claim, worker and request IDs",
+        )
+    };
+    if input.attempts.is_empty() {
+        return Err(reject("No acquisition attempts supplied"));
+    }
+    for retry in 0..SESSION_FRONTIER_CLAIMS_MAX_ATTEMPTS {
+        let log = read_claim_log(&session)?;
+        let active = active_claims(&log.events, unix_time_secs()?);
+        let mut new = Vec::new();
+        for attempt in &input.attempts {
+            let prior = log
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    FrontierClaimEvent::Attempts { entries } => Some(entries),
+                    _ => None,
+                })
+                .flatten()
+                .find(|entry| entry.id == attempt.id);
+            if let Some(prior) = prior {
+                if prior != attempt {
+                    return Err(reject("Attempt ID already has a different result"));
+                }
+                continue;
+            }
+            let authorized = log.events.iter().any(|event| {
+                matches!(event,
+                FrontierClaimEvent::Claim { claim_id, worker, request_ids, .. }
+                if attempt.claim_id.as_ref() == Some(claim_id)
+                    && attempt.worker.as_ref() == Some(worker)
+                    && active.contains_key(claim_id)
+                    && request_ids.contains(&attempt.request_id))
+            });
+            if !authorized {
+                return Err(reject("Attempt is outside the active worker claim"));
+            }
+            new.push(attempt.clone());
+        }
+        let count = new.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        match append_claim_event(
+            &session,
+            &log,
+            &FrontierClaimEvent::Attempts { entries: new },
+        ) {
+            Ok(()) => return Ok(count),
+            Err(error) if error.is_stream_head_conflict() => {
+                thread::sleep(frontier_claim_retry_delay(
+                    "record",
+                    retry,
+                    log.generation_id.as_deref(),
+                ));
+            }
+            Err(error) => {
+                return Err(claim_publication_refusal(
+                    error.message,
+                    error.kind,
+                    error.writes_performed,
+                ));
+            }
+        }
+    }
+    Err(reject("Concurrent updates prevented recording attempts"))
 }
 
 pub fn release_frontier_claim(
@@ -773,6 +952,7 @@ fn active_claims(events: &[FrontierClaimEvent], now: u64) -> BTreeMap<String, Ac
     let mut claims = BTreeMap::new();
     for event in events {
         match event {
+            FrontierClaimEvent::Attempts { .. } => {}
             FrontierClaimEvent::Claim {
                 claim_id,
                 frontier_ids,
@@ -811,7 +991,7 @@ fn append_claim_event(
             version: SESSION_SOLVE_STREAM_ID.to_string(),
             content_hash: solve_hash.clone(),
         }],
-        FrontierClaimEvent::Release { .. } => Vec::new(),
+        FrontierClaimEvent::Release { .. } | FrontierClaimEvent::Attempts { .. } => Vec::new(),
     };
     let request = EntityPublicationRequest {
         stream_id: SESSION_FRONTIER_CLAIMS_STREAM_ID.to_string(),
@@ -932,6 +1112,7 @@ struct Item {
 #[derive(Debug, Clone)]
 struct ReviewFacts {
     evidence_types: Vec<String>,
+    requirements: Option<EvidenceRequirements>,
 }
 
 fn group_for_missing(missing: &str) -> &'static str {
@@ -946,19 +1127,16 @@ fn group_for_missing(missing: &str) -> &'static str {
 fn items_of(solve: &SessionSolveArtifact) -> Vec<Item> {
     let mut items = Vec::new();
     for review in &solve.review {
-        let group_id = group_for_missing(&review.missing);
-        let settles_with = match group_id {
-            NEEDS_AUTHORITATIVE_KEY => solve.authoritative_keys.clone(),
-            NEEDS_SECOND_EVIDENCE_TYPE => TIER_B_TYPES
-                .iter()
-                .filter(|kind| !review.evidence_types.iter().any(|seen| seen == **kind))
-                .map(|kind| (*kind).to_string())
-                .collect(),
-            NEEDS_INDEPENDENT_ORIGIN => TIER_B_TYPES
-                .iter()
-                .map(|kind| (*kind).to_string())
-                .collect(),
-            _ => Vec::new(),
+        let settles_with = review
+            .requirements
+            .as_ref()
+            .map(EvidenceRequirements::needed_kinds)
+            .unwrap_or_default();
+        let group_id = match review.missing.as_str() {
+            "required_evidence_type" if review.requirements.is_some() => {
+                "needs_required_evidence_type"
+            }
+            missing => group_for_missing(missing),
         };
         items.push(Item {
             group_id,
@@ -967,6 +1145,7 @@ fn items_of(solve: &SessionSolveArtifact) -> Vec<Item> {
             identity_context: Vec::new(),
             review: Some(ReviewFacts {
                 evidence_types: review.evidence_types.clone(),
+                requirements: review.requirements.clone(),
             }),
             cannot_link_vetoes: Vec::new(),
         });
@@ -1079,6 +1258,9 @@ pub(crate) fn build_frontier(
         )
     });
     Ok(SessionFrontierOutput {
+        guidance: None,
+        rules_hash: solve.inputs.rules_hash.clone(),
+        registry_snapshot: solve.inputs.registry.snapshot_hash.clone(),
         version: SESSION_FRONTIER_VERSION.to_string(),
         solve_hash: solve_hash.to_string(),
         coverage,
@@ -1120,6 +1302,13 @@ fn item_frontier_id(item: &Item) -> String {
     vetoes.sort();
     vetoes.dedup();
     let mut identity_context = item.identity_context.clone();
+    if let Some(r) = item.review.as_ref().and_then(|r| r.requirements.as_ref())
+        && !r.endpoints.iter().all(Vec::is_empty)
+    {
+        identity_context.push(
+            serde_json::to_string(&(&r.endpoints, &r.incumbents)).expect("endpoints serialize"),
+        );
+    }
     identity_context.sort();
     identity_context.dedup();
     let material = serde_json::to_vec(&(
@@ -1207,6 +1396,17 @@ fn discovery_candidates(
         }
     };
     let mut pairs: BTreeMap<_, FrontierCandidate> = BTreeMap::new();
+    let rules = if super::session::retained_policy_matches(&published, solve) {
+        let path = "solve/rules.yaml";
+        published
+            .read_logical_file(path)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| {
+                super::session::rules::parse_rules_text(std::path::Path::new(path), text).ok()
+            })
+    } else {
+        None
+    };
     let mut observed_pairs = BTreeSet::new();
     let graph_records = solve.derived_evidence.iter().filter(|record| {
         record.operator.operator_id == "relationship_candidate" && ids.contains(&record.evidence_id)
@@ -1249,6 +1449,17 @@ fn discovery_candidates(
             .and_then(|score| u32::try_from(score).ok())
             .filter(|score| crate::entity::score::ScoreUnits::from_scaled(*score).is_some());
         let candidate = FrontierCandidate {
+            requests: rules
+                .as_ref()
+                .map(|(rules, _)| {
+                    let requirement = EvidenceRequirements::for_candidate(rules, &endpoints);
+                    let mut scoped = BTreeMap::<&str, Vec<&ObservationView>>::new();
+                    for row in [left, right] {
+                        scoped.entry(row.surface.as_str()).or_default().push(row);
+                    }
+                    super::session_guidance::requests(solve, &requirement, &scoped)
+                })
+                .unwrap_or_default(),
             frontier_id,
             endpoints: endpoints.clone(),
             surfaces,
@@ -1357,8 +1568,27 @@ fn work_items_of(
             let mut surfaces = item.surfaces.clone();
             surfaces.sort();
             surfaces.dedup();
-            let (observations, observations_truncated) =
-                observations_for_surfaces(&surfaces, by_surface);
+            let requirements = item.review.as_ref().and_then(|r| r.requirements.as_ref());
+            let scoped = requirements
+                .filter(|r| !r.endpoints.iter().all(Vec::is_empty))
+                .map(|r| {
+                    let ids: BTreeSet<_> = r.endpoints.iter().flatten().collect();
+                    surfaces
+                        .iter()
+                        .map(|surface| {
+                            let rows = by_surface
+                                .get(surface.as_str())
+                                .into_iter()
+                                .flatten()
+                                .filter(|row| ids.contains(&row.obs_id))
+                                .copied()
+                                .collect();
+                            (surface.as_str(), rows)
+                        })
+                        .collect::<BTreeMap<_, _>>()
+                });
+            let rows = scoped.as_ref().unwrap_or(by_surface);
+            let (observations, observations_truncated) = observations_for_surfaces(&surfaces, rows);
             let mut incumbent_candidates = solve
                 .clusters
                 .iter()
@@ -1373,6 +1603,11 @@ fn work_items_of(
                 .into_iter()
                 .collect::<Vec<_>>();
             incumbent_candidates.sort();
+            if let Some(r) = requirements.filter(|_| scoped.is_some()) {
+                incumbent_candidates = r.incumbents.iter().flatten().cloned().collect();
+                incumbent_candidates.sort();
+                incumbent_candidates.dedup();
+            }
             let existing_partial_evidence = item
                 .review
                 .as_ref()
@@ -1382,6 +1617,9 @@ fn work_items_of(
             needed_evidence_kinds.sort();
             needed_evidence_kinds.dedup();
             FrontierWorkItem {
+                requests: requirements
+                    .map(|r| super::session_guidance::requests(solve, r, rows))
+                    .unwrap_or_default(),
                 frontier_id: item_frontier_id(item),
                 missing: item.group_id.to_string(),
                 surfaces,
@@ -1391,6 +1629,12 @@ fn work_items_of(
                 existing_partial_evidence,
                 cannot_link_vetoes: item.cannot_link_vetoes.clone(),
                 needed_evidence_kinds,
+                requirements: item.review.as_ref().and_then(|r| r.requirements.clone()),
+                hard_stop: if item.review.is_none() {
+                    item.identity_context.first().cloned()
+                } else {
+                    None
+                },
             }
         })
         .collect::<Vec<_>>();
@@ -1447,6 +1691,9 @@ fn key_work_items_of(
                 existing_partial_evidence: Vec::new(),
                 cannot_link_vetoes,
                 needed_evidence_kinds: vec![key.namespace.clone()],
+                requests: Vec::new(),
+                requirements: None,
+                hard_stop: None,
             }
         })
         .collect()
@@ -1562,7 +1809,9 @@ fn history_requests_of(
         let Some(review) = &item.review else {
             continue;
         };
-        if review.evidence_types.iter().any(|kind| kind == "same_slot") {
+        if review.evidence_types.iter().any(|kind| kind == "same_slot")
+            || !item.settles_with.iter().any(|kind| kind == "same_slot")
+        {
             continue;
         }
         let observations = item
@@ -1570,6 +1819,13 @@ fn history_requests_of(
             .iter()
             .flat_map(|surface| by_surface.get(surface.as_str()).into_iter().flatten())
             .copied()
+            .filter(|row| {
+                !row.restricted
+                    && review.requirements.as_ref().is_none_or(|r| {
+                        r.endpoints.iter().all(Vec::is_empty)
+                            || r.endpoints.iter().flatten().any(|id| id == &row.obs_id)
+                    })
+            })
             .collect::<Vec<_>>();
         let Some(scope) = shared_scope(&observations) else {
             continue;
@@ -2047,6 +2303,28 @@ mod tests {
 
     fn review(left: &str, right: &str, types: &[&str], missing: &str) -> SessionSolveReview {
         SessionSolveReview {
+            requirements: if missing == "required_evidence_type" {
+                None
+            } else {
+                Some(EvidenceRequirements {
+                    endpoints: Default::default(),
+                    incumbents: Default::default(),
+                    support: Vec::new(),
+                    eligible_types: ["name_equivalent", "same_slot", "attribute_agreement"]
+                        .map(String::from)
+                        .to_vec(),
+                    credited_types: types.iter().map(|kind| kind.to_string()).collect(),
+                    origin_components: BTreeSet::new(),
+                    alternatives: vec![crate::entity::session::Alternative {
+                        missing_required: vec![],
+                        additional_types: 2usize.saturating_sub(types.len()),
+                        additional_origins: usize::from(missing == "second_lineage"),
+                        possible: true,
+                    }],
+                    trade_name_only: false,
+                    hard_stop: None,
+                })
+            },
             left_surface: left.to_string(),
             right_surface: right.to_string(),
             evidence_types: types.iter().map(|kind| (*kind).to_string()).collect(),
@@ -2077,6 +2355,8 @@ mod tests {
 
     fn observation(id: &str, surface: &str, lineage: &str, cik: Option<&str>) -> ObservationView {
         ObservationView {
+            grain: "organisation".to_string(),
+            restricted: false,
             obs_id: id.to_string(),
             surface: surface.to_string(),
             lineages: BTreeSet::from([lineage.to_string()]),
@@ -2155,7 +2435,7 @@ mod tests {
     }
 
     #[test]
-    fn required_type_gap_names_the_authoritative_namespaces() {
+    fn legacy_review_without_policy_does_not_invent_a_key_request() {
         let artifact = solve(
             vec![review(
                 "a",
@@ -2168,7 +2448,7 @@ mod tests {
         );
         let frontier = build_frontier(&artifact, "h", &[], None, None, None).unwrap();
         assert_eq!(frontier.components[0].group_id, "needs_authoritative_key");
-        assert_eq!(frontier.components[0].settles_with, ["cik"]);
+        assert!(frontier.components[0].settles_with.is_empty());
     }
 
     #[test]
@@ -2392,6 +2672,7 @@ mod tests {
                 worker: "worker-a".to_string(),
                 solve_hash: "solve-current".to_string(),
                 frontier_ids: vec!["frontier:a".to_string()],
+                request_ids: Vec::new(),
                 expires_at_unix_secs: 200,
             },
             FrontierClaimEvent::Claim {
@@ -2399,6 +2680,7 @@ mod tests {
                 worker: "worker-b".to_string(),
                 solve_hash: "solve-current".to_string(),
                 frontier_ids: vec!["frontier:b".to_string()],
+                request_ids: Vec::new(),
                 expires_at_unix_secs: 100,
             },
             FrontierClaimEvent::Claim {
@@ -2406,6 +2688,7 @@ mod tests {
                 worker: "worker-c".to_string(),
                 solve_hash: "solve-current".to_string(),
                 frontier_ids: vec!["frontier:c".to_string()],
+                request_ids: Vec::new(),
                 expires_at_unix_secs: 200,
             },
             FrontierClaimEvent::Release {

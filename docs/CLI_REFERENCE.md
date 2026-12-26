@@ -119,9 +119,10 @@ canon session rules validate <RULES.yaml> [--emit json|summary]
 canon session commit <SESSION> (--next-version <VER>|--bump patch|minor|major) [--expect-base <HASH>] [--emit json|summary]
 canon session status <SESSION> [--rules <RULES.yaml>] [--emit json|summary]
 canon session explain <SESSION> <OBS_ID|SURFACE|cluster:CLUSTER_ID> [--relationship-profile <YAML>] [--emit json|summary]
-canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--emit json|summary]
+canon session frontier <SESSION> [--seed-entity <SURFACE_OR_ID>] [--shard <INDEX/TOTAL>] [--limit <N>] [--include-candidates] [--guidance <FILE>] [--emit json|summary]
 canon session frontier claim <SESSION> --worker <ID> --limit <N> --ttl-secs <SECONDS> [--include-candidates] [--emit json|summary]
 canon session frontier release <SESSION> --claim-id <CLAIM_ID> [--emit json|summary]
+canon session frontier record <SESSION> --guidance <FILE>
 canon session next <SESSION> [--seed-entity <SURFACE_OR_ID>]
 canon session export <SESSION> --format evidence-closure --out <DIR> [--outcome <OUTCOME_REF>] [--emit json|summary]
 canon session derive <SESSION> [--profile <PROFILE.yaml> | --builtin-profile organization-name-review] [--strategy <STRATEGY.yaml>] [--no-registry-candidates] [--emit json|summary] | canon session derive --show-profile organization-name-review

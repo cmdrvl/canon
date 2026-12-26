@@ -150,7 +150,7 @@ pub fn parse_rules(path: &Path) -> Result<(SessionRules, String), Refusal> {
     parse_rules_text(path, &text)
 }
 
-pub(super) fn parse_rules_text(path: &Path, text: &str) -> Result<(SessionRules, String), Refusal> {
+pub(crate) fn parse_rules_text(path: &Path, text: &str) -> Result<(SessionRules, String), Refusal> {
     let value = serde_yaml::from_str::<Value>(text).map_err(|error| {
         rules_refusal(
             path,

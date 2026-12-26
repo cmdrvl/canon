@@ -3097,6 +3097,11 @@ impl AssertionRowError {
     }
 }
 
+pub(crate) fn preview_record(value: &Value, policy: &str) -> Option<EvidenceRecord> {
+    let canonical = canonicalize_assertion_line(&value.to_string(), 1, policy).ok()?;
+    serde_json::from_slice(&canonical.bytes).ok()
+}
+
 fn canonicalize_assertion_line(
     line: &str,
     line_number: usize,

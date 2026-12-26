@@ -160,6 +160,260 @@ fn solve(session: &Path, rules: &Path) -> Value {
 }
 
 #[test]
+fn attempt_history_survives_retry_and_lease_release() {
+    let temp = TempDir::new().unwrap();
+    let (session, rules) = init(&temp, "attempt");
+    let path = path_str(&session);
+    ingest(
+        &session,
+        &write_jsonl(
+            &temp,
+            "rows.jsonl",
+            &[
+                observation("a", "A", "First", json!({})),
+                observation("b", "B", "Second", json!({})),
+            ],
+        ),
+    );
+    assert_evidence(
+        &session,
+        &write_jsonl(
+            &temp,
+            "proof.jsonl",
+            &[evidence("name_equivalent", "a", "b", "A")],
+        ),
+    );
+    solve(&session, &rules);
+    let claim = run_json(
+        &[
+            "session",
+            "frontier",
+            "claim",
+            path,
+            "--worker",
+            "agent",
+            "--limit",
+            "1",
+            "--ttl-secs",
+            "60",
+        ],
+        0,
+    );
+    let mut input = json!({"version":"canon.session.guidance.v1","budget":{"total":5,"unit":"credits","reviews":1,"work":1},
+        "attempts":[{"id":"try-one","request_id":claim["work_items"][0]["requests"][0]["request_id"],
+            "claim_id":claim["claim_id"],"worker":"agent","capability_id":"archive","status":"failed","spent":2,"unit":"credits"}]});
+    let file = temp.path().join("guide.json");
+    let record = |data: &Value, status| {
+        fs::write(&file, data.to_string()).unwrap();
+        run_json(
+            &[
+                "session",
+                "frontier",
+                "record",
+                path,
+                "--guidance",
+                path_str(&file),
+            ],
+            status,
+        )
+    };
+    assert_eq!(record(&input, 0)["recorded"], 1);
+    run_json(
+        &[
+            "session",
+            "frontier",
+            "release",
+            path,
+            "--claim-id",
+            claim["claim_id"].as_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(record(&input, 0)["recorded"], 0);
+    input["attempts"][0]["spent"] = json!(1);
+    record(&input, 2);
+    input["attempts"][0]["id"] = json!("late");
+    record(&input, 2);
+    input["attempts"] = json!([]);
+    fs::write(&file, input.to_string()).unwrap();
+    let plan = run_json(
+        &["session", "frontier", path, "--guidance", path_str(&file)],
+        0,
+    );
+    assert_eq!(plan["guidance"]["remaining"], 3);
+    assert_eq!(plan["guidance"]["attempts"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn guidance_previews_the_solver_and_charges_failed_attempts_once() {
+    let temp = TempDir::new().unwrap();
+    let (session, rules) = init(&temp, "guidance");
+    let path = path_str(&session);
+    ingest(
+        &session,
+        &write_jsonl(
+            &temp,
+            "observations.jsonl",
+            &[
+                observation("a", "A", "First", json!({})),
+                observation("b", "B", "Second", json!({})),
+            ],
+        ),
+    );
+    assert_evidence(
+        &session,
+        &write_jsonl(
+            &temp,
+            "first.jsonl",
+            &[evidence("name_equivalent", "a", "b", "A")],
+        ),
+    );
+    solve(&session, &rules);
+    let original = frontier(&session, &[]);
+    let requests = original["work_items"][0]["requests"].as_array().unwrap();
+    let slot = requests.iter().find(|r| r["kind"] == "same_slot").unwrap();
+    let answer = evidence("same_slot", "a", "b", "C");
+    let attempt = json!({"id":"one","request_id":"prior","capability_id":"old","unit":"credits","spent":2,"status":"failed"});
+    let input = json!({
+        "version":"canon.session.guidance.v1",
+        "budget":{"unit":"credits","total":5,"reviews":1,"work":2},
+        "capabilities":[
+            {"id":"ineligible","authority":"unknown","kind":"same_slot","grain":"organisation","unit":"credits","cost":0},
+            {"id":"eligible","authority":"sourced","kind":"same_slot","grain":"organisation","unit":"credits","cost":3}
+        ],
+        "attempts":[attempt,attempt],
+        "scenarios":[{"request_id":slot["request_id"],"outcome":"agreement","authority":"sourced","as_of":"2025-01-01","independent":true,"facts":[answer]}]
+    });
+    let file = temp.path().join("guide.json");
+    fs::write(&file, input.to_string()).unwrap();
+    let guided = run_json(
+        &[
+            "session",
+            "frontier",
+            path,
+            "--guidance",
+            path_str(&file),
+            "--limit",
+            "1",
+        ],
+        0,
+    );
+    let g = &guided["guidance"];
+    assert_eq!(g["ranked"][0]["request"], *slot, "{g}");
+    assert_eq!(
+        g["ranked"][0]["effects"][0]["changes"][0]["after"]["tier"],
+        "B"
+    );
+    assert_eq!(g["plan"][0]["capability_id"], "eligible");
+    assert_eq!(g["remaining"], 0);
+    assert_eq!(g["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(frontier(&session, &[]), original);
+    assert_evidence(&session, &write_jsonl(&temp, "second.jsonl", &[answer]));
+    assert_eq!(solve(&session, &rules)["summary"]["accepted_tier_b"], 1);
+}
+
+#[test]
+fn policy_alternatives_are_pinned_across_review_surfaces() {
+    let temp = TempDir::new().unwrap();
+    let (session, rules) = init(&temp, "policy");
+    let path = path_str(&session);
+    let restrictive = RULES.replace(
+        "same_slot, attribute_agreement, name_equivalent",
+        "same_slot, name_equivalent",
+    );
+    fs::write(&rules, &restrictive).unwrap();
+    ingest(
+        &session,
+        &write_jsonl(
+            &temp,
+            "pair.jsonl",
+            &[
+                observation("left", "A", "First", json!({})),
+                observation("right", "B", "Second", json!({})),
+            ],
+        ),
+    );
+    let add = |kind: &str, source: &str| {
+        assert_evidence(
+            &session,
+            &write_jsonl(
+                &temp,
+                &format!("{kind}.jsonl"),
+                &[evidence(kind, "left", "right", source)],
+            ),
+        );
+    };
+    add("name_equivalent", "A");
+    let initial = solve(&session, &rules);
+    fs::write(&rules, RULES).unwrap();
+    let view = frontier(&session, &[]);
+    let item = &view["work_items"][0];
+    assert_eq!(
+        item["needed_evidence_kinds"],
+        json!(["same_slot"]),
+        "{item}"
+    );
+    assert_eq!(item["requirements"], initial["review"][0]["requirements"]);
+    assert_eq!(
+        item["requirements"]["alternatives"][0]["additional_types"],
+        1
+    );
+    let explain = run_json(&["session", "explain", path, "left"], 0);
+    assert_eq!(
+        explain["to_move_up"][0]["requirements"],
+        item["requirements"]
+    );
+    assert_eq!(explain["to_move_up"][0]["requests"], item["requests"]);
+    let claim = run_json(
+        &[
+            "session",
+            "frontier",
+            "claim",
+            path,
+            "--worker",
+            "w",
+            "--limit",
+            "1",
+            "--ttl-secs",
+            "60",
+        ],
+        0,
+    );
+    assert_eq!(claim["work_items"][0], *item);
+    let next = run(&["session", "next", path], 0);
+    assert!(
+        String::from_utf8(next.stdout)
+            .unwrap()
+            .contains("settles_with=same_slot")
+    );
+    add("attribute_agreement", "C");
+    run_json(&["session", "frontier", path], 2);
+    fs::write(&rules, &restrictive).unwrap();
+    let unchanged = solve(&session, &rules);
+    assert_eq!(unchanged["summary"]["review"], 1, "{unchanged}");
+    assert_eq!(unchanged["review"][0]["lineage_count"], 2);
+    assert_eq!(
+        unchanged["review"][0]["requirements"]["credited_types"],
+        json!(["name_equivalent"])
+    );
+    let mixed = RULES.replace("  min_distinct_evidence_types: 2", "  any_of:\n    - {min_evidence_types: 3, min_independent_origins: 2}\n    - {min_evidence_types: 2, min_independent_origins: 4}");
+    fs::write(&rules, &mixed).unwrap();
+    let other = solve(&session, &rules);
+    assert_ne!(
+        other["inputs"]["rules_hash"],
+        initial["inputs"]["rules_hash"]
+    );
+    assert_eq!(other["summary"]["review"], 1);
+    let alternatives = &other["review"][0]["requirements"]["alternatives"];
+    assert_eq!(alternatives[0]["additional_types"], 1);
+    assert_eq!(alternatives[0]["additional_origins"], 0);
+    assert_eq!(alternatives[1]["additional_types"], 0);
+    assert_eq!(alternatives[1]["additional_origins"], 1);
+    add("same_slot", "C");
+    assert_eq!(solve(&session, &rules)["summary"]["accepted_tier_b"], 1);
+}
+
+#[test]
 fn discovery_candidates_are_claimable_without_granting_identity() {
     let temp = TempDir::new().unwrap();
     let (session, rules) = init(&temp, "discovery");

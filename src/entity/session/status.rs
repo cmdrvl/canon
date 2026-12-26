@@ -821,6 +821,7 @@ mod tests {
         let artifact = artifact(
             vec![],
             vec![SessionSolveReview {
+                requirements: None,
                 left_surface: "Falcon Buyer".to_string(),
                 right_surface: "Falcon Parent".to_string(),
                 evidence_types: vec!["same_slot".to_string()],

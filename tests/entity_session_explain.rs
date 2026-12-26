@@ -32,8 +32,9 @@ fn run_json(args: &[&str], expected_exit: i32) -> Value {
     assert_eq!(
         output.status.code(),
         Some(expected_exit),
-        "stderr={:?}",
-        output.stderr
+        "stderr={:?} stdout={}",
+        output.stderr,
+        String::from_utf8_lossy(&output.stdout)
     );
     serde_json::from_slice(&output.stdout).expect("JSON stdout")
 }
@@ -201,6 +202,101 @@ fn explain_neighborhood(session: &Path, seed: &str, profile: &Path) -> Value {
         0,
     )["neighborhood"]
         .clone()
+}
+
+#[test]
+fn a_newly_proved_neighbor_unlocks_a_candidate_only_while_the_proof_exists() {
+    let temp = TempDir::new().unwrap();
+    let (session, _, rules) = init(&temp);
+    let profile = temp.path().join("relations.yaml");
+    fs::write(
+        &profile,
+        r#"
+max_posting_size: 10
+max_paths: 20
+discovery:
+  expand_accepted_neighbors: true
+  min_shared_neighbors: 2
+  max_pair_checks: 20
+  max_candidates: 10
+  review_slots: 2
+  overlap: jaccard
+rules:
+  - subject_kind: organisation
+    relation: supplies
+    direction: outgoing
+    when: {context.role: supplier}
+    neighbor: {kind: organisation, observation_id: context.link}
+    time: {kind: instant, field: context.date}
+"#,
+    )
+    .unwrap();
+    let mut rows = Vec::new();
+    for (side, name) in [("a", "Cedar"), ("b", "Northwind")] {
+        for number in 0..2 {
+            let link = format!("{side}-neighbor-{number}");
+            rows.push(observation(&link, side, &format!("Buyer {side} {number}")));
+            let mut row = observation(&format!("{side}-{number}"), side, name);
+            row["context"] = json!({"date":"2025-01-01","role":"supplier","link":link});
+            rows.push(row);
+        }
+    }
+    ingest(&session, &write_jsonl(&temp, "rows.jsonl", &rows));
+    let discover = || {
+        run_json(
+            &[
+                "session",
+                "solve",
+                session.to_str().unwrap(),
+                "--rules",
+                rules.to_str().unwrap(),
+                "--relationship-profile",
+                profile.to_str().unwrap(),
+            ],
+            0,
+        )
+    };
+    assert_eq!(discover()["relationship_discovery"]["eligible_pairs"], 0);
+    for number in 0..2 {
+        let a = format!("a-neighbor-{number}");
+        let b = format!("b-neighbor-{number}");
+        let file = write_jsonl(
+            &temp,
+            &format!("bridge-{number}.jsonl"),
+            &[same_slot(&a, &b), name_equivalent(&a, &b)],
+        );
+        assert_evidence(&session, &file);
+    }
+    let result = discover();
+    assert_eq!(
+        result["relationship_discovery"]["eligible_pairs"], 1,
+        "{result}"
+    );
+    assert_eq!(result["summary"]["accepted_tier_b"], 2);
+    let candidates = run_json(
+        &[
+            "session",
+            "frontier",
+            session.to_str().unwrap(),
+            "--include-candidates",
+        ],
+        0,
+    );
+    let paths = &candidates["discovery"]["candidates"][0]["basis"]["paths"];
+    assert_eq!(
+        paths[0]["binding_proof"]["evidence_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let veto = json!({
+        "type":"distinct","left":"a-neighbor-0","right":"b-neighbor-0",
+        "basis":{"rule":"different registrations","left_value":"X","right_value":"Y","steps":["compare"],"authority":"reviewed"},
+        "source":{"channel":"review","id":"different-registers"},"asserted_by":"human:reviewer"
+    });
+    assert_evidence(&session, &write_jsonl(&temp, "veto.jsonl", &[veto]));
+    assert_eq!(discover()["relationship_discovery"]["eligible_pairs"], 0);
 }
 
 #[test]

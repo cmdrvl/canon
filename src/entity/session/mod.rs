@@ -52,6 +52,9 @@ use std::{
 mod key_conflict;
 pub mod party;
 pub mod place;
+mod requirements;
+pub(crate) use requirements::preview;
+pub use requirements::{Alternative, EvidenceRequirements, Support};
 pub mod rules;
 mod settle;
 mod status;
@@ -168,6 +171,8 @@ impl SessionSolveCluster {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSolveReview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<EvidenceRequirements>,
     pub left_surface: String,
     pub right_surface: String,
     pub evidence_types: Vec<String>,
@@ -356,6 +361,7 @@ struct TargetInfo {
 
 #[derive(Debug, Clone, Default)]
 struct EdgeFacts {
+    support: Vec<Support>,
     left: String,
     right: String,
     evidence_types: BTreeSet<String>,
@@ -421,6 +427,7 @@ pub fn solve(request: SessionSolveRequest) -> Result<SessionSolveOutput, Refusal
         rules,
         rules_hash,
         request.relationship_profile.as_deref(),
+        Vec::new(),
     )?;
     publish_solve(&session, artifact, &request.rules)
 }
@@ -435,6 +442,7 @@ fn compute_solve(
     rules: SessionRules,
     rules_hash: String,
     relationship_profile: Option<&Path>,
+    extra: Vec<EvidenceRecord>,
 ) -> Result<ComputedSolve, Refusal> {
     let manifest = read_manifest(session)?;
     let observations_snapshot =
@@ -454,6 +462,17 @@ fn compute_solve(
     // unit into the firm. It is kept apart and written scoped at commit.
     // Moved out in place: a partition would copy every record into a new list.
     let mut evidence = evidence;
+    if !extra.is_empty() {
+        let mut ids = evidence
+            .iter()
+            .map(|r| r.evidence_id.clone())
+            .collect::<BTreeSet<_>>();
+        evidence.extend(
+            extra
+                .into_iter()
+                .filter(|r| ids.insert(r.evidence_id.clone())),
+        );
+    }
     let scoped_alias_records = evidence
         .extract_if(.., |record| scoped_alias_role(record).is_some())
         .collect::<Vec<_>>();
@@ -844,28 +863,46 @@ fn compute_solve(
         facts.trade_name |= trade_name;
         facts.ordinary_name_equivalent |= !trade_name && evidence_type == "name_equivalent";
         facts.evidence_types.insert(evidence_type.clone());
-        if rules.tier_b_types.contains(&evidence_type) {
-            let mut origin_components = BTreeSet::new();
-            origin_components.extend(left_target.origin_components.iter().cloned());
-            origin_components.extend(right_target.origin_components.iter().cloned());
-            origin_components.extend(record_origin_components(&record));
+        if is_positive_type(&evidence_type) {
+            let mut endpoint_origins = left_target.origin_components.clone();
+            merge_origin_components(
+                &mut endpoint_origins,
+                right_target.origin_components.clone(),
+            );
+            let eligible = rules.tier_b_types.contains(&evidence_type);
+            let applies_to_surface = basis_string(&record, "applies_to") == Some("surface");
             // `basis.applies_to: surface` (derived evidence): the record names one
             // observation per surface, but the finding holds for the surface, so
             // every observation of both nodes counts toward origins.
-            if basis_string(&record, "applies_to") == Some("surface") {
+            if applies_to_surface {
                 for node_key in [&left_node, &right_node] {
                     let Some(node) = nodes.get(node_key) else {
                         continue;
                     };
                     for observation_id in &node.observation_ids {
                         if let Some(observation) = observations_by_id.get(observation_id) {
-                            origin_components.extend(observation.origin_components.iter().cloned());
+                            merge_origin_components(
+                                &mut endpoint_origins,
+                                observation.origin_components.clone(),
+                            );
                         }
                     }
                 }
             }
-            merge_origin_components(&mut facts.tier_b_origins, origin_components);
-            facts.tier_b_evidence_ids.insert(record.evidence_id.clone());
+            let assertion_origins = record_origin_components(&record);
+            if eligible {
+                merge_origin_components(&mut facts.tier_b_origins, endpoint_origins.clone());
+                merge_origin_components(&mut facts.tier_b_origins, assertion_origins.clone());
+                facts.tier_b_evidence_ids.insert(record.evidence_id.clone());
+            }
+            facts.support.push(Support {
+                evidence_id: record.evidence_id.clone(),
+                kind: evidence_type.clone(),
+                eligible,
+                assertion_origins,
+                endpoint_origins,
+                applies_to_surface,
+            });
         }
         facts.evidence_ids.insert(record.evidence_id.clone());
         facts.obs_ids.insert(left_target_id.to_string());
@@ -1111,6 +1148,7 @@ fn compute_solve(
     }
     let mut component_by_node = BTreeMap::new();
     let mut discovery_components = Vec::new();
+    let mut neighbor_bindings = BTreeMap::new();
     let extra_standalone = rules.mint_when_min_lineages.is_some()
         || !rules.allow_multi_valued_authoritative_keys.is_empty();
     let excluded = regex::RegexSet::new(&rules.exclude_surface_patterns).map_err(|error| {
@@ -1462,6 +1500,24 @@ fn compute_solve(
             summary.standalone += 1;
         }
         if !discovery_edges.is_empty() || relationship_profile.is_some() {
+            if relationship_profile.is_some()
+                && outcome == "accepted"
+                && matches!(tier.as_deref(), Some("A" | "B"))
+                && !accepting_evidence_ids.is_empty()
+            {
+                let observation_ids = member_nodes
+                    .iter()
+                    .flat_map(|n| n.observation_ids.iter().cloned())
+                    .collect::<Vec<_>>();
+                let proof = super::session_relationships::GroundedBinding {
+                    cluster: cluster_id.clone(),
+                    evidence_ids: accepting_evidence_ids.clone(),
+                    observation_ids,
+                };
+                for id in &proof.observation_ids {
+                    neighbor_bindings.insert(id.clone(), proof.clone());
+                }
+            }
             let index = discovery_components.len();
             for key in member_keys {
                 component_by_node.insert(key, index);
@@ -1528,29 +1584,18 @@ fn compute_solve(
             .filter(|kind| is_positive_type(kind))
             .cloned()
             .collect::<Vec<_>>();
-        let eligible_count = evidence_types
-            .iter()
-            .filter(|kind| rules.tier_b_types.contains(kind))
-            .count();
-        let alternatives_with_required_types = || {
-            rules.tier_b_alternatives.iter().filter(|alternative| {
-                alternative
-                    .required_evidence_types
-                    .iter()
-                    .all(|kind| evidence_types.contains(kind))
-            })
-        };
-        let missing = if facts.ambiguous_suffix_match {
-            "unambiguous_incumbent_after_strip_legal_suffix"
-        } else if alternatives_with_required_types().next().is_none() {
-            "required_evidence_type"
-        } else if !alternatives_with_required_types()
-            .any(|alternative| eligible_count >= alternative.min_evidence_types)
-        {
-            "second_evidence_type"
-        } else {
-            "second_lineage"
-        };
+        let mut requirements = EvidenceRequirements::for_edge(facts, &rules);
+        requirements.support = facts.support.clone();
+        requirements.origin_components = facts.tier_b_origins.clone();
+        for (side, key) in [&facts.left, &facts.right].into_iter().enumerate() {
+            if let Some(node) = nodes.get(key) {
+                requirements.endpoints[side] = node.observation_ids.iter().cloned().collect();
+                requirements.incumbents[side] = node.incumbent_canonical_id.clone();
+            }
+        }
+        requirements
+            .support
+            .sort_by(|a, b| a.evidence_id.cmp(&b.evidence_id));
         if pending_match.is_some() {
             review_known += 1;
         } else {
@@ -1579,7 +1624,8 @@ fn compute_solve(
                 .unwrap_or_default(),
             evidence_types,
             lineage_count: facts.tier_b_origins.len(),
-            missing: missing.to_string(),
+            missing: requirements.missing().to_string(),
+            requirements: Some(requirements),
             known_pending: pending_match.is_some(),
             escrow_id,
         });
@@ -1804,6 +1850,7 @@ fn compute_solve(
                 &manifest,
                 &artifact,
                 &relationship_evidence,
+                neighbor_bindings,
             )?;
             let (records, diagnostics) = index.discover(
                 |observation_id| {
@@ -1833,6 +1880,19 @@ fn compute_solve(
 
 fn solve_policy_fingerprint() -> String {
     hash_bytes(b"canon.entity.session.solve.v1:eligible-tier-b-origins:component-relations")
+}
+
+pub(crate) fn retained_policy_matches(
+    snapshot: &EntityPublicationSnapshot,
+    artifact: &SessionSolveArtifact,
+) -> bool {
+    let path = "solve/rules.yaml";
+    snapshot.manifest.request_fingerprint == solve_policy_fingerprint()
+        && snapshot
+            .read_logical_file(path)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| rules::parse_rules_text(Path::new(path), text).ok())
+            .is_some_and(|(_, hash)| hash == artifact.inputs.rules_hash)
 }
 
 fn publish_solve(
@@ -2068,7 +2128,7 @@ pub fn commit(
         if rules_hash != artifact.inputs.rules_hash {
             return Err(legacy_acceptance_refusal());
         }
-        let checked = compute_solve(&session, rules, rules_hash, None)?.artifact;
+        let checked = compute_solve(&session, rules, rules_hash, None, Vec::new())?.artifact;
         let checked_clusters = checked
             .clusters
             .iter()
@@ -5611,28 +5671,7 @@ fn tier_for(facts: &EdgeFacts, rules: &SessionRules) -> Option<EdgeTier> {
     {
         Some(EdgeTier::A)
     } else {
-        let evidence_types = facts
-            .evidence_types
-            .iter()
-            .filter(|kind| rules.tier_b_types.contains(kind))
-            .collect::<BTreeSet<_>>();
-        let independent_origins = facts.tier_b_origins.len();
-        let trade_name_alone = facts.trade_name
-            && !facts.ordinary_name_equivalent
-            && evidence_types.len() == 1
-            && evidence_types
-                .iter()
-                .any(|kind| kind.as_str() == "name_equivalent");
-        let tier_b = !trade_name_alone
-            && rules.tier_b_alternatives.iter().any(|alternative| {
-                alternative
-                    .required_evidence_types
-                    .iter()
-                    .all(|kind| evidence_types.contains(kind))
-                    && evidence_types.len() >= alternative.min_evidence_types
-                    && independent_origins >= alternative.min_independent_origins
-            });
-        if tier_b {
+        if EvidenceRequirements::for_edge(facts, rules).qualifies() {
             Some(EdgeTier::B)
         } else {
             Some(EdgeTier::C)
@@ -5858,6 +5897,24 @@ mod tests {
             authoritative_same_key: types.contains(&"same_key"),
             ..EdgeFacts::default()
         }
+    }
+
+    #[test]
+    fn required_kinds_and_trade_names_use_the_same_predicates_as_tiering() {
+        let mut rules = rules();
+        let mut edge = facts(&["name_equivalent"], &["a"]);
+        let branch = &mut rules.tier_b_alternatives[0];
+        branch.min_evidence_types = 1;
+        branch.min_independent_origins = 1;
+        branch.required_evidence_types = vec!["same_slot".into()];
+        let gap = super::EvidenceRequirements::for_edge(&edge, &rules);
+        assert_eq!(gap.needed_kinds(), ["same_slot"]);
+        assert_eq!(tier_for(&edge, &rules), Some(EdgeTier::C));
+        rules.tier_b_alternatives[0].required_evidence_types.clear();
+        edge.trade_name = true;
+        assert_eq!(tier_for(&edge, &rules), Some(EdgeTier::C));
+        edge.ordinary_name_equivalent = true;
+        assert_eq!(tier_for(&edge, &rules), Some(EdgeTier::B));
     }
 
     #[test]

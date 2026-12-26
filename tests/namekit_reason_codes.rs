@@ -6,6 +6,29 @@ use serde_json::Value;
 use std::{collections::BTreeSet, fs};
 
 #[test]
+fn reason_code_parsers_share_exact_spellings_and_errors() {
+    for &code in ReasonCode::ALL {
+        let value = code.as_str();
+        assert_eq!(value.parse::<ReasonCode>().unwrap(), code);
+        assert_eq!(ReasonCode::try_from(value).unwrap(), code);
+        let json = serde_json::to_string(&code).unwrap();
+        assert_eq!(serde_json::from_str::<ReasonCode>(&json).unwrap(), code);
+    }
+    for value in ["", "NO_LOSS", "no_loss ", "unknown"] {
+        let error = format!("unknown namekit reason code: {value}");
+        assert_eq!(value.parse::<ReasonCode>().unwrap_err(), error);
+        assert_eq!(ReasonCode::try_from(value).unwrap_err(), error);
+        let json = serde_json::to_string(value).unwrap();
+        assert!(
+            serde_json::from_str::<ReasonCode>(&json)
+                .unwrap_err()
+                .to_string()
+                .starts_with(&error)
+        );
+    }
+}
+
+#[test]
 fn namekit_reason_codes_are_stable_strings_and_cover_lossy_operations() {
     let expected = [
         "no_loss",

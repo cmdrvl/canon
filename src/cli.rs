@@ -2149,6 +2149,10 @@ pub struct EntitySessionFrontierCli {
     #[arg(long)]
     pub include_candidates: bool,
 
+    /// Rank and plan external evidence requests using a local JSON inventory and budget.
+    #[arg(long)]
+    pub guidance: Option<PathBuf>,
+
     /// Output mode
     #[arg(long, value_enum, default_value = "json")]
     pub emit: EntityEmitMode,
@@ -2156,6 +2160,14 @@ pub struct EntitySessionFrontierCli {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum EntitySessionFrontierSubcommand {
+    /// Record external acquisition attempts against an existing claim.
+    Record {
+        /// Session work directory
+        session: PathBuf,
+        /// Guidance JSON containing the attempts and their claim IDs
+        #[arg(long)]
+        guidance: PathBuf,
+    },
     /// Claim a disjoint batch of unclaimed frontier items for a worker
     Claim(EntitySessionFrontierClaimCli),
     /// Release an active frontier lease

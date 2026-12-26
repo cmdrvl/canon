@@ -599,8 +599,8 @@ It lists:
   and key values inside a contradiction.
 - `components`: review items grouped by what is missing. `needs_independent_origin`
   (a second origin; two observations whose origins overlap count as one),
-  `needs_second_evidence_type`, `needs_authoritative_key` (a required type is
-  absent; `settles_with` names the authoritative namespaces) and `needs_human`
+  `needs_second_evidence_type`, `needs_required_evidence_type` (the active rule
+  requires a particular evidence kind) and `needs_human`
   (contradictions and oversized clusters). Each group reports `items`,
   `surfaces`, `observation_count` and `settles_with`, the evidence types that
   would move its items up. `settles_with` is conditional on that evidence
@@ -633,6 +633,61 @@ entry carries the surfaces, a bounded set of observations, incumbent candidates,
 existing evidence, cannot-link vetoes and `needed_evidence_kinds`. A lease
 follows the item's content: once new evidence and a solve change an item, it has
 a new id that another worker can claim.
+
+### Ask for evidence under a budget
+
+Read `work_items[].requirements` to see which kinds and origins counted. Each
+alternative is a complete route through the policy. For example, a third
+eligible kind might satisfy one branch while a third independent origin
+satisfies another. The component can still have a veto. Compare the same
+requirements under `explain.to_move_up` and in a claim.
+
+For an optional plan, save a local file such as `guide.json`.
+
+```json
+{
+  "version": "canon.session.guidance.v1",
+  "budget": {"unit": "credits", "total": 5, "reviews": 2, "work": 4},
+  "capabilities": [
+    {"id": "archive", "kind": "same_slot", "grain": "organisation",
+     "authority": "sourced", "unit": "credits", "cost": 3}
+  ]
+}
+```
+
+```bash
+canon session frontier work/bdc-session --guidance guide.json --limit 5
+```
+
+The driver supplies available facts and keeps its credentials. A capability
+can also specify `scope`, `from`, `through`, `restrictions` and an `unavailable`
+reason. Unknown costs prevent planning. Include actual charges in `attempts`
+with a unique `id`, `request_id`, `capability_id`, `unit`, `spent` and `status`
+(`failed`, `unavailable` or `returned` with `evidence_ids`). Use the original
+total when replaying attempts. To persist attempts, include the `worker` and
+`claim_id` from the active claim and run
+`canon session frontier record work/bdc-session --guidance guide.json`.
+The next guided frontier reads the history automatically. Replaying the same
+attempt ID and payload adds no charge. A changed payload under that ID fails.
+Record the attempt before releasing its claim.
+
+To preview an answer, add a `scenarios` array with the `request_id`, an `outcome`
+label, `authority` set to `sourced`, an ISO date in `as_of`, an `independent`
+boolean and ordinary pair assertions in `facts`. Use `unanswered` with no facts
+for a missing answer. The work limit bounds the number of previews. Supply
+actual evidence through `assert` or `ingest`, then solve again. Omit `--guidance`
+for the ordinary queue.
+
+To compare answers, provide two named scenarios for the same request.
+The plan reports whether their projected decisions differ. To test two
+complementary facts, include the second request ID in `with_requests` and
+both assertions in `facts`. The plan charges both actions and counts shared
+review work once.
+
+For relationship discovery, set `discovery.expand_accepted_neighbors: true`
+and point `neighbor.observation_id` to the observed endpoint. A fresh solve
+can use accepted neighbors with recorded supporting evidence. The path includes
+the binding proof. A later veto can remove the path on re-solve.
 
 ## The evidence behind an outcome
 

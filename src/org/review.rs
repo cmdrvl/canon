@@ -2175,6 +2175,7 @@ mod tests {
     #[test]
     fn session_review_signature_uses_sorted_types_and_lineage_bands() {
         let one = SessionSolveReview {
+            requirements: None,
             left_surface: "left".to_string(),
             right_surface: "right".to_string(),
             evidence_types: vec!["name_equivalent".to_string(), "same_slot".to_string()],

@@ -56,6 +56,8 @@ struct Profile {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DiscoverySettings {
+    #[serde(default)]
+    expand_accepted_neighbors: bool,
     max_pair_checks: usize,
     max_candidates: usize,
     review_slots: usize,
@@ -72,6 +74,8 @@ enum Overlap {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelationshipDiscovery {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub neighbor_bindings: BTreeMap<String, GroundedBinding>,
     pub profile_hash: String,
     #[serde(default)]
     pub registry_definition_hashes: BTreeMap<String, String>,
@@ -81,6 +85,13 @@ pub struct RelationshipDiscovery {
     pub suppressed_postings: usize,
     pub eligible_pairs: usize,
     pub emitted_pairs: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroundedBinding {
+    pub cluster: String,
+    pub evidence_ids: Vec<String>,
+    pub observation_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +175,8 @@ pub(crate) struct CanonicalEndpoint {
 
 #[derive(Debug, Clone, Serialize)]
 struct BoundEndpoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof: Option<GroundedBinding>,
     kind: String,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +194,7 @@ struct BoundEndpoint {
 impl BoundEndpoint {
     fn unseen(kind: &str, status: &'static str) -> Self {
         Self {
+            proof: None,
             kind: kind.into(),
             status,
             canonical: None,
@@ -264,6 +278,7 @@ impl RelationshipNeighborhood {
 /// Shared by inspection and later candidate retrieval. Oversized postings
 /// retain a count and never expand to candidate pairs.
 pub(crate) struct RelationshipIndex {
+    neighbor_bindings: BTreeMap<String, GroundedBinding>,
     pub(crate) paths: Vec<RelationshipWitness>,
     by_observation: BTreeMap<String, Vec<usize>>,
     by_subject: BTreeMap<CanonicalEndpoint, Vec<usize>>,
@@ -475,6 +490,7 @@ impl RelationshipIndex {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let statistics = RelationshipDiscovery {
+            neighbor_bindings: self.neighbor_bindings.clone(),
             profile_hash: self.profile_hash.clone(),
             registry_definition_hashes: self.registry_definition_hashes.clone(),
             review_slots: settings.review_slots,
@@ -526,6 +542,9 @@ impl RelationshipIndex {
                 });
                 if let Some(role) = &entry.key.role {
                     path["role"] = json!(role);
+                }
+                if let Some(proof) = &entry.left.neighbor.proof {
+                    path["binding_proof"] = json!(proof);
                 }
                 path
             })
@@ -583,6 +602,7 @@ impl RelationshipIndex {
 impl RelationshipIndex {
     fn new(profile: &Profile, solve: &SessionSolveArtifact) -> Self {
         Self {
+            neighbor_bindings: BTreeMap::new(),
             paths: Vec::new(),
             by_observation: BTreeMap::new(),
             by_subject: BTreeMap::new(),
@@ -1234,7 +1254,15 @@ pub(crate) fn inspect_relationships(
     evidence: &[EvidenceRecord],
     seed: &BTreeSet<String>,
 ) -> Result<RelationshipNeighborhood, Refusal> {
-    Ok(load_relationship_index(profile_path, snapshot, manifest, solve, evidence)?.inspect(seed))
+    let bindings = solve
+        .relationship_discovery
+        .as_ref()
+        .map(|d| d.neighbor_bindings.clone())
+        .unwrap_or_default();
+    Ok(
+        load_relationship_index(profile_path, snapshot, manifest, solve, evidence, bindings)?
+            .inspect(seed),
+    )
 }
 
 pub(crate) fn load_relationship_index(
@@ -1243,6 +1271,7 @@ pub(crate) fn load_relationship_index(
     manifest: &SessionManifest,
     solve: &SessionSolveArtifact,
     evidence: &[EvidenceRecord],
+    bindings: BTreeMap<String, GroundedBinding>,
 ) -> Result<RelationshipIndex, Refusal> {
     let bytes = fs::read(profile_path)
         .map_err(|error| refusal(format!("Unable to read relationship profile: {error}")))?;
@@ -1267,6 +1296,12 @@ pub(crate) fn load_relationship_index(
         ));
     }
     let mut index = RelationshipIndex::new(&profile, solve);
+    if profile
+        .discovery
+        .is_some_and(|d| d.expand_accepted_neighbors)
+    {
+        index.neighbor_bindings = bindings;
+    }
     index.profile_hash = hash_bytes(&bytes);
     index.registry_definition_hashes = registries
         .iter()
@@ -1367,6 +1402,22 @@ pub(crate) fn load_relationship_index(
                 neighbor.canonical = None;
             }
             if neighbor.status != "restricted" {
+                if neighbor.status == "unbound"
+                    && let Some(link) = observation_id.as_ref()
+                    && let Some(proof) = index.neighbor_bindings.get(link)
+                    && !proof.observation_ids.contains(id)
+                    && let Some(registry) = registries.get(&rule.neighbor.kind)
+                {
+                    neighbor.status = "accepted_cluster";
+                    neighbor.proof = Some(proof.clone());
+                    neighbor.canonical = Some(CanonicalEndpoint {
+                        kind: rule.neighbor.kind.clone(),
+                        registry_id: registry.metadata.id.clone(),
+                        registry_version: registry.metadata.version.clone(),
+                        snapshot_hash: registry.metadata.snapshot_hash.clone(),
+                        canonical_id: format!("session:{}", proof.cluster),
+                    });
+                }
                 neighbor.observation_id = observation_id;
                 if let Some(display) = rule
                     .neighbor

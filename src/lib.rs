@@ -967,6 +967,15 @@ fn run_session_command(session: &crate::cli::EntitySessionCommand) -> Result<u8,
         EntitySessionSubcommand::Status(status) => run_entity_session_status_command(status),
         EntitySessionSubcommand::Explain(explain) => run_entity_session_explain_command(explain),
         EntitySessionSubcommand::Frontier(frontier) => match &frontier.command {
+            Some(EntitySessionFrontierSubcommand::Record { session, guidance }) => {
+                match entity::session_frontier::record_attempts(session, guidance) {
+                    Ok(count) => {
+                        emit_entity_output(&serde_json::json!({"version":"canon.entity.session.frontier.attempts.v1","recorded":count}).to_string(), false);
+                        Ok(0)
+                    }
+                    Err(refusal) => emit_entity_refusal(refusal.to_canon_output(), true, false),
+                }
+            }
             Some(EntitySessionFrontierSubcommand::Claim(claim)) => {
                 run_entity_session_frontier_claim_command(claim)
             }
@@ -974,6 +983,33 @@ fn run_session_command(session: &crate::cli::EntitySessionCommand) -> Result<u8,
                 run_entity_session_frontier_release_command(release)
             }
             None => match frontier.session.as_deref() {
+                Some(session) if frontier.guidance.is_some() => {
+                    let summary = matches!(frontier.emit, EntityEmitMode::Summary);
+                    let result = entity::session_frontier::guided_frontier(
+                        entity::session_frontier::SessionFrontierRequest {
+                            session: session.to_path_buf(),
+                            seed_entity: frontier.seed_entity.clone(),
+                            include_candidates: frontier.include_candidates,
+                        },
+                        frontier.shard,
+                        frontier.limit,
+                        frontier.guidance.as_deref().expect("guidance selected"),
+                    );
+                    match result {
+                        Ok(output) => {
+                            let rendered = if summary {
+                                output.render_summary()
+                            } else {
+                                serde_json::to_string(&output)?
+                            };
+                            emit_entity_output(&rendered, summary);
+                            Ok(0)
+                        }
+                        Err(refusal) => {
+                            emit_entity_refusal(refusal.to_canon_output(), true, summary)
+                        }
+                    }
+                }
                 Some(session) => run_entity_session_frontier_command(
                     session,
                     frontier.seed_entity.clone(),

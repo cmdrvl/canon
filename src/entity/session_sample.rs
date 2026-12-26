@@ -725,6 +725,7 @@ mod tests {
                 conflict_reasons: Vec::new(),
             }],
             review: vec![SessionSolveReview {
+                requirements: None,
                 left_surface: "Alpha".to_string(),
                 right_surface: "Delta".to_string(),
                 evidence_types: vec!["name_equivalent".to_string()],
@@ -799,6 +800,7 @@ mod tests {
         let mut artifact = artifact();
         artifact.review.extend([
             SessionSolveReview {
+                requirements: None,
                 left_surface: "Beta".to_string(),
                 right_surface: "Epsilon".to_string(),
                 evidence_types: vec!["same_slot".to_string()],
@@ -808,6 +810,7 @@ mod tests {
                 escrow_id: None,
             },
             SessionSolveReview {
+                requirements: None,
                 left_surface: "Alpha".to_string(),
                 right_surface: "Zeta".to_string(),
                 evidence_types: vec!["name_equivalent".to_string()],
@@ -817,6 +820,7 @@ mod tests {
                 escrow_id: None,
             },
             SessionSolveReview {
+                requirements: None,
                 left_surface: "Unrelated".to_string(),
                 right_surface: "Far Away".to_string(),
                 evidence_types: vec!["name_equivalent".to_string()],
