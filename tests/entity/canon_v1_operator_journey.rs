@@ -389,6 +389,44 @@ fn run_operator_journey(label: &str) -> JourneyRun {
         "a claim with --limit 1 holds exactly one frontier item"
     );
 
+    let guidance = fixture.root.join("guidance.json");
+    let request = &session_claim.value["work_items"][0]["requests"][0];
+    assert!(
+        request["request_id"].is_string(),
+        "claimed request: {request}"
+    );
+    fs::write(
+        &guidance,
+        json!({
+            "version": "canon.session.guidance.v1",
+            "attempts": [{
+                "id":"journey-attempt", "request_id":request["request_id"],
+                "worker":"journey-worker", "claim_id":claim_id,
+                "capability_id":"local-file", "unit":"credits", "spent":1, "status":"unavailable"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let recorded = canon_json(
+        &[
+            "entity",
+            "session",
+            "frontier",
+            "record",
+            path_str(&session_work),
+            "--guidance",
+            path_str(&guidance),
+        ],
+        0,
+    );
+    command_log.push(recorded.record);
+    assert_eq!(
+        recorded.value["version"],
+        "canon.entity.session.frontier.attempts.v1"
+    );
+    assert_eq!(recorded.value["recorded"], 1);
+
     let session_release = canon_json(
         &[
             "entity",
@@ -1897,6 +1935,9 @@ fn classify_entity_leaf(args: &[&str]) -> Option<String> {
         ["entity", "session", "export", ..] => Some("entity session export".to_string()),
         ["entity", "session", "frontier", "claim", ..] => {
             Some("entity session frontier claim".to_string())
+        }
+        ["entity", "session", "frontier", "record", ..] => {
+            Some("entity session frontier record".to_string())
         }
         ["entity", "session", "frontier", "release", ..] => {
             Some("entity session frontier release".to_string())

@@ -937,6 +937,14 @@
       "action": "preserve"
     },
     {
+      "id": "canon session frontier record",
+      "family": "entity",
+      "clap_path": "session frontier record",
+      "operator_name": "session frontier record",
+      "primary_contracts": ["canon.entity.session.frontier.attempts.v1"],
+      "action": "preserve"
+    },
+    {
       "id": "canon session frontier release",
       "family": "entity",
       "clap_path": "session frontier release",
@@ -1488,6 +1496,8 @@
     { "id": "canon.entity.session.status.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.explain.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.frontier.v1", "family": "entity", "action": "preserve" },
+    { "id": "canon.entity.session.frontier.attempts.v1", "family": "entity", "action": "preserve" },
+    { "id": "canon.session.guidance.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.frontier.claim.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.frontier.claim-retry.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.frontier.claims.v1", "family": "entity", "action": "preserve" },
