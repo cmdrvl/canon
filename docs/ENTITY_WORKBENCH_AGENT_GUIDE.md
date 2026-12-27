@@ -1539,7 +1539,10 @@ claim or the row is rejected at assert (`invalid_basis`).
 A veto matters when something would merge the pair: the cluster is a
 `contradiction` with reason `distinct` and the veto kinds in `conflict_reasons`,
 nothing in it is committed, and commit writes the pair to
-`_escrow/cannot_link.jsonl` with the veto kind as the reason.
+`_escrow/cannot_link.jsonl` with the veto kind as the reason. When both sides
+already resolve to the same incumbent, the contradiction stays in the solve.
+Use a reviewed registry correction to separate the spellings before recording
+an exclusion. A registry ID used only as an anchor supplies no new alias.
 
 **Hierarchy, never identity.** `part_of`, `located_on` and `contains_unit`
 (`related` evidence with `basis.relation` and `basis.subject`) are the only

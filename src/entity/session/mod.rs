@@ -2520,6 +2520,12 @@ fn build_registry_memory_write(
         .filter_map(|value| Some((value.get("obs_id")?.as_str()?, value)))
         .collect();
     let ambiguous = ambiguous_values(artifact, entity_kind);
+    let owners = if evidence.iter().any(is_memory_evidence) {
+        crate::registry::constraints::incumbent_owners(registry_path)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut contested = BTreeSet::new();
     let reviewed_keys = evidence
         .iter()
         .any(|record| {
@@ -2577,6 +2583,24 @@ fn build_registry_memory_write(
         };
         let left_key = memory_key(left_id);
         let right_key = memory_key(right_id);
+        let owner = |key: &str| {
+            let ids = crate::registry::constraints::owners_for_key(&owners, key)?;
+            ids.first().filter(|_| ids.len() == 1)
+        };
+        let surfaces = target_surfaces();
+        let same_surface_owner = if let [left, right] = surfaces.as_slice() {
+            let left = owner(&format!("surface:{left}"));
+            left.is_some() && left == owner(&format!("surface:{right}"))
+        } else {
+            false
+        };
+        let left_owner = owner(&left_key);
+        if same_surface_owner || left_owner.is_some() && left_owner == owner(&right_key) {
+            // The solve still records the contradiction. Only a reviewed
+            // registry correction can separate two incumbent spellings.
+            contested.insert(record.evidence_id.as_str());
+            continue;
+        }
         if left_key == right_key {
             continue;
         }
@@ -2616,7 +2640,7 @@ fn build_registry_memory_write(
         if let std::collections::btree_map::Entry::Vacant(slot) =
             cannot_link.entry((left_key.clone(), right_key.clone()))
         {
-            let observations = target_surfaces()
+            let observations = surfaces
                 .iter()
                 .flat_map(|surface| observation_values.get(surface).into_iter().flatten())
                 .cloned()
@@ -2657,7 +2681,7 @@ fn build_registry_memory_write(
                 manifest: closure.manifest,
             });
         }
-        settled_surfaces.push(target_surfaces());
+        settled_surfaces.push(surfaces);
     }
 
     let contradicted_surfaces = artifact
@@ -2711,6 +2735,13 @@ fn build_registry_memory_write(
             continue;
         }
         if contradiction.reason == "registry_cannot_link" || contradiction.reason == "distinct" {
+            if contradiction
+                .evidence_ids
+                .iter()
+                .any(|id| contested.contains(id.as_str()))
+            {
+                continue;
+            }
             settled_surfaces.push(contradiction.surfaces.clone());
             continue;
         }
@@ -2738,7 +2769,9 @@ fn build_registry_memory_write(
     }
 
     for cluster in &artifact.clusters {
-        if cluster.is_accepted() || cluster.outcome == "resolved_existing" {
+        if cluster.observation_count > 0
+            && (cluster.is_accepted() || cluster.outcome == "resolved_existing")
+        {
             settled_surfaces.push(cluster.surfaces.clone());
         }
     }
@@ -3041,12 +3074,22 @@ fn build_commit_plan(
             continue;
         }
         let tier = cluster.tier.clone().unwrap_or_default();
+        // Registry anchors participate in solve even without observations.
+        // Their identifiers and inherited keys are already in the registry.
+        if cluster.observation_count == 0 && cluster.incumbent_canonical_id.is_some() {
+            continue;
+        }
         let mut surfaces = cluster.surfaces.clone();
         surfaces.sort();
         let mut aliases = Vec::new();
         let mut seen_inputs = BTreeSet::new();
         for surface in surfaces {
             if surface.starts_with("registry:") || is_ambiguous(None, &surface) {
+                continue;
+            }
+            if cluster.incumbent_canonical_id.is_some()
+                && !context.observation_values.contains_key(&surface)
+            {
                 continue;
             }
             if artifact.shared_names.iter().any(|shared| {

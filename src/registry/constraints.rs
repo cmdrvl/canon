@@ -317,14 +317,40 @@ pub(crate) fn inspect(
     if policy.is_none() && !veto_path.exists() && !proposed.contains_key(&veto_path) {
         return Ok(vec![]);
     }
+    let mut findings = Vec::new();
+    let owners = mapping_owners(root, proposed, policy.as_ref(), &mut findings)?;
+    if veto_path.exists() || proposed.contains_key(&veto_path) {
+        inspect_vetoes(&veto_path, proposed, &owners, &mut findings)?;
+    }
+    Ok(findings)
+}
+
+type Owners = BTreeMap<String, BTreeSet<String>>;
+
+pub(crate) fn owners_for_key<'a>(owners: &'a Owners, key: &str) -> Option<&'a BTreeSet<String>> {
+    if let Some(input) = key.strip_prefix("registry:alias:") {
+        return owners.get(&format!("surface:{input}"));
+    }
+    owners.get(key.strip_prefix("registry:key:").unwrap_or(key))
+}
+
+pub(crate) fn incumbent_owners(root: &Path) -> Result<Owners, Refusal> {
+    mapping_owners(root, &BTreeMap::new(), None, &mut Vec::new())
+}
+
+fn mapping_owners(
+    root: &Path,
+    proposed: &BTreeMap<PathBuf, Vec<u8>>,
+    policy: Option<&Policy>,
+    findings: &mut Vec<Value>,
+) -> Result<Owners, Refusal> {
     let mut paths = fs::read_dir(root)
         .map_err(|e| super::add_entry::io_refusal(root, e))?
         .map(|e| e.map(|item| item.path()))
         .collect::<Result<BTreeSet<_>, _>>()
         .map_err(|e| super::add_entry::io_refusal(root, e))?;
     paths.extend(proposed.keys().cloned());
-    let mut findings = Vec::new();
-    let mut owners = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut owners = Owners::new();
     let mut redirects = BTreeMap::<String, BTreeSet<String>>::new();
     let mut values = BTreeMap::<String, Groups>::new();
     for path in paths {
@@ -361,7 +387,7 @@ pub(crate) fn inspect(
             for key in keys {
                 owners.entry(key).or_default().insert(id.to_string());
             }
-            let Some(policy) = &policy else { continue };
+            let Some(policy) = policy else { continue };
             if let Err(reason) =
                 policy.project(row, &location, values.entry(id.into()).or_default())
             {
@@ -376,47 +402,68 @@ pub(crate) fn inspect(
             }
         }
     }
-    if veto_path.exists() || proposed.contains_key(&veto_path) {
-        for (alias, targets) in &redirects {
-            let mut cursor = alias;
-            let mut seen = BTreeSet::new();
-            while let Some(next) = redirects.get(cursor) {
-                if !seen.insert(cursor) || next.len() != 1 {
-                    findings.push(json!({"code":"ambiguous_identity_redirect","alias":alias}));
-                    break;
-                }
-                cursor = next.first().expect("one target");
+    for (alias, targets) in &redirects {
+        let mut cursor = alias;
+        let mut seen = BTreeSet::new();
+        while let Some(next) = redirects.get(cursor) {
+            if !seen.insert(cursor) || next.len() != 1 {
+                findings.push(json!({"code":"ambiguous_identity_redirect","alias":alias}));
+                break;
             }
-            if cursor != alias && targets.len() == 1 {
-                for key in [alias.clone(), format!("registry:{alias}")] {
-                    owners.insert(key, BTreeSet::from([cursor.to_owned()]));
-                }
-            }
+            cursor = next.first().expect("one target");
         }
-        let bytes = read(&veto_path, proposed)?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|e| Refusal::bad_registry(&veto_path.display().to_string(), &e.to_string()))?;
-        for (index, line) in text
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| !line.trim().is_empty())
-        {
-            let fact: Value = serde_json::from_str(line).map_err(|e| {
-                Refusal::bad_registry(&veto_path.display().to_string(), &e.to_string())
-            })?;
-            let binding = |side: &str| fact[side].as_str().and_then(|key| owners.get(key));
-            if let (Some(left), Some(right)) = (binding("left_key"), binding("right_key")) {
-                if left.len() != 1 || right.len() != 1 {
-                    findings.push(json!({"code":"ambiguous_cannot_link","path":veto_path,"line":index+1,"left_key":fact["left_key"],"right_key":fact["right_key"]}));
-                    continue;
-                }
-                for id in left.intersection(right) {
-                    findings.push(json!({"code":"cannot_link_violation","canonical_id":id,"path":veto_path,"line":index+1,"left_key":fact["left_key"],"right_key":fact["right_key"]}));
-                }
+        if cursor != alias && targets.len() == 1 {
+            for key in [alias.clone(), format!("registry:{alias}")] {
+                owners.insert(key, BTreeSet::from([cursor.to_owned()]));
             }
         }
     }
-    Ok(findings)
+    Ok(owners)
+}
+
+fn inspect_vetoes(
+    veto_path: &Path,
+    proposed: &BTreeMap<PathBuf, Vec<u8>>,
+    owners: &Owners,
+    findings: &mut Vec<Value>,
+) -> Result<(), Refusal> {
+    let bytes = read(veto_path, proposed)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| Refusal::bad_registry(&veto_path.display().to_string(), &e.to_string()))?;
+    for (index, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+    {
+        let fact: Value = serde_json::from_str(line)
+            .map_err(|e| Refusal::bad_registry(&veto_path.display().to_string(), &e.to_string()))?;
+        let binding = |side: &str| {
+            fact[side]
+                .as_str()
+                .and_then(|key| owners_for_key(owners, key))
+        };
+        if let (Some(left), Some(right)) = (binding("left_key"), binding("right_key")) {
+            if left.len() != 1 || right.len() != 1 {
+                findings.push(json!({"code":"ambiguous_cannot_link","path":veto_path,"line":index+1,"left_key":fact["left_key"],"right_key":fact["right_key"]}));
+                continue;
+            }
+            for id in left.intersection(right) {
+                findings.push(json!({"code":"cannot_link_violation","canonical_id":id,"path":veto_path,"line":index+1,"left_key":fact["left_key"],"right_key":fact["right_key"]}));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_with_memory(
+    root: &Path,
+    mut proposed: BTreeMap<PathBuf, Vec<u8>>,
+    cannot_link: Option<&[u8]>,
+) -> Result<(), Refusal> {
+    if let Some(bytes) = cannot_link {
+        proposed.insert(root.join("_escrow/cannot_link.jsonl"), bytes.to_vec());
+    }
+    validate(root, &proposed)
 }
 
 pub(crate) fn validate(root: &Path, proposed: &BTreeMap<PathBuf, Vec<u8>>) -> Result<(), Refusal> {

@@ -349,6 +349,7 @@ fn commit_mint_plan(mut plan: RegistryMintPlan) -> Result<RegistryMintOutput, Re
         &plan.alias_writes,
         plan.lint_enabled,
         plan.create_alias_file,
+        None,
     )? {
         CommitOutcome::AlreadyApplied => {}
         CommitOutcome::Committed(Some((lint, warnings))) => {
@@ -379,9 +380,14 @@ fn commit_planned_writes(
     alias_writes: &[(PathBuf, Vec<u8>)],
     lint_enabled: bool,
     create_missing: bool,
+    proposed_cannot_link: Option<&[u8]>,
 ) -> Result<CommitOutcome, Refusal> {
     let _guard = acquire_registry_mutation_guard(registry_dir)
         .map_err(|error| add_entry::io_refusal(registry_dir, error))?;
+    // Validate the combined session result before creating even an empty file.
+    let mut proposed = alias_writes.iter().cloned().collect::<BTreeMap<_, _>>();
+    proposed.insert(registry_path.to_path_buf(), registry_bytes.to_vec());
+    super::constraints::validate_with_memory(registry_dir, proposed, proposed_cannot_link)?;
     let mut created = Vec::<PathBuf>::new();
     if create_missing {
         for (path, _) in alias_writes {
@@ -415,6 +421,48 @@ fn commit_planned_writes(
 fn remove_created(created: &[PathBuf]) {
     for path in created {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_alias_and_veto_are_checked_together_before_creating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let metadata = root.join("registry.json");
+        let aliases = root.join("aliases.json");
+        let keys = root.join("keys.cik.json");
+        fs::write(&metadata, br#"{"version":"1.0.0"}"#).unwrap();
+        fs::write(
+            &aliases,
+            br#"[{"input":"North","canonical_id":"ORG-1","rule_id":"REVIEWED"}]"#,
+        )
+        .unwrap();
+        let proposed = [(
+            keys.clone(),
+            br#"[{"input":"111","canonical_id":"ORG-1","rule_id":"SESSION_KEY_CIK"}]"#.to_vec(),
+        )];
+        let veto = br#"{"left_key":"surface:North","right_key":"cik:111","reason":"distinct"}"#;
+        let result = commit_planned_writes(
+            root,
+            &metadata,
+            br#"{"version":"1.0.1"}"#,
+            &proposed,
+            false,
+            true,
+            Some(veto),
+        );
+        let error = result
+            .err()
+            .expect("the combined result violates the exclusion");
+        assert_eq!(error.detail["reason"], "cannot_link_violation");
+        assert_eq!(error.detail["writes_performed"], false);
+        assert_eq!(fs::read(&metadata).unwrap(), br#"{"version":"1.0.0"}"#);
+        assert!(!keys.exists());
+        assert!(!root.join("_escrow").exists());
     }
 }
 
@@ -475,9 +523,6 @@ fn commit_planned_writes_locked(
         }
     }
 
-    let mut proposed = alias_writes.iter().cloned().collect::<BTreeMap<_, _>>();
-    proposed.insert(registry_path.to_path_buf(), registry_bytes.to_vec());
-    super::constraints::validate(registry_dir, &proposed)?;
     for (path, bytes) in alias_writes {
         if let Err(error) = add_entry::write_atomic(path, bytes) {
             restore_originals(&originals)?;
@@ -610,7 +655,8 @@ pub(crate) struct RegistryTypedAgentIds {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RegistryTypedWriteRequest {
+pub(crate) struct RegistryTypedWriteRequest<'a> {
+    pub(crate) proposed_cannot_link: Option<&'a [u8]>,
     pub(crate) relations: Vec<crate::session::SessionCommitRelation>,
     pub registry: PathBuf,
     pub prefix: Option<String>,
@@ -653,7 +699,7 @@ pub(crate) struct RegistryTypedWriteOutput {
 }
 
 pub(crate) fn commit_typed_entries(
-    request: RegistryTypedWriteRequest,
+    request: RegistryTypedWriteRequest<'_>,
 ) -> Result<RegistryTypedWriteOutput, Refusal> {
     if request.entries.is_empty() {
         return Err(add_entry::parse_refusal(
@@ -1201,6 +1247,13 @@ pub(crate) fn commit_typed_entries(
         warnings: Vec::new(),
     };
     if all_aliases.is_empty() {
+        if request.proposed_cannot_link.is_some() {
+            super::constraints::validate_with_memory(
+                &request.registry,
+                BTreeMap::new(),
+                request.proposed_cannot_link,
+            )?;
+        }
         return Ok(output);
     }
     let registry_bytes = add_entry::build_registry_bytes_with_grain(
@@ -1217,6 +1270,7 @@ pub(crate) fn commit_typed_entries(
         &alias_writes,
         !request.no_lint,
         true,
+        request.proposed_cannot_link,
     )? {
         CommitOutcome::Committed(Some((lint, warnings))) => {
             output.lint = lint;
@@ -1316,6 +1370,7 @@ pub fn mint_batch(request: RegistryMintBatchRequest) -> Result<RegistryMintBatch
     }
     let registry = request.registry.clone();
     let typed = commit_typed_entries(RegistryTypedWriteRequest {
+        proposed_cannot_link: None,
         relations: Vec::new(),
         registry,
         prefix: request.prefix,

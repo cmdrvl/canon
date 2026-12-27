@@ -971,10 +971,10 @@ fn two_spellings_the_registry_already_answers_together_are_not_split() {
     let (session, _) = solved(&temp, &registry, "seed", &rows, &[alias("a", "b")]);
     commit(&session, "0.1.0");
     let id = lookup(&temp, &registry, "Alpha Fund").expect("seeded");
-    assert_eq!(lookup(&temp, &registry, "Beta Fund"), Some(id));
+    assert_eq!(lookup(&temp, &registry, "Beta Fund"), Some(id.clone()));
 
     let evidence = [alias_unreviewed("a", "b", "lineage-1"), reviewed("a", "b")];
-    let (_, solve) = solved(&temp, &registry, "review", &rows, &evidence);
+    let (review, solve) = solved(&temp, &registry, "review", &rows, &evidence);
     assert!(
         solve["clusters"].as_array().unwrap().iter().any(|cluster| {
             cluster["outcome"] == "contradiction"
@@ -983,6 +983,42 @@ fn two_spellings_the_registry_already_answers_together_are_not_split() {
                     .is_some_and(|reasons| reasons.contains(&json!("registry_answers_both_sides")))
         }),
         "{solve}"
+    );
+    let before = canon::registry::registry_identity(&registry).unwrap();
+    let committed = commit(&review, "0.2.0");
+    assert_eq!(committed["outcome"], "nothing_to_commit", "{committed}");
+    assert_eq!(committed["cannot_link_written"], 0);
+    let memory = registry.join("_escrow/cannot_link.jsonl");
+    assert!(!memory.exists());
+    assert_eq!(
+        canon::registry::registry_identity(&registry)
+            .unwrap()
+            .content_hash,
+        before.content_hash
+    );
+
+    // Model a registry carrying an invalid pair written by an older version.
+    fs::create_dir_all(memory.parent().unwrap()).unwrap();
+    fs::write(
+        &memory,
+        format!(
+            "{}\n",
+            json!({
+                "left_key":"surface:Alpha Fund","right_key":"surface:Beta Fund","reason":"distinct"
+            })
+        ),
+    )
+    .unwrap();
+    let lint = canon()
+        .args(["registry", "lint", registry.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let lint: Value = serde_json::from_slice(&lint.stdout).unwrap();
+    assert!(
+        lint["findings"].as_array().unwrap().iter().any(|finding| {
+            finding["code"] == "cannot_link_violation" && finding["detail"]["canonical_id"] == id
+        }),
+        "{lint}"
     );
 }
 

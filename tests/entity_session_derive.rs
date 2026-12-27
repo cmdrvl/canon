@@ -304,6 +304,64 @@ fn scoped_conflicts_use_raw_rows_and_inclusive_thresholds_outside_name_blocks() 
 }
 
 #[test]
+fn scoped_conflict_between_incumbent_spellings_stays_in_solve() {
+    let case = init(RULES);
+    let registry = case.root.join("registry");
+    let mint = |aliases: &[&str]| {
+        let mut args = vec![
+            "registry",
+            "mint",
+            "--registry",
+            p(&registry),
+            "--canonical-type",
+            "organisation",
+        ];
+        for alias in aliases {
+            args.extend(["--with-alias", alias]);
+        }
+        run_json(&args, 0)
+    };
+    mint(&[
+        "aliases.json=North Fund:REVIEWED",
+        "aliases.json=North Fund.:REVIEWED",
+    ]);
+    let identity = || run_json(&["registry", "identity", "--registry", p(&registry)], 0);
+    let before = identity();
+    let rows =
+        [("a", "North Fund", "1.00"), ("b", "North Fund.", "1.50")].map(|(id, surface, quote)| {
+            let mut row = observation(id, id, surface, json!({}));
+            row["context"] = json!({"group":"X","period":"2026-04-01"});
+            row["attrs"] = json!({"quote":quote});
+            row
+        });
+    case.ingest(&rows);
+    let rule = json!({"version":"canon.session.scoped_conflict.v1","id":"pricing",
+        "group_by":["/context/group"],"time":{"kind":"instant","field":"/context/period"},
+        "field":"/attrs/quote","comparison":{"kind":"minimum_bps","minimum":50,"unit":"percent"},
+        "max_pair_checks":1});
+    let config = profile(
+        EXACT_SUPPORT,
+        &format!("    - op: attribute_conflict\n      params:\n        scoped: '{rule}'"),
+        EXACT_BLOCK,
+        "",
+    );
+    assert_eq!(count(&case.derive(&config, 0), "distinct"), 1);
+    let solve = case.solve();
+    assert_eq!(solve["summary"]["contradiction"], 1, "{solve}");
+    assert_eq!(solve["contradictions"][0]["reason"], "distinct");
+    let committed = case.commit("1.0.0", 1);
+    assert_eq!(committed["outcome"], "nothing_to_commit");
+    assert_eq!(committed["cannot_link_written"], 0);
+    assert!(!registry.join("_escrow/cannot_link.jsonl").exists());
+    assert_eq!(identity(), before);
+    mint(&["aliases.json=Independent:REVIEWED"]);
+    assert_eq!(
+        run_json(&["registry", "lint", p(&registry)], 0)["summary"]["errors"],
+        0
+    );
+}
+
+#[test]
 fn scoped_categorical_vetoes_survive_commit_and_closure_export() {
     let case = init(RULES);
     let mut rows = Vec::new();

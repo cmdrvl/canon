@@ -868,6 +868,75 @@ fn a_split_moves_the_named_entries_to_a_new_id_and_the_next_session_does_not_rej
 }
 
 #[test]
+fn detached_anchor_never_becomes_a_session_alias() {
+    for strict in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let registry = root.join("registry");
+        let (seed, _) = session_in(
+            root,
+            "seed",
+            &registry,
+            &[
+                observation("a", "one", "North|A", json!({"cik":"111"})),
+                observation("b", "two", "South|A", json!({"cik":"111"})),
+            ],
+            &[],
+        );
+        run_json(
+            &["session", "commit", p(&seed), "--next-version", "0.2.0"],
+            0,
+        );
+        let mut changes = vec![correction(json!({
+            "op":"detach","canonical_id":"ORG-001","inputs":["South|A"]
+        }))];
+        if strict {
+            changes.push(correction(json!({"op":"set_identity_policy","policy":{
+                "version":"canon.registry.identity_policy.v1",
+                "dimensions":{"class":{"unique":true}},
+                "projections":[{"rule_id":"SESSION_TIER_A","format":"delimited",
+                    "delimiter":"|","escape":"\\","widths":[2],"slots":{"class":1}}]
+            }})));
+        }
+        let file = write_jsonl(root, "detach.jsonl", &changes);
+        let hash = canon::registry::registry_identity(&registry)
+            .unwrap()
+            .content_hash;
+        correct(&registry, &file, "0.3.0", &["--expect-base", &hash], 0);
+        let memory = registry.join("_escrow/cannot_link.jsonl");
+        let before = fs::read(&memory).unwrap();
+        let (session, solve) = session_in(
+            root,
+            "fresh",
+            &registry,
+            &[observation("x", "fresh", "West|B", json!({"cik":"222"}))],
+            &[],
+        );
+        assert!(
+            solve["clusters"].as_array().unwrap().iter().any(|cluster| {
+                cluster["observation_count"] == 0 && cluster["surfaces"] == json!(["ORG-001"])
+            }),
+            "{solve}"
+        );
+        let commit = run_json(
+            &["session", "commit", p(&session), "--next-version", "0.4.0"],
+            0,
+        );
+        assert_eq!(commit["minted"].as_array().unwrap().len(), 1);
+        let rows = entries(&registry);
+        assert_eq!(id_of(&rows, "ORG-001"), None);
+        assert_eq!(id_of(&rows, "111"), Some("ORG-001"));
+        assert_eq!(id_of(&rows, "West|B"), Some("ORG-002"));
+        assert_eq!(id_of(&rows, "South|A"), None);
+        assert_eq!(fs::read(memory).unwrap(), before);
+        assert_eq!(
+            run_json(&["registry", "lint", p(&registry)], 0)["summary"]["errors"],
+            0
+        );
+    }
+}
+
+#[test]
 fn a_detach_takes_a_spelling_off_the_id_and_the_next_session_does_not_reattach_it() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

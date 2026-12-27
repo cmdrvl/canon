@@ -1677,11 +1677,26 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
     for closure in &closures {
         validate_commit_closure(closure)?;
     }
+    let cannot_link = request
+        .memory
+        .as_ref()
+        .map(|memory| plan_cannot_link(registry_path, memory))
+        .transpose()?
+        .flatten();
+    let proposed_cannot_link = cannot_link.as_ref().map(|plan| plan.bytes.as_slice());
     let typed = if request.entries.is_empty() {
+        if proposed_cannot_link.is_some() {
+            registry::constraints::validate_with_memory(
+                registry_path,
+                BTreeMap::new(),
+                proposed_cannot_link,
+            )?;
+        }
         None
     } else {
         Some(registry::commit_typed_entries(
             registry::RegistryTypedWriteRequest {
+                proposed_cannot_link,
                 relations: request.relations.clone(),
                 registry: registry_path.to_path_buf(),
                 prefix: numbered_prefix,
@@ -1956,7 +1971,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
     let memory_counts = request
         .memory
         .as_ref()
-        .map(|memory| write_registry_memory(registry_path, memory))
+        .map(|memory| write_registry_memory(registry_path, memory, cannot_link))
         .transpose()?
         .unwrap_or_default();
     if written_groups.is_empty() && binding.canonical_type.is_some() {
@@ -2235,17 +2250,21 @@ fn memory_changes_stored(
         }))
 }
 
-fn write_registry_memory(
+struct CannotLinkPlan {
+    bytes: Vec<u8>,
+    added: usize,
+}
+
+fn plan_cannot_link(
     registry_path: &Path,
     requested: &SessionRegistryMemoryWrite,
-) -> Result<RegistryMemoryWriteCounts, Refusal> {
-    let escrow_dir = registry_path.join("_escrow");
-    let cannot_path = escrow_dir.join("cannot_link.jsonl");
-    let pending_path = escrow_dir.join("pending.jsonl");
+) -> Result<Option<CannotLinkPlan>, Refusal> {
+    if requested.cannot_link.is_empty() {
+        return Ok(None);
+    }
+    let cannot_path = registry_path.join("_escrow/cannot_link.jsonl");
     let existing_cannot =
         read_memory_jsonl::<crate::entity::runtime::CannotLinkFact>(&cannot_path)?;
-    let existing_pending =
-        read_memory_jsonl::<crate::entity::runtime::PendingClusterRecord>(&pending_path)?;
 
     let mut cannot_by_pair = BTreeMap::new();
     for mut fact in existing_cannot {
@@ -2277,6 +2296,25 @@ fn write_registry_memory(
         }
     }
 
+    let added = cannot_by_pair.len().saturating_sub(before_cannot);
+    if added == 0 && !ambiguity_added {
+        return Ok(None);
+    }
+    Ok(Some(CannotLinkPlan {
+        bytes: memory_jsonl_bytes(cannot_by_pair.values())?,
+        added,
+    }))
+}
+
+fn write_registry_memory(
+    registry_path: &Path,
+    requested: &SessionRegistryMemoryWrite,
+    cannot_link: Option<CannotLinkPlan>,
+) -> Result<RegistryMemoryWriteCounts, Refusal> {
+    let escrow_dir = registry_path.join("_escrow");
+    let pending_path = escrow_dir.join("pending.jsonl");
+    let existing_pending =
+        read_memory_jsonl::<crate::entity::runtime::PendingClusterRecord>(&pending_path)?;
     let mut pending_by_id = existing_pending
         .into_iter()
         .map(|record| (record.escrow_id.clone(), record))
@@ -2295,9 +2333,8 @@ fn write_registry_memory(
         pending_by_id.insert(record.escrow_id.clone(), record.clone());
     }
 
-    let cannot_changed = cannot_by_pair.len() != before_cannot || ambiguity_added;
     let pending_changed = pending_by_id != before_pending;
-    if !cannot_changed && !pending_changed {
+    if cannot_link.is_none() && !pending_changed {
         return Ok(RegistryMemoryWriteCounts::default());
     }
     fs::create_dir_all(&escrow_dir).map_err(|error| {
@@ -2309,9 +2346,10 @@ fn write_registry_memory(
             false,
         )
     })?;
-    if cannot_changed {
-        let bytes = memory_jsonl_bytes(cannot_by_pair.values())?;
-        publish_memory_sidecar(&cannot_path, bytes)?;
+    let mut cannot_link_written = 0;
+    if let Some(plan) = cannot_link {
+        publish_memory_sidecar(&escrow_dir.join("cannot_link.jsonl"), plan.bytes)?;
+        cannot_link_written = plan.added;
     }
     if pending_changed {
         let bytes = memory_jsonl_bytes(pending_by_id.values())?;
@@ -2327,7 +2365,7 @@ fn write_registry_memory(
         })
         .count();
     Ok(RegistryMemoryWriteCounts {
-        cannot_link_written: cannot_by_pair.len().saturating_sub(before_cannot),
+        cannot_link_written,
         pending_written,
         pending_cleared,
     })

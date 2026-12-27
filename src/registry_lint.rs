@@ -463,6 +463,11 @@ fn lint_standard(context: &mut LintContext, siblings: Option<&BTreeMap<String, B
     lint_relation_sidecar(context, &records, siblings);
     lint_corrections(context, &records);
     lint_successions(context, &records);
+    lint_identity_constraints(context);
+}
+
+fn lint_identity_constraints(context: &mut LintContext) {
+    let registry_dir = context.registry_dir.clone();
     match crate::registry::constraints::inspect(&registry_dir, &BTreeMap::new()) {
         Ok(findings) => {
             for detail in findings {
@@ -951,6 +956,7 @@ fn lint_org(context: &mut LintContext) {
     let cannot_link = load_cannot_link_records(context);
     check_cannot_link_conflicts(context, &cannot_link);
     check_cannot_link_references(context, &cannot_link, &aliases);
+    lint_identity_constraints(context);
 
     set_org_snapshot_hashes(context, &alias_files, &anchor_files);
 }

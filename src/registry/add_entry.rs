@@ -1249,6 +1249,7 @@ pub fn add_entries(
     }
 
     let typed = super::mint::commit_typed_entries(super::mint::RegistryTypedWriteRequest {
+        proposed_cannot_link: None,
         relations: Vec::new(),
         registry: request.registry,
         prefix: None,
