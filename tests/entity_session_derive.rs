@@ -254,17 +254,131 @@ fn scoped_conflicts_use_raw_rows_and_inclusive_thresholds_outside_name_blocks() 
     );
     assert_eq!(result["scoped_conflicts"]["pricing"]["conflicted"], 1);
     assert_eq!(count(&result, "distinct"), 1);
+    assert_eq!(result["rejected_assertions"], 0, "{result}");
+    assert_eq!(result["accepted"], 1, "{result}");
     let solve = case.solve();
-    assert!(solve.to_string().contains("contradiction"), "{solve}");
-    assert_eq!(
-        case.derive(&config, 0)["records_digest"],
-        result["records_digest"]
+    assert_eq!(solve["summary"]["contradiction"], 1, "{solve}");
+    assert_eq!(solve["contradictions"][0]["reason"], "distinct");
+    assert_eq!(solve["summary"]["accepted_tier_a"], 0);
+    let explained = run_json(&["session", "explain", p(&case.session), "a"], 0);
+    let record = explained["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|edge| edge["evidence"].as_array().unwrap())
+        .find(|e| e["type"] == "distinct")
+        .unwrap();
+    assert_eq!(record["basis"]["rule"], "attribute_conflict:pricing");
+    assert_eq!(record["basis"]["values"], json!(["1.00", "1.50"]));
+    assert_eq!(record["basis"]["origins"], json!([["a"], ["b"]]));
+    assert_eq!(record["basis"]["windows"][0]["at"], "2026-04-01");
+    assert_eq!(record["basis"]["windows"][1]["at"], "2026-04-01");
+    assert!(
+        solve["contradictions"][0]["evidence_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&record["evidence_id"])
     );
+    let replay = case.derive(&config, 0);
+    assert_eq!(replay["records_digest"], result["records_digest"]);
+    assert_eq!(replay["accepted"], 0);
+    assert_eq!(replay["already_present"], 1);
+    assert_eq!(replay["rejected_assertions"], 0);
     let refusal = case.derive(
         &config.replace("\"max_pair_checks\":6", "\"max_pair_checks\":1"),
         2,
     );
     assert!(refusal.to_string().contains("budget"), "{refusal}");
+    let commit = run_json(
+        &["session", "commit", p(&case.session), "--bump", "patch"],
+        1,
+    );
+    assert_eq!(commit["outcome"], "nothing_to_commit");
+    assert_eq!(commit["skipped"][0]["reason"], "contradiction");
+    assert_eq!(
+        commit["registries"][0]["new"],
+        commit["registries"][0]["base"]
+    );
+    assert_eq!(commit["minted"], json!([]), "{commit}");
+    assert_eq!(commit["attached"], json!([]), "{commit}");
+}
+
+#[test]
+fn scoped_categorical_vetoes_survive_commit_and_closure_export() {
+    let case = init(RULES);
+    let mut rows = Vec::new();
+    for (id, surface, class, key) in [
+        ("a", "North", "red", "101"),
+        ("b", "South", "blue", "202"),
+        ("c", "West", "scarlet", "303"),
+    ] {
+        let mut row = observation(id, id, surface, json!({"cik":key}));
+        row["attrs"] = json!({"class":class});
+        row["context"] = json!({"book":"B","date":"2026-04-01"});
+        rows.push(row);
+    }
+    case.ingest(&rows);
+    let rule = json!({"version":"canon.session.scoped_conflict.v1","id":"classes",
+        "group_by":["/context/book"],"time":{"kind":"instant","field":"/context/date"},
+        "field":"/attrs/class","comparison":{"kind":"disjoint","groups":[["red","scarlet"],["blue"]]},
+        "max_pair_checks":3});
+    let config = profile(
+        EXACT_SUPPORT,
+        &format!("    - op: attribute_conflict\n      params:\n        scoped: '{rule}'"),
+        EXACT_BLOCK,
+        "",
+    );
+    let result = case.derive(&config, 0);
+    assert_eq!(result["scoped_conflicts"]["classes"]["conflicted"], 2);
+    assert_eq!(result["accepted"], 2, "{result}");
+    assert_eq!(result["rejected_assertions"], 0);
+    case.solve();
+    let commit = run_json(
+        &["session", "commit", p(&case.session), "--bump", "patch"],
+        0,
+    );
+    assert_eq!(commit["minted"].as_array().unwrap().len(), 3, "{commit}");
+    let out = case.root.join("closures");
+    let exported = run_json(
+        &[
+            "session",
+            "export",
+            p(&case.session),
+            "--format",
+            "evidence-closure",
+            "--out",
+            p(&out),
+        ],
+        0,
+    );
+    let mut pairs = Vec::new();
+    for closure in exported["closures"].as_array().unwrap() {
+        let dir = out.join(
+            closure["closure_hash"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("blake3:")
+                .unwrap(),
+        );
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(dir.join("closure.json")).unwrap()).unwrap();
+        if manifest["kind"] != "cannot_link" {
+            continue;
+        }
+        let record: Value =
+            serde_json::from_slice(&fs::read(dir.join("evidence.jsonl")).unwrap()).unwrap();
+        assert_eq!(manifest["evidence_ids"], json!([record["evidence_id"]]));
+        let basis = &record["extensions"][0]["payload"]["basis"];
+        assert_eq!(basis["rule"], "attribute_conflict:classes");
+        assert_eq!(
+            basis["windows"],
+            json!([{"kind":"instant","at":"2026-04-01"},{"kind":"instant","at":"2026-04-01"}])
+        );
+        pairs.push((basis["values"].clone(), basis["origins"].clone()));
+    }
+    assert_eq!(pairs.len(), 2);
+    assert!(pairs.contains(&(json!(["red", "blue"]), json!([["a"], ["b"]]))));
+    assert!(pairs.contains(&(json!(["blue", "scarlet"]), json!([["b"], ["c"]]))));
 }
 
 #[test]

@@ -480,7 +480,7 @@ impl ScopedConflict {
                         "type":"distinct","left":left.id,"right":right.id,
                         "basis":{"rule":operator,"profile_hash":hash,"authority":"authoritative_incompatibility",
                             "applies_to":"observation","field":self.field,"comparison":self.comparison,
-                            "group_by":self.group_by,"group":group,"when":self.when,"decision":"distinct",
+                            "group_by":self.group_by,"group":group,"when":self.when,
                             "values":[left.value,right.value],"windows":[left.window,right.window],
                             "origins":[left.origins,right.origins]},
                         "source":{"channel":"canon","id":format!("derive:{operator}")},

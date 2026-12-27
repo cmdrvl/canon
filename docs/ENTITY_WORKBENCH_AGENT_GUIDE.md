@@ -482,6 +482,8 @@ session.
 
 ### Compare observations within a declared scope
 
+For sessions derived with 0.29.0, rerun derive with the same inputs and profile, then solve again before commit. Check that `rejected_assertions` is zero. A replay counts existing records in `already_present`. Check the actual contradiction count and the evidence IDs in `session explain` for a pair with positive support and a veto.
+
 In a session derive profile, add `attribute_conflict` to `evidence.cannot_link` with a single `params.scoped` JSON string. This rule compares observations before name blocking. Each row must pass every filter independently and have a complete group, a comparable date window and an origin. The following example compares percentage values at the same instant.
 
 ```yaml

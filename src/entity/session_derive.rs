@@ -36,7 +36,7 @@ use crate::{
             StructureNode, StructureStats, multi_party_ids, structure_assertions, structure_views,
         },
     },
-    session::{SESSION_OBSERVATIONS_STREAM_ID, SessionAssertRequest, assert_evidence},
+    session::{SESSION_OBSERVATIONS_STREAM_ID, SessionAssertRequest, assert_derived_evidence},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1798,7 +1798,7 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
             "Rerun canon session derive",
         )
     })?;
-    let asserted = assert_evidence(SessionAssertRequest {
+    let asserted = assert_derived_evidence(SessionAssertRequest {
         session: session.clone(),
         evidence: assertions_path,
     })?;

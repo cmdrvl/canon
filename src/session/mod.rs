@@ -1239,6 +1239,24 @@ pub fn assert_evidence(request: SessionAssertRequest) -> Result<SessionAssertOut
 
 mod adjudications;
 
+#[derive(Clone, Copy)]
+enum AssertionSource<'a> {
+    Direct,
+    Adjudications(&'a Path),
+    Derived,
+}
+
+pub(crate) fn assert_derived_evidence(
+    request: SessionAssertRequest,
+) -> Result<SessionAssertOutput, Refusal> {
+    assert_session_input(
+        request,
+        AssertionSource::Derived,
+        session_publication_max_attempts(),
+        |_, _| Ok(()),
+    )
+}
+
 pub(crate) fn assert_adjudications(
     session: &Path,
     path: &Path,
@@ -1249,7 +1267,7 @@ pub(crate) fn assert_adjudications(
     };
     assert_session_input(
         request,
-        Some(path),
+        AssertionSource::Adjudications(path),
         session_publication_max_attempts(),
         |_, _| Ok(()),
     )
@@ -1263,12 +1281,17 @@ fn assert_evidence_with_retry_hook<F>(
 where
     F: FnMut(usize, &Path) -> Result<(), Refusal>,
 {
-    assert_session_input(request, None, max_attempts, before_publish)
+    assert_session_input(
+        request,
+        AssertionSource::Direct,
+        max_attempts,
+        before_publish,
+    )
 }
 
 fn assert_session_input<F>(
     request: SessionAssertRequest,
-    adjudications: Option<&Path>,
+    source: AssertionSource<'_>,
     max_attempts: usize,
     mut before_publish: F,
 ) -> Result<SessionAssertOutput, Refusal>
@@ -1280,14 +1303,14 @@ where
     let Some(manifest) = read_current_manifest(&work_dir)? else {
         return Err(session_not_initialized_refusal(&work_dir));
     };
-    if adjudications.is_none() && intake::is_parquet_path(&request.evidence) {
+    if matches!(source, AssertionSource::Direct) && intake::is_parquet_path(&request.evidence) {
         return intake::assert_with_options(
             &request.session,
             &request.evidence,
             &intake::IntakeOptions::default(),
         );
     }
-    let input = if let Some(path) = adjudications {
+    let input = if let AssertionSource::Adjudications(path) = source {
         adjudications::read(&work_dir, path, &manifest.evidence_vocabulary_hash)?
     } else {
         read_evidence_input(&request.evidence)?
@@ -1349,12 +1372,23 @@ where
             Ok(())
         })?;
 
-        if adjudications.is_some() && !rejected.is_empty() {
-            return Err(adjudications::refusal(
-                &request.evidence,
-                "Adjudications conflict with evidence already in this session",
-                json!({"rejected": rejected}),
-            ));
+        if !rejected.is_empty() {
+            match source {
+                AssertionSource::Direct => {}
+                AssertionSource::Adjudications(_) => return Err(adjudications::refusal(
+                    &request.evidence,
+                    "Adjudications conflict with evidence already in this session",
+                    json!({"rejected": rejected}),
+                )),
+                AssertionSource::Derived => return Err(Refusal {
+                    code: RefusalCode::EEntityArtifactContract,
+                    message: "Generated assertions failed validation. No evidence from this batch was published".into(),
+                    detail: json!({"stream":SESSION_EVIDENCE_STREAM_ID,"path":request.evidence,
+                        "rejected_assertions":rejected.len(),"first_rejection":rejected[0],
+                        "evidence_published":false}),
+                    next_command: Some("Inspect the generated assertion and profile, then rerun canon session derive".into()),
+                }),
+            }
         }
         if accepted_records.is_empty() {
             return Ok(SessionAssertOutput {
@@ -5235,6 +5269,31 @@ mod session_publication_retry_tests {
             "source": {"channel": "agent", "id": source_id},
             "asserted_by": format!("agent:{source_id}")
         })
+    }
+
+    #[test]
+    fn derived_batch_refuses_before_publication_and_direct_assert_still_accepts_valid_rows() {
+        let temp = TempDir::new().unwrap();
+        let session = init_session(temp.path(), "derived");
+        let evidence = temp.path().join("assertions.jsonl");
+        let valid = assertion("a", "b", "valid");
+        let mut invalid = assertion("b", "c", "invalid");
+        invalid["basis"]["decision"] = json!("distinct");
+        fs::write(&evidence, format!("{valid}\n{invalid}\n")).unwrap();
+        let request = || SessionAssertRequest {
+            session: session.clone(),
+            evidence: evidence.clone(),
+        };
+        let refusal = assert_derived_evidence(request()).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::EEntityArtifactContract);
+        assert_eq!(refusal.detail["rejected_assertions"], 1);
+        assert_eq!(refusal.detail["first_rejection"]["line"], 2);
+        assert_eq!(refusal.detail["evidence_published"], false);
+        assert!(open_current_stream_generation(&session, SESSION_EVIDENCE_STREAM_ID).is_err());
+        let direct = assert_evidence(request()).unwrap();
+        assert_eq!(direct.accepted, 1);
+        assert_eq!(direct.already_present, 0);
+        assert_eq!(direct.rejected.len(), 1);
     }
 
     fn ingest_with_competing_writer(
