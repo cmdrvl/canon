@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.29.1 — 2026-12-26
+
+### Fixed
+
+- Scoped numeric and categorical conflicts now reach the session evidence
+  stream as authoritative distinct assertions. In 0.29.0 the generated
+  assertions used a reserved field and were rejected.
+- `session derive` refuses a batch containing invalid generated assertions
+  before publishing evidence. The refusal identifies the first rejected line.
+- Solve suppresses name-structure relations between aliases of one incumbent
+  in the same registry and grain. A fully resolved session can commit without
+  creating an edge or bumping the version. Explicit and stored loops still fail.
+
+For affected sessions, rerun derive with the original profile and inputs,
+then solve again before commit. Confirm that `rejected_assertions` is zero.
+
 ## 0.29.0 — 2026-12-26
 
 ### Added
