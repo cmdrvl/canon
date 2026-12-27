@@ -2288,6 +2288,7 @@ mod tests {
             clusters,
             review,
             relations: Vec::new(),
+            suppressed_relation_evidence_ids: Default::default(),
             contradictions,
             standalone_count: 0,
             dangling_evidence_count: 0,

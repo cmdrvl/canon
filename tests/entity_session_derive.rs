@@ -3159,6 +3159,140 @@ decisions:
 }
 
 #[test]
+fn derived_relations_respect_incumbent_ids_without_hiding_explicit_loops() {
+    let member = "Hamilton Thorne, Inc.";
+    let list = "Cradle Lux Bidco S.A.R.L. and Hamilton Thorne Inc.";
+    for same_id in [true, false] {
+        let case = init(RULES);
+        let registry = case.root.join("registry");
+        let mint = |names: &[&str]| {
+            let aliases = names
+                .iter()
+                .map(|s| format!("aliases.json={s}:REVIEWED"))
+                .collect::<Vec<_>>();
+            let mut args = vec![
+                "registry",
+                "mint",
+                "--registry",
+                p(&registry),
+                "--canonical-type",
+                "organisation",
+            ];
+            for alias in &aliases {
+                args.extend(["--with-alias", alias]);
+            }
+            run_json(&args, 0)["canonical_id"].clone()
+        };
+        let (subject, object) = if same_id {
+            let id = mint(&[member, list]);
+            (id.clone(), id)
+        } else {
+            (mint(&[list]), mint(&[member]))
+        };
+        let lint = || run_json(&["registry", "lint", p(&registry)], 0);
+        let identity = || run_json(&["registry", "identity", "--registry", p(&registry)], 0);
+        let path = registry.join("relations.jsonl");
+        assert!(!path.exists());
+        assert_eq!(lint()["summary"]["errors"], 0);
+        let before = identity();
+        case.ingest(&[
+            observation("a", "one", member, json!({})),
+            observation("b", "two", list, json!({})),
+        ]);
+        let derived = case.derive(&structure_profile(), 0);
+        assert_eq!(derived["rejected_assertions"], 0, "{derived}");
+        assert_eq!(count(&derived, "related"), 1, "{derived}");
+        let solved = case.solve();
+        let commit = case.commit("1.0.0", 0);
+        assert_eq!(lint()["summary"]["errors"], 0);
+        if same_id {
+            assert_eq!(solved["relations"], json!([]), "{solved}");
+            assert_eq!(solved["summary"]["suppressed_same_incumbent_relations"], 1);
+            assert_eq!(commit["outcome"], "already_resolved");
+            let explained = run_json(&["session", "explain", p(&case.session), "a"], 0);
+            let edge = explained["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|edge| edge["evidence"].as_array().unwrap())
+                .find(|entry| entry["type"] == "related")
+                .unwrap();
+            assert_eq!(
+                solved["suppressed_relation_evidence_ids"],
+                json!([edge["evidence_id"]])
+            );
+            assert_eq!(commit["relations_written"], 0);
+            assert_eq!(commit["suppressed_same_incumbent_relations"], 1);
+            assert_eq!(before, identity());
+            assert!(!path.exists());
+            assert_lines(
+                &case,
+                "explicit.jsonl",
+                &[json!({"type":"related","left":"a","right":"b",
+                "basis":{"relation":"co_borrower_of","subject":"b"},
+                "source":{"channel":"human","id":"review"},"asserted_by":"human:reviewer"})],
+            );
+            let explicit = case.solve();
+            assert_eq!(
+                explicit["relations"].as_array().unwrap().len(),
+                1,
+                "{explicit}"
+            );
+            let refused = case.commit("1.0.0", 2);
+            assert_eq!(refused["refusal"]["code"], "E_BAD_REGISTRY");
+            assert_eq!(refused["refusal"]["detail"]["reason"], "relation_self_loop");
+            assert_eq!(before, identity());
+            assert!(!path.exists());
+        } else {
+            assert_eq!(solved["relations"][0]["relation"], "co_borrower_of");
+            assert_eq!(commit["relations_written"], 1);
+            let fact: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(fact["subject"]["identity_id"], subject);
+            assert_eq!(fact["object"]["identity_id"], object);
+            let seed = case.root.join("edges.csv");
+            let exported = run_json(
+                &[
+                    "registry",
+                    "export",
+                    "--registry",
+                    p(&registry),
+                    "--format",
+                    "relations-seed",
+                    "--out",
+                    p(&seed),
+                    "--json",
+                ],
+                0,
+            );
+            assert_eq!(exported["relations"]["facts"], 1);
+            let mut invalid: canon::temporal::relation::DirectedRelationFact =
+                serde_json::from_value(fact).unwrap();
+            invalid.object = invalid.subject.clone();
+            let invalid = canon::temporal::relation::finalize_relation(invalid).unwrap();
+            fs::write(
+                &path,
+                format!("{}\n", serde_json::to_string(&invalid).unwrap()),
+            )
+            .unwrap();
+            let before = identity();
+            let refused = run_json(
+                &[
+                    "session",
+                    "solve",
+                    p(&case.session),
+                    "--rules",
+                    p(&case.rules),
+                ],
+                2,
+            );
+            assert_eq!(refused["refusal"]["code"], "E_BAD_REGISTRY");
+            assert_eq!(refused["refusal"]["detail"]["reason"], "relation_self_loop");
+            assert_eq!(identity(), before);
+        }
+    }
+}
+
+#[test]
 fn a_list_is_related_to_its_members_never_merged_and_a_wrong_merge_is_a_contradiction() {
     let case = names_case(ATTRIBUTE_RULES);
     case.ingest(&[

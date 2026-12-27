@@ -1341,6 +1341,7 @@ fn persisted_path(
 
 fn related_assertions(
     evidence: &[EvidenceRecord],
+    suppressed: &BTreeSet<String>,
     rows: &BTreeMap<String, Value>,
     profile: &Profile,
     registries: &BTreeMap<String, RegistryView>,
@@ -1348,10 +1349,9 @@ fn related_assertions(
     index: &mut RelationshipIndex,
 ) -> Result<BTreeSet<String>, Refusal> {
     let mut recovered = BTreeSet::new();
-    for record in evidence
-        .iter()
-        .filter(|record| record.operator.operator_id == "related")
-    {
+    for record in evidence.iter().filter(|record| {
+        record.operator.operator_id == "related" && !suppressed.contains(&record.evidence_id)
+    }) {
         let EvidenceTarget::Pair { left_id, right_id } = &record.target else {
             continue;
         };
@@ -1651,6 +1651,7 @@ pub(crate) fn load_relationship_index(
     }
     let recovered = related_assertions(
         evidence,
+        &solve.suppressed_relation_evidence_ids,
         &rows,
         &profile,
         &registries,

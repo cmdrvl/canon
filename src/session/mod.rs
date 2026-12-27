@@ -577,6 +577,8 @@ pub struct SessionCommitOutput {
     pub shared_names: Vec<SessionSharedName>,
     #[serde(default)]
     pub relations_written: usize,
+    #[serde(default, skip_serializing_if = "crate::entity::session::is_zero")]
+    pub suppressed_same_incumbent_relations: usize,
     #[serde(default)]
     pub cannot_link_written: usize,
     #[serde(default)]
@@ -1583,6 +1585,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
             attached: Vec::new(),
             skipped: request.skipped,
             relations_written: 0,
+            suppressed_same_incumbent_relations: 0,
             cannot_link_written: 0,
             pending_written: 0,
             pending_cleared: 0,
@@ -1746,6 +1749,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
             attached: Vec::new(),
             skipped: receipt_skipped,
             relations_written: 0,
+            suppressed_same_incumbent_relations: 0,
             cannot_link_written: 0,
             pending_written: 0,
             pending_cleared: 0,
@@ -1941,6 +1945,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
             attached: Vec::new(),
             skipped: receipt_skipped,
             relations_written: 0,
+            suppressed_same_incumbent_relations: 0,
             cannot_link_written: 0,
             pending_written: 0,
             pending_cleared: 0,
@@ -2127,6 +2132,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
         attached: receipt.attached,
         skipped: receipt.skipped,
         relations_written: receipt.relations_written,
+        suppressed_same_incumbent_relations: 0,
         cannot_link_written: receipt.cannot_link_written,
         pending_written: receipt.pending_written,
         pending_cleared: receipt.pending_cleared,
@@ -3052,6 +3058,7 @@ pub(crate) fn already_committed(
         attached: existing.attached,
         skipped: existing.skipped,
         relations_written: existing.relations_written,
+        suppressed_same_incumbent_relations: 0,
         cannot_link_written: existing.cannot_link_written,
         pending_written: existing.pending_written,
         pending_cleared: existing.pending_cleared,

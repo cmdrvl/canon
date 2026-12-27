@@ -130,6 +130,8 @@ pub struct SessionSolveSummary {
     pub standalone: usize,
     pub resolved_existing: usize,
     pub relations: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub suppressed_same_incumbent_relations: usize,
     #[serde(default)]
     pub suppressed_by_relation: usize,
     #[serde(default)]
@@ -159,7 +161,7 @@ pub struct SessionSolveCluster {
     pub conflict_reasons: Vec<String>,
 }
 
-fn is_zero(count: &usize) -> bool {
+pub(crate) fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 
@@ -253,6 +255,10 @@ pub struct SessionSolveArtifact {
     pub clusters: Vec<SessionSolveCluster>,
     pub review: Vec<SessionSolveReview>,
     pub relations: Vec<SessionSolveRelation>,
+    /// Retain the original assertions for explain, without treating them as
+    /// directed edges in the solve, commit plan or relationship index.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub suppressed_relation_evidence_ids: BTreeSet<String>,
     pub contradictions: Vec<SessionSolveContradiction>,
     pub standalone_count: usize,
     pub dangling_evidence_count: usize,
@@ -740,6 +746,7 @@ fn compute_solve(
         })
         .collect::<BTreeSet<_>>();
     let mut suppressed_trade_name_pairs = BTreeSet::new();
+    let mut suppressed_relation_evidence_ids = BTreeSet::new();
     let mut dangling_evidence_count = 0;
     let mut discovery_edges = Vec::new();
     let mut grain_mismatches: Vec<SessionSolveContradiction> = Vec::new();
@@ -834,7 +841,35 @@ fn compute_solve(
         if evidence_type.is_empty() {
             continue;
         }
+        // The two nodes belong to the same registry binding only within a
+        // single kind. Compare resolved incumbents before adding an edge:
+        // a derived relation would otherwise veto the existing identity.
+        if evidence_type == "related"
+            && left_target.entity_type == right_target.entity_type
+            && is_name_structure_derivation(&record)
+            && let Some(id) = nodes
+                .get(&left_node)
+                .and_then(|node| node.incumbent_canonical_id.as_ref())
+            && nodes
+                .get(&right_node)
+                .and_then(|node| node.incumbent_canonical_id.as_ref())
+                == Some(id)
+        {
+            suppressed_relation_evidence_ids.insert(record.evidence_id);
+            continue;
+        }
         if left_node == right_node {
+            if evidence_type == "related" {
+                return Err(Refusal {
+                    code: RefusalCode::EBadRegistry,
+                    message: "A directed relation names the same identity on both sides".into(),
+                    detail: json!({"reason":"relation_self_loop","evidence_id":record.evidence_id,
+                        "left":left_target_id,"right":right_target_id,"writes_performed":false}),
+                    next_command: Some(
+                        "Review the assertion and its endpoints before solving again".into(),
+                    ),
+                });
+            }
             if DISTINCT_TYPES.contains(&evidence_type.as_str()) {
                 same_node_distinct.insert(left_node.clone());
             }
@@ -1050,6 +1085,7 @@ fn compute_solve(
     })?;
     let mut summary = SessionSolveSummary {
         node_count: nodes.len(),
+        suppressed_same_incumbent_relations: suppressed_relation_evidence_ids.len(),
         ..SessionSolveSummary::default()
     };
     let relation_suppressed_nodes = edge_facts
@@ -1798,6 +1834,7 @@ fn compute_solve(
         clusters,
         review,
         relations,
+        suppressed_relation_evidence_ids,
         contradictions,
         standalone_count,
         dangling_evidence_count,
@@ -2358,6 +2395,18 @@ pub fn commit(
     }
     if let Some(output) = final_output.as_mut() {
         output.shared_names = commit_shared_names(&artifact, output);
+        output.suppressed_same_incumbent_relations =
+            artifact.summary.suppressed_same_incumbent_relations;
+        if output.outcome == "nothing_to_commit"
+            && output.suppressed_same_incumbent_relations > 0
+            && artifact
+                .clusters
+                .iter()
+                .all(|cluster| cluster.outcome == "resolved_existing")
+        {
+            // A fully resolved session needs no new registry version.
+            output.outcome = "already_resolved".to_string();
+        }
     }
     final_output.ok_or_else(|| {
         solve_refusal(
@@ -5232,6 +5281,17 @@ fn basis_string<'a>(
     })
 }
 
+fn is_name_structure_derivation(record: &EvidenceRecord) -> bool {
+    let Some(rule) = basis_string(record, "rule") else {
+        return false;
+    };
+    rule.starts_with("name_structure:")
+        && record.provenance.iter().any(|source| {
+            source.source_type == "canon" && source.source_id.strip_prefix("derive:") == Some(rule)
+        })
+        && unit_evidence_info(record).pattern
+}
+
 fn is_derived_trade_name(record: &EvidenceRecord) -> bool {
     basis_string(record, "marker") == Some("dba")
         && basis_string(record, "matched") == Some("alternate")
@@ -6182,6 +6242,7 @@ mod tests {
             ],
             review: Vec::new(),
             relations: Vec::new(),
+            suppressed_relation_evidence_ids: BTreeSet::new(),
             contradictions: Vec::new(),
             standalone_count: 0,
             dangling_evidence_count: 0,
@@ -6274,6 +6335,7 @@ mod tests {
             clusters: vec![cluster],
             review: Vec::new(),
             relations: Vec::new(),
+            suppressed_relation_evidence_ids: BTreeSet::new(),
             contradictions: Vec::new(),
             standalone_count: 0,
             dangling_evidence_count: 0,
