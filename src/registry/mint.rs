@@ -424,48 +424,6 @@ fn remove_created(created: &[PathBuf]) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn new_alias_and_veto_are_checked_together_before_creating_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let metadata = root.join("registry.json");
-        let aliases = root.join("aliases.json");
-        let keys = root.join("keys.cik.json");
-        fs::write(&metadata, br#"{"version":"1.0.0"}"#).unwrap();
-        fs::write(
-            &aliases,
-            br#"[{"input":"North","canonical_id":"ORG-1","rule_id":"REVIEWED"}]"#,
-        )
-        .unwrap();
-        let proposed = [(
-            keys.clone(),
-            br#"[{"input":"111","canonical_id":"ORG-1","rule_id":"SESSION_KEY_CIK"}]"#.to_vec(),
-        )];
-        let veto = br#"{"left_key":"surface:North","right_key":"cik:111","reason":"distinct"}"#;
-        let result = commit_planned_writes(
-            root,
-            &metadata,
-            br#"{"version":"1.0.1"}"#,
-            &proposed,
-            false,
-            true,
-            Some(veto),
-        );
-        let error = result
-            .err()
-            .expect("the combined result violates the exclusion");
-        assert_eq!(error.detail["reason"], "cannot_link_violation");
-        assert_eq!(error.detail["writes_performed"], false);
-        assert_eq!(fs::read(&metadata).unwrap(), br#"{"version":"1.0.0"}"#);
-        assert!(!keys.exists());
-        assert!(!root.join("_escrow").exists());
-    }
-}
-
 fn commit_planned_writes_locked(
     registry_dir: &Path,
     registry_path: &Path,
@@ -1442,4 +1400,46 @@ fn split_alias_spec(registry: &Path, raw: &str) -> Result<(String, String, Strin
         "Use --with-alias aliases.json='Input:RULE_ID'",
     )?;
     Ok((alias_file.to_string(), input, rule_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_alias_and_veto_are_checked_together_before_creating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let metadata = root.join("registry.json");
+        let aliases = root.join("aliases.json");
+        let keys = root.join("keys.cik.json");
+        fs::write(&metadata, br#"{"version":"1.0.0"}"#).unwrap();
+        fs::write(
+            &aliases,
+            br#"[{"input":"North","canonical_id":"ORG-1","rule_id":"REVIEWED"}]"#,
+        )
+        .unwrap();
+        let proposed = [(
+            keys.clone(),
+            br#"[{"input":"111","canonical_id":"ORG-1","rule_id":"SESSION_KEY_CIK"}]"#.to_vec(),
+        )];
+        let veto = br#"{"left_key":"surface:North","right_key":"cik:111","reason":"distinct"}"#;
+        let result = commit_planned_writes(
+            root,
+            &metadata,
+            br#"{"version":"1.0.1"}"#,
+            &proposed,
+            false,
+            true,
+            Some(veto),
+        );
+        let error = result
+            .err()
+            .expect("the combined result violates the exclusion");
+        assert_eq!(error.detail["reason"], "cannot_link_violation");
+        assert_eq!(error.detail["writes_performed"], false);
+        assert_eq!(fs::read(&metadata).unwrap(), br#"{"version":"1.0.0"}"#);
+        assert!(!keys.exists());
+        assert!(!root.join("_escrow").exists());
+    }
 }
