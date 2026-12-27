@@ -230,6 +230,8 @@ pub struct SessionDeriveOutput {
     /// Shared slots, when the profile declares `same_slot`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slots: Option<SlotStats>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub scoped_conflicts: BTreeMap<String, super::session_slots::ScopedStats>,
     /// Yield and oversized tuple counts for declared candidate-only operators.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub context_retrieval: Vec<ContextRetrievalStats>,
@@ -857,12 +859,13 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
             .to_string_lossy()
             .into_owned(),
     };
+    let loaded = load_prepare_profile_with_hash(&profile)?;
+    let scoped_rules = super::session_slots::scoped_rules(&loaded.document)?;
     let strategy = match &request.strategy {
         Some(strategy) => strategy.clone(),
         None => write_default("strategy.yaml", DEFAULT_DERIVE_STRATEGY)?,
     };
 
-    let loaded = load_prepare_profile_with_hash(&profile)?;
     let (mut inert, relation_hints_not_executed) =
         split_inert(unwired_run_operators(&loaded.document));
     // derive runs same_slot itself; `entity run` does not
@@ -1122,6 +1125,16 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
     };
 
     let mut lines = BTreeMap::<String, Value>::new();
+    let mut scoped_conflicts = BTreeMap::new();
+    for rule in &scoped_rules {
+        let stats = rule.assertions(
+            &observations,
+            &document.patch_namespaces.distinct,
+            &profile_hash,
+            &mut lines,
+        )?;
+        scoped_conflicts.insert(rule.id.clone(), stats);
+    }
     let mut cross_type_skipped = 0;
     fn push(line: Value, lines: &mut BTreeMap<String, Value>) {
         lines.insert(line.to_string(), line);
@@ -1806,6 +1819,7 @@ pub fn derive(request: SessionDeriveRequest) -> Result<SessionDeriveOutput, Refu
         names: name_stats,
         structure: structure_stats,
         slots: slot_stats,
+        scoped_conflicts,
         context_retrieval,
         fund_series: series_stats,
         exact_bucket_ranges_skipped,

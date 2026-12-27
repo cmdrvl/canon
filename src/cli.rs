@@ -1328,6 +1328,9 @@ pub enum RegistryExportFormatCli {
     /// Deterministic key-to-key CSV: one row per canonical ID, one column per key namespace; Parquet is available with --parquet
     #[value(name = "key-crosswalk")]
     KeyCrosswalk,
+    /// One directed fact per row, retaining raw and resolved endpoints and provenance
+    #[value(name = "relations-seed")]
+    RelationsSeed,
     /// One deterministic JSON entity card per canonical ID, including relation and distinct context
     #[value(name = "entity-card")]
     EntityCard,
@@ -1361,7 +1364,7 @@ pub struct RegistryExportCli {
     #[arg(long, value_enum)]
     pub format: RegistryExportFormatCli,
 
-    /// Write dbt-seed or key-crosswalk as Parquet; CSV remains the default
+    /// Write dbt-seed, key-crosswalk or relations-seed as Parquet; CSV remains the default
     #[arg(long)]
     pub parquet: bool,
 

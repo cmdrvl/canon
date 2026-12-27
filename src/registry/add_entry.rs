@@ -898,6 +898,13 @@ fn commit_add_entry_plan(
         }
     }
 
+    super::constraints::validate(
+        &registry_dir,
+        &std::collections::BTreeMap::from([
+            (plan.alias_path.clone(), plan.alias_bytes.clone()),
+            (plan.registry_path.clone(), plan.registry_bytes.clone()),
+        ]),
+    )?;
     if let Err(error) = write_atomic(&plan.alias_path, &plan.alias_bytes) {
         return Err(io_refusal(&plan.alias_path, error));
     }
@@ -1242,6 +1249,7 @@ pub fn add_entries(
     }
 
     let typed = super::mint::commit_typed_entries(super::mint::RegistryTypedWriteRequest {
+        relations: Vec::new(),
         registry: request.registry,
         prefix: None,
         zero_pad: None,

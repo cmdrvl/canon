@@ -53,6 +53,8 @@ pub enum RegistryExportFormat {
     SearchIndex,
     KeyCrosswalk,
     KeyCrosswalkParquet,
+    RelationsSeed,
+    RelationsSeedParquet,
 }
 
 impl RegistryExportFormat {
@@ -61,11 +63,15 @@ impl RegistryExportFormat {
             Self::DbtSeed | Self::DbtSeedParquet => "dbt-seed",
             Self::SearchIndex => "search-index",
             Self::KeyCrosswalk | Self::KeyCrosswalkParquet => "key-crosswalk",
+            Self::RelationsSeed | Self::RelationsSeedParquet => "relations-seed",
         }
     }
 
     fn is_parquet(self) -> bool {
-        matches!(self, Self::DbtSeedParquet | Self::KeyCrosswalkParquet)
+        matches!(
+            self,
+            Self::DbtSeedParquet | Self::KeyCrosswalkParquet | Self::RelationsSeedParquet
+        )
     }
 }
 
@@ -159,6 +165,8 @@ pub struct RegistryExportSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RegistryExportOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relations: Option<Value>,
     pub version: String,
     pub format: String,
     pub registry: RegistryMeta,
@@ -172,6 +180,16 @@ pub struct RegistryExportOutput {
 
 impl RegistryExportOutput {
     pub fn render_summary(&self) -> String {
+        if let Some(stats) = &self.relations {
+            return format!(
+                "{} relations-seed export: {} facts, {} unbound endpoints -> {} ({})",
+                self.registry.id,
+                stats["facts"],
+                stats["unbound_endpoints"],
+                self.output_path,
+                self.content_hash
+            );
+        }
         format!(
             "{} {} export: {} aliases, {} entities -> {} ({})",
             self.registry.id,
@@ -340,6 +358,7 @@ struct RegistryExportPlannedFile {
 
 #[derive(Debug, Clone)]
 struct RegistryExportExecutionPlan {
+    relations: Option<RelationTable>,
     request: RegistryExportRequest,
     snapshot: RegistryExportSnapshot,
     files: Vec<RegistryExportPlannedFile>,
@@ -380,6 +399,11 @@ impl RegistryExportFormat {
                 id: self.as_str(),
                 plan_files: plan_search_index_files,
                 execute: execute_key_crosswalk_backend,
+            },
+            Self::RelationsSeed | Self::RelationsSeedParquet => RegistryExportBackendContract {
+                id: self.as_str(),
+                plan_files: plan_dbt_seed_files,
+                execute: execute_relations_seed_backend,
             },
         }
     }
@@ -630,6 +654,7 @@ pub fn export_entity_cards(
         })
         .collect::<Vec<_>>();
     Ok(RegistryExportOutput {
+        relations: None,
         version: EXPORT_VERSION.to_string(),
         format: "entity-card".to_string(),
         registry,
@@ -759,6 +784,7 @@ pub fn export_lookup_snapshot(
     ensure_parent_dir(out)?;
     fs::write(out, value.to_string()).map_err(|error| io_refusal(out, error))?;
     Ok(RegistryExportOutput {
+        relations: None,
         version: EXPORT_VERSION.to_string(),
         format: "lookup-snapshot".to_string(),
         registry: registry.meta,
@@ -1139,11 +1165,25 @@ fn plan_registry_export(
     request: RegistryExportRequest,
 ) -> Result<RegistryExportExecutionPlan, Refusal> {
     validate_request(&request)?;
+    let relations = if request.format.as_str() == "relations-seed" {
+        Some(relation_table(&request.registry)?)
+    } else {
+        None
+    };
     let snapshot = build_export_snapshot(&request)?;
     let backend = request.format.backend_contract();
 
     Ok(RegistryExportExecutionPlan {
-        content_hash: hash_backend_export(request.format, &snapshot)?,
+        content_hash: if let Some(table) = &relations {
+            hash_json_value(&json!([
+                table.pin,
+                &table.rows,
+                request.format.is_parquet()
+            ]))?
+        } else {
+            hash_backend_export(request.format, &snapshot)?
+        },
+        relations,
         files: (backend.plan_files)(&request),
         request,
         snapshot,
@@ -1157,6 +1197,9 @@ fn execute_registry_export_plan(
     (backend.execute)(plan)?;
 
     Ok(RegistryExportOutput {
+        relations: plan.relations.as_ref().map(|table| json!({
+            "facts":table.rows.len(), "unbound_endpoints":table.unbound, "snapshot_hash":table.pin
+        })),
         version: EXPORT_VERSION.to_string(),
         format: backend.id.to_string(),
         registry: plan.snapshot.registry.clone(),
@@ -1194,6 +1237,22 @@ fn validate_request(request: &RegistryExportRequest) -> Result<(), Refusal> {
         ));
     }
 
+    if request.format.as_str() == "relations-seed" {
+        if request.namespace.is_some()
+            || !request.source_files.is_empty()
+            || !request.canonical_types.is_empty()
+            || !request.rule_id_prefixes.is_empty()
+            || request.anti_collapse_test_out.is_some()
+            || request.schema_out.as_ref() == Some(&request.out)
+        {
+            return Err(parse_refusal(
+                "relations-seed exports every fact to a distinct output",
+                json!({"writes_performed":false}),
+                "Use --out and optionally --schema-out and --parquet",
+            ));
+        }
+        return Ok(());
+    }
     if !matches!(
         request.format,
         RegistryExportFormat::DbtSeed | RegistryExportFormat::DbtSeedParquet
@@ -1575,6 +1634,150 @@ fn write_anti_collapse_test(path: &Path, seed_path: &Path) -> Result<(), Refusal
     fs::write(path, body).map_err(|error| io_refusal(path, error))
 }
 
+#[derive(Debug, Clone)]
+struct RelationTable {
+    pin: String,
+    unbound: usize,
+    rows: Vec<Vec<String>>,
+}
+
+const RELATION_COLUMNS: &[&str] = &[
+    "relation",
+    "subject_id",
+    "object_id",
+    "relation_id",
+    "subject_registry_id",
+    "object_registry_id",
+    "subject_entity_type",
+    "object_entity_type",
+    "edge_key",
+    "raw_subject_id",
+    "raw_object_id",
+    "subject_binding",
+    "object_binding",
+    "registry_id",
+    "registry_version",
+    "registry_content_hash",
+    "direction",
+    "relation_kind",
+    "subject_type_ref",
+    "object_type_ref",
+    "policy_ref",
+    "valid_time",
+    "source_system",
+    "locator",
+    "fragment",
+    "observed_at",
+    "closure_hash",
+    "outcome_ref",
+];
+
+fn relation_table(root: &Path) -> Result<RelationTable, Refusal> {
+    use crate::temporal::relation::RelationKindRef;
+    let identity = super::registry_identity(root)?;
+    let bindings = super::relations::Bindings::load(root)?;
+    let path = root.join("relations.jsonl");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(io_refusal(&path, err)),
+    };
+    let mut table = RelationTable {
+        pin: identity.content_hash,
+        unbound: 0,
+        rows: Vec::new(),
+    };
+    let mut lines = bytes
+        .split(|&b| b == b'\n')
+        .enumerate()
+        .filter(|(_, line)| !line.iter().all(u8::is_ascii_whitespace));
+    for fact in crate::session::parse_relation_lines(&bytes, &path)? {
+        let line = lines.next().expect("one fact per nonempty line").0 + 1;
+        bindings.check(root, &fact, line)?;
+        let relation = match &fact.relation {
+            RelationKindRef::Core { class } => format!("{class:?}").to_ascii_lowercase(),
+            RelationKindRef::Extension { value, .. } => value.clone(),
+        };
+        let mut status = |endpoint: &crate::temporal::relation::RelationEndpoint| {
+            if bindings.is_local(endpoint) {
+                "resolved".to_string()
+            } else {
+                table.unbound += 1;
+                "unbound_registry".to_string()
+            }
+        };
+        let subject = &fact.subject;
+        let object = &fact.object;
+        let source = &fact.provenance;
+        table.rows.push(vec![
+            relation,
+            bindings.resolve(subject).expect("checked"),
+            bindings.resolve(object).expect("checked"),
+            fact.relation_id.clone(),
+            bindings.registry_id(subject).into(),
+            bindings.registry_id(object).into(),
+            crate::registry_lint::relation_grain(&subject.entity_type),
+            crate::registry_lint::relation_grain(&object.entity_type),
+            fact.edge_key.clone(),
+            subject.identity_id.clone(),
+            object.identity_id.clone(),
+            status(subject),
+            status(object),
+            identity.registry_id.clone(),
+            identity.registry_version.clone(),
+            table.pin.clone(),
+            "subject_to_object".into(),
+            json!(fact.relation).to_string(),
+            json!(subject.entity_type).to_string(),
+            json!(object.entity_type).to_string(),
+            fact.policy_ref.clone(),
+            json!(fact.valid_time).to_string(),
+            source.source_system.clone(),
+            source.locator.clone(),
+            source.fragment.clone().unwrap_or_default(),
+            source.observed_at.clone().unwrap_or_default(),
+            source.closure_hash.clone().unwrap_or_default(),
+            source.outcome_ref.clone().unwrap_or_default(),
+        ]);
+    }
+    table.rows.sort();
+    Ok(table)
+}
+
+fn execute_relations_seed_backend(plan: &RegistryExportExecutionPlan) -> Result<(), Refusal> {
+    let table = plan.relations.as_ref().expect("planned relations");
+    let request = &plan.request;
+    if super::registry_identity(&request.registry)?.content_hash != table.pin {
+        return Err(Refusal::bad_registry(
+            &request.registry.display().to_string(),
+            "Registry changed during relation export",
+        ));
+    }
+    let columns = RELATION_COLUMNS
+        .iter()
+        .map(|col| col.to_string())
+        .collect::<Vec<_>>();
+    if request.format.is_parquet() {
+        write_parquet_string_table(&request.out, &columns, table.rows.len(), |i, j| {
+            table.rows[i][j].clone()
+        })?;
+    } else {
+        write_csv_table(&request.out, &columns, &table.rows)?;
+    }
+    if let Some(path) = &request.schema_out {
+        ensure_parent_dir(path)?;
+        let mut body = format!(
+            "version: 2\nseeds:\n  - name: {}\n    columns:\n",
+            json!(dbt_seed_name(&request.out))
+        );
+        for col in columns {
+            body.push_str(&format!("      - name: {col}\n"));
+        }
+        fs::write(path, body).map_err(|error| io_refusal(path, error))?;
+    }
+    Ok(())
+}
+
 fn execute_dbt_seed_backend(plan: &RegistryExportExecutionPlan) -> Result<(), Refusal> {
     if plan.request.format.is_parquet() {
         write_dbt_seed_parquet(&plan.request.out, plan)?;
@@ -1675,14 +1878,18 @@ fn render_key_crosswalk(rows: &[ExportRow]) -> (Vec<String>, Vec<Vec<String>>) {
 }
 
 fn write_key_crosswalk(path: &Path, plan: &RegistryExportExecutionPlan) -> Result<(), Refusal> {
-    ensure_parent_dir(path)?;
     let (header, table) = render_key_crosswalk(&plan.snapshot.rows);
+    write_csv_table(path, &header, &table)
+}
+
+fn write_csv_table(path: &Path, header: &[String], table: &[Vec<String>]) -> Result<(), Refusal> {
+    ensure_parent_dir(path)?;
     let file = File::create(path).map_err(|error| io_refusal(path, error))?;
     let mut writer = csv::Writer::from_writer(file);
     writer
-        .write_record(&header)
+        .write_record(header)
         .map_err(|error| io_refusal(path, error))?;
-    for record in &table {
+    for record in table {
         writer
             .write_record(record)
             .map_err(|error| io_refusal(path, error))?;

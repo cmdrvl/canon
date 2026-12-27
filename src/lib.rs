@@ -5176,6 +5176,10 @@ fn run_registry_export(export: &RegistryExportCli) -> Result<u8, Box<dyn Error>>
             registry::RegistryExportFormat::KeyCrosswalkParquet
         }
         RegistryExportFormatCli::KeyCrosswalk => registry::RegistryExportFormat::KeyCrosswalk,
+        RegistryExportFormatCli::RelationsSeed if export.parquet => {
+            registry::RegistryExportFormat::RelationsSeedParquet
+        }
+        RegistryExportFormatCli::RelationsSeed => registry::RegistryExportFormat::RelationsSeed,
         RegistryExportFormatCli::EntityCard => return run_registry_entity_cards(export),
         RegistryExportFormatCli::LookupSnapshot => return run_registry_lookup_snapshot(export),
         RegistryExportFormatCli::LinkEvidence => return run_registry_link_evidence(export),
@@ -5236,6 +5240,7 @@ fn refuse_registry_export_parquet(export: &RegistryExportCli) -> Result<u8, Box<
         RegistryExportFormatCli::DbtSeed => "dbt-seed",
         RegistryExportFormatCli::SearchIndex => "search-index",
         RegistryExportFormatCli::KeyCrosswalk => "key-crosswalk",
+        RegistryExportFormatCli::RelationsSeed => "relations-seed",
         RegistryExportFormatCli::EntityCard => "entity-card",
         RegistryExportFormatCli::LookupSnapshot => "lookup-snapshot",
         RegistryExportFormatCli::LinkEvidence => "link-evidence",

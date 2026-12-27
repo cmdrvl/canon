@@ -482,7 +482,15 @@ fn allocate_id(registry: &Path, model: &Model, old: &str) -> Result<String, Refu
         .filter_map(|rest| rest.parse::<u128>().ok())
         .max()
         .unwrap_or(0);
-    Ok(format!("{namespace}{:0width$}", highest + 1))
+    let next = highest.checked_add(1).ok_or_else(|| {
+        refusal(
+            registry,
+            "Registry ID sequence exhausted",
+            json!({"canonical_id":old,"writes_performed":false}),
+            "Review the registry ID scheme",
+        )
+    })?;
+    Ok(format!("{namespace}{next:0width$}"))
 }
 
 pub(super) fn apply_split(
@@ -566,6 +574,194 @@ pub(super) fn apply_split(
             "relations_left_on_old_id": relations_left,
             "memory_written": memory_written,
         }),
+        ..Default::default()
+    })
+}
+
+pub(super) fn repair_loops(
+    registry: &Path,
+    model: &mut Model,
+    ids: &[String],
+    ctx: &Ctx,
+) -> Result<RegistryCorrectionSummary, Refusal> {
+    let bindings = crate::registry::relations::Bindings::load(registry)?;
+    let mut removed = Vec::new();
+    let mut kept = Vec::new();
+    let error = || {
+        refusal(
+            registry,
+            "Selector must identify exactly one collapsed directed relation",
+            json!({"writes_performed":false}),
+            "Inspect relation IDs with registry lint",
+        )
+    };
+    let Some((_, lines)) = model.relations.as_mut() else {
+        return Err(error());
+    };
+    for (index, text) in lines.iter().enumerate() {
+        let fact: crate::temporal::relation::DirectedRelationFact =
+            serde_json::from_str(text).map_err(|_| error())?;
+        if ids.contains(&fact.relation_id) {
+            if bindings.validate(&fact) != Err("relation_self_loop") {
+                return Err(error());
+            }
+            removed.push(json!({"line":index+1,"fact":fact}));
+        } else {
+            kept.push(text.clone());
+        }
+    }
+    if removed.len() != ids.len()
+        || ids.iter().any(|id| {
+            removed
+                .iter()
+                .filter(|fact| fact["fact"]["relation_id"] == *id)
+                .count()
+                != 1
+        })
+    {
+        return Err(error());
+    }
+    *lines = kept;
+    Ok(RegistryCorrectionSummary {
+        op: "repair_relation_loops".into(),
+        correction_id: ctx.correction_id.clone(),
+        closure_hash: ctx.closure_hash.clone(),
+        outcome_ref: ctx.outcome_ref.clone(),
+        dropped_relations: removed.len(),
+        stored: json!({"removed_relations":removed}),
+        ..Default::default()
+    })
+}
+
+pub(super) fn partition(
+    registry: &Path,
+    model: &mut Model,
+    value: &Value,
+    review: &Review,
+    ctx: &Ctx,
+) -> Result<RegistryCorrectionSummary, Refusal> {
+    let error = || {
+        refusal(
+            registry,
+            "Invalid or ambiguous partition selector",
+            json!({"writes_performed":false}),
+            "Supply distinct inputs, keys and scoped relation endpoints for each partition",
+        )
+    };
+    let old = value["canonical_id"].as_str().ok_or_else(error)?;
+    let targets = value["partitions"]
+        .as_array()
+        .filter(|p| p.len() >= 2)
+        .ok_or_else(error)?;
+    let mut ids = vec![old.to_owned()];
+    let mut moves = Vec::new();
+    let mut exclusions = 0;
+    let mut moved = 0;
+    let mut relation_moves = 0;
+    let bindings = crate::registry::relations::Bindings::load(registry)?;
+    let mut selected = BTreeSet::new();
+    for target in targets {
+        let fields = target.as_object().ok_or_else(error)?;
+        if fields
+            .keys()
+            .any(|k| !matches!(k.as_str(), "inputs" | "keys" | "relations"))
+        {
+            return Err(error());
+        }
+        let inputs = strings(target.get("inputs"));
+        let keys = key_specs(target.get("keys"));
+        if target
+            .get("inputs")
+            .is_some_and(|v| v.as_array().map(Vec::len) != Some(inputs.len()))
+            || target
+                .get("keys")
+                .is_some_and(|v| v.as_array().map(Vec::len) != Some(keys.len()))
+        {
+            return Err(error());
+        }
+        let slots = select(registry, model, old, &inputs, &keys)?;
+        if slots.len() != inputs.len() + keys.len() || slots.is_empty() {
+            return Err(error());
+        }
+        let line = SplitLine {
+            review: review.clone(),
+            canonical_id: old.into(),
+            inputs,
+            keys,
+        };
+        let summary = apply_split(registry, model, &line, ctx)?;
+        let id = summary.new_id.ok_or_else(error)?;
+        moved += summary.moved;
+        exclusions += summary.memory_written;
+        for sibling in ids.iter().skip(1) {
+            exclusions += usize::from(add_cannot_link(model, sibling, &id, "split", ctx));
+        }
+        let mut moved_edges = Vec::new();
+        if let Some(selectors) = target.get("relations") {
+            let Some((_, lines)) = model.relations.as_mut() else {
+                return Err(error());
+            };
+            for selector in selectors.as_array().ok_or_else(error)? {
+                let side = selector["endpoint"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "subject" | "object"))
+                    .ok_or_else(error)?;
+                let (field, key) = match (
+                    selector["relation_id"].as_str(),
+                    selector["edge_key"].as_str(),
+                ) {
+                    (Some(id), None) => ("relation_id", id),
+                    (None, Some(key)) => ("edge_key", key),
+                    _ => return Err(error()),
+                };
+                let matching = lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, text)| {
+                        let row: Value = serde_json::from_str(text).ok()?;
+                        (row[field] == key).then_some((i, row))
+                    })
+                    .collect::<Vec<_>>();
+                let [(index, row)] = matching.as_slice() else {
+                    return Err(error());
+                };
+                if !selected.insert((*index, side.to_string())) {
+                    return Err(error());
+                }
+                let mut fact: crate::temporal::relation::DirectedRelationFact =
+                    serde_json::from_value(row.clone()).map_err(|_| error())?;
+                let endpoint = if side == "subject" {
+                    &mut fact.subject
+                } else {
+                    &mut fact.object
+                };
+                if !bindings.is_local(endpoint)
+                    || bindings.resolve(endpoint).ok().as_deref() != Some(old)
+                {
+                    return Err(error());
+                }
+                endpoint.identity_id = id.clone();
+                let fact =
+                    crate::temporal::relation::finalize_relation(fact).map_err(|_| error())?;
+                moved_edges.push(json!({"old":row,"new":fact,"endpoint":side}));
+                lines[*index] = serde_json::to_string(&fact).map_err(|_| error())?;
+                relation_moves += 1;
+            }
+        }
+        moves.push(json!({"target_id":id,"moved_inputs":line.inputs,"moved_keys":key_values(&line.keys),"moved_relations":moved_edges,"entries":summary.stored["moved"]}));
+        ids.push(id);
+    }
+    Ok(RegistryCorrectionSummary {
+        op: "split".into(),
+        canonical_id: Some(old.into()),
+        correction_id: ctx.correction_id.clone(),
+        closure_hash: ctx.closure_hash.clone(),
+        outcome_ref: ctx.outcome_ref.clone(),
+        moved,
+        memory_written: exclusions,
+        repointed_relations: relation_moves,
+        stored: json!({"source_id":old,"target_ids":ids[1..],"partitions":moves,
+        "retained":model.entries_of(old).map(entry_report).collect::<Vec<_>>(),"memory_written":exclusions}),
         ..Default::default()
     })
 }

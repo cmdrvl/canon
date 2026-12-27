@@ -29,6 +29,7 @@ mod add_entry;
 pub mod agent_id;
 mod build;
 mod check_id;
+pub(crate) mod constraints;
 mod correct;
 pub mod domain_compile;
 mod export;
@@ -41,6 +42,7 @@ mod mint;
 mod next_id;
 pub mod package;
 mod provider;
+pub(crate) mod relations;
 mod scope_policy;
 pub mod transaction;
 

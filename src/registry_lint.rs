@@ -463,6 +463,52 @@ fn lint_standard(context: &mut LintContext, siblings: Option<&BTreeMap<String, B
     lint_relation_sidecar(context, &records, siblings);
     lint_corrections(context, &records);
     lint_successions(context, &records);
+    match crate::registry::constraints::inspect(&registry_dir, &BTreeMap::new()) {
+        Ok(findings) => {
+            for detail in findings {
+                let code = detail["code"]
+                    .as_str()
+                    .unwrap_or("invalid_identity_row")
+                    .to_owned();
+                let location = detail["source"]
+                    .get("path")
+                    .or_else(|| detail.get("path"))
+                    .or_else(|| detail["conflicts"][0]["source"].get("path"))
+                    .and_then(Value::as_str)
+                    .map_or_else(
+                        || FindingLocation::path(&registry_dir),
+                        |path| {
+                            let line = detail["line"]
+                                .as_u64()
+                                .or_else(|| detail["source"]["entry"].as_u64())
+                                .or_else(|| detail["conflicts"][0]["source"]["entry"].as_u64());
+                            line.map_or_else(
+                                || FindingLocation::path(path),
+                                |n| FindingLocation::line(path, n as usize),
+                            )
+                        },
+                    );
+                context.finding(
+                    RegistryLintSeverity::Error,
+                    "identity",
+                    &code,
+                    "Registry identity constraint failed",
+                    location,
+                    detail,
+                    "Review the proposed identities with canon registry correct",
+                );
+            }
+        }
+        Err(error) => context.finding(
+            RegistryLintSeverity::Error,
+            "identity",
+            "invalid_identity_row",
+            error.message,
+            FindingLocation::path(&registry_dir),
+            error.detail,
+            "Repair the registry inputs",
+        ),
+    }
 }
 
 /// A retired id (`corrections.jsonl`) has no remaining entry as a canonical id
@@ -608,7 +654,7 @@ pub(crate) fn normalize_grain(grain: &str) -> String {
     }
 }
 
-fn relation_grain(entity: &RelationEntityTypeRef) -> String {
+pub(crate) fn relation_grain(entity: &RelationEntityTypeRef) -> String {
     use CoreEntityTypeClass as Class;
     match entity {
         RelationEntityTypeRef::Core { class } => match class {
@@ -698,10 +744,17 @@ fn lint_relation_sidecar(
         );
         return;
     };
-    let local_ids = records
-        .iter()
-        .map(|record| record.canonical_id.as_str())
-        .collect::<BTreeSet<_>>();
+    let bindings = crate::registry::relations::Bindings::new(
+        context.registry.id.as_deref().unwrap_or_default(),
+        &grain,
+        records.iter().map(|record| {
+            (
+                record.canonical_id.as_str(),
+                record.input.as_str(),
+                record.rule_id.as_str(),
+            )
+        }),
+    );
     for (line, value) in text.lines().enumerate() {
         if value.trim().is_empty() {
             continue;
@@ -724,14 +777,27 @@ fn lint_relation_sidecar(
                 continue;
             }
         };
+        if let Err(code) = bindings.validate(&fact) {
+            context.finding(
+                RegistryLintSeverity::Error,
+                "relations",
+                code,
+                "Invalid directed relationship",
+                FindingLocation::line(&path, line + 1),
+                json!({"relation_id":fact.relation_id,"subject":fact.subject,"object":fact.object}),
+                "Review this fact with canon registry correct",
+            );
+        }
         for (endpoint_name, endpoint) in [("subject", &fact.subject), ("object", &fact.object)] {
             let target_grain = relation_grain(&endpoint.entity_type);
             let detail = json!({
                 "endpoint": endpoint_name, "identity_id": endpoint.identity_id, "target_grain": target_grain
             });
-            let local = target_grain == grain;
+            let local = bindings.is_local(endpoint);
             let known = if local {
-                Some(local_ids.contains(endpoint.identity_id.as_str()))
+                Some(bindings.resolve(endpoint).is_ok())
+            } else if target_grain == grain {
+                None
             } else {
                 siblings
                     .and_then(|siblings| siblings.get(&target_grain))

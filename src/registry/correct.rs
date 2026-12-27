@@ -77,6 +77,8 @@ pub struct RegistryCorrectionSummary {
     pub cannot_links_removed: usize,
     /// split: relations still naming the old id, for the reviewer.
     pub relations_left_on_old_id: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
     /// What the stored `corrections.jsonl` line carries beyond the common fields.
     #[serde(skip)]
     pub stored: Value,
@@ -133,6 +135,19 @@ impl RegistryCorrectOutput {
                     correction.correction_id,
                     correction.detached,
                     correction.memory_written
+                ),
+                "split" if correction.details.is_some() => format!(
+                    "split {} -> {} correction_id={} moved={} relations={} exclusions={}",
+                    correction.canonical_id.as_deref().unwrap_or(""),
+                    correction.details.as_ref().expect("partition")["target_ids"],
+                    correction.correction_id,
+                    correction.moved,
+                    correction.repointed_relations,
+                    correction.memory_written
+                ),
+                "repair_relation_loops" => format!(
+                    "repair_relation_loops correction_id={} removed={}",
+                    correction.correction_id, correction.dropped_relations
                 ),
                 "split" => format!(
                     "split {} -> {} correction_id={} moved={} relations_left_on_old_id={}",
@@ -207,6 +222,9 @@ fn refusal(registry: &Path, message: impl Into<String>, detail: Value, next: &st
 /// One correction as the reviewer wrote it.
 #[derive(Debug, Clone)]
 enum Correction {
+    SetPolicy(Value, ops::Review),
+    RepairLoops(Vec<String>, ops::Review),
+    Partition(Value, ops::Review),
     Merge(MergeLine),
     Detach(ops::DetachLine),
     Split(ops::SplitLine),
@@ -217,6 +235,21 @@ enum Correction {
 impl Correction {
     fn canonical(&self) -> Value {
         match self {
+            Self::RepairLoops(ids, review) => {
+                let mut object = Map::new();
+                object.insert("op".into(), json!("repair_relation_loops"));
+                object.insert("relation_ids".into(), json!(ids));
+                review.put(&mut object);
+                Value::Object(object)
+            }
+            Self::Partition(value, _) => value.clone(),
+            Self::SetPolicy(policy, review) => {
+                let mut object = Map::new();
+                object.insert("op".into(), json!("set_identity_policy"));
+                object.insert("policy".into(), policy.clone());
+                review.put(&mut object);
+                Value::Object(object)
+            }
             Self::Merge(line) => line.canonical(),
             Self::Detach(line) => line.canonical(),
             Self::Split(line) => line.canonical(),
@@ -259,6 +292,8 @@ impl Correction {
                 &line.source,
             ),
             Self::Detach(line) => line.review.parts(),
+            Self::SetPolicy(_, review) => review.parts(),
+            Self::RepairLoops(_, review) | Self::Partition(_, review) => review.parts(),
             Self::Split(line) => line.review.parts(),
             Self::RemoveCannotLink(line) => line.review.parts(),
             Self::Supersede(line) => line.review.parts(),
@@ -269,6 +304,9 @@ impl Correction {
         match self {
             Self::Merge(_) => "merge",
             Self::Detach(_) => "detach",
+            Self::SetPolicy(..) => "set_identity_policy",
+            Self::RepairLoops(..) => "repair_relation_loops",
+            Self::Partition(..) => "split",
             Self::Split(_) => "split",
             Self::RemoveCannotLink(_) => "remove_cannot_link",
             Self::Supersede(_) => "supersede",
@@ -297,15 +335,19 @@ fn parse_lines(registry: &Path, from: &Path) -> Result<Vec<Correction>, Refusal>
         let op = field("op").unwrap_or_default().to_string();
         if !matches!(
             op.as_str(),
-            "merge" | "detach" | "split" | "remove_cannot_link" | "supersede"
+            "merge"
+                | "detach"
+                | "split"
+                | "remove_cannot_link"
+                | "supersede"
+                | "set_identity_policy"
+                | "repair_relation_loops"
         ) {
             return Err(refusal(
                 registry,
-                format!(
-                    "corrections line {number}: op must be merge, detach, split, remove_cannot_link or supersede"
-                ),
+                format!("corrections line {number}: unknown correction op"),
                 json!({"line": number, "op": value.get("op"), "writes_performed": false}),
-                "Use {\"op\":\"merge\"|\"detach\"|\"split\"|\"remove_cannot_link\"|\"supersede\", ...}",
+                "Use merge, detach, split, remove_cannot_link, supersede, set_identity_policy or repair_relation_loops",
             ));
         }
         let required = |name: &str| -> Result<String, Refusal> {
@@ -373,7 +415,45 @@ fn parse_lines(registry: &Path, from: &Path) -> Result<Vec<Correction>, Refusal>
                 reason,
                 source,
             };
-            lines.push(ops::parse_op(registry, &op, &value, number, review)?);
+            if op == "repair_relation_loops" {
+                let ids = ops::strings(value.get("relation_ids"));
+                if ids.is_empty()
+                    || value["relation_ids"].as_array().map(Vec::len) != Some(ids.len())
+                {
+                    return Err(refusal(
+                        registry,
+                        "Expected distinct relation IDs",
+                        json!({"line":number}),
+                        "Name the reviewed loops",
+                    ));
+                }
+                lines.push(Correction::RepairLoops(ids, review));
+            } else if op == "split" && value.get("partitions").is_some() {
+                lines.push(Correction::Partition(value, review));
+            } else if op == "set_identity_policy" {
+                let policy = value.get("policy").ok_or_else(|| {
+                    refusal(
+                        registry,
+                        "Missing policy",
+                        json!({"line":number}),
+                        "Supply a declaration or explicit null",
+                    )
+                })?;
+                if lines
+                    .iter()
+                    .any(|line| matches!(line, Correction::SetPolicy(..)))
+                {
+                    return Err(refusal(
+                        registry,
+                        "Only one policy change per batch",
+                        json!({"line":number}),
+                        "Supply the final policy",
+                    ));
+                }
+                lines.push(Correction::SetPolicy(policy.clone(), review));
+            } else {
+                lines.push(ops::parse_op(registry, &op, &value, number, review)?);
+            }
             continue;
         }
         let survivor = required("survivor")?;
@@ -853,34 +933,57 @@ fn apply_merge(
     // Relations that name the retired id.
     let mut repointed_relations = 0;
     let mut dropped_relations = 0;
+    let mut dropped_facts = Vec::new();
+    let grain = crate::registry_lint::normalize_grain(&canonical_type);
     if let Some((_, lines)) = &mut model.relations {
         let mut kept = Vec::new();
         let mut facts = Vec::new();
         let mut touched = false;
-        for text in lines.iter() {
+        for (index, text) in lines.iter().enumerate() {
             let Ok(mut fact) = serde_json::from_str::<Value>(text) else {
                 kept.push(text.clone());
                 continue;
             };
-            let names_retired = fact.pointer("/subject/identity_id").and_then(Value::as_str)
-                == Some(line.retired.as_str())
-                || fact.pointer("/object/identity_id").and_then(Value::as_str)
-                    == Some(line.retired.as_str());
-            if !names_retired {
+            let original = fact.clone();
+            let mut changed = false;
+            for side in ["subject", "object"] {
+                let local = serde_json::from_value::<crate::temporal::relation::RelationEndpoint>(
+                    fact[side].clone(),
+                )
+                .map(|endpoint| {
+                    crate::registry_lint::relation_grain(&endpoint.entity_type) == grain
+                })
+                .unwrap_or_else(|_| fact[side].get("entity_type").is_none());
+                let scoped = format!("{}:{}", model.registry_id, line.retired);
+                if local
+                    && (fact[side]["identity_id"] == line.retired
+                        || fact[side]["identity_id"] == scoped)
+                {
+                    fact[side]["identity_id"] = if fact[side]["identity_id"] == scoped {
+                        json!(format!("{}:{}", model.registry_id, line.survivor))
+                    } else {
+                        json!(line.survivor)
+                    };
+                    changed = true;
+                }
+            }
+            if !changed {
                 kept.push(text.clone());
                 continue;
             }
             touched = true;
-            for pointer in ["/subject/identity_id", "/object/identity_id"] {
-                if let Some(slot) = fact.pointer_mut(pointer)
-                    && slot.as_str() == Some(line.retired.as_str())
-                {
-                    *slot = json!(line.survivor);
-                }
-            }
             let subject = fact.pointer("/subject/identity_id").and_then(Value::as_str);
             let object = fact.pointer("/object/identity_id").and_then(Value::as_str);
-            if subject == object {
+            let same = |id: Option<&str>| {
+                id.is_some_and(|s| {
+                    s == line.survivor || s == format!("{}:{}", model.registry_id, line.survivor)
+                })
+            };
+            if same(subject)
+                && same(object)
+                && fact["subject"]["entity_type"] == fact["object"]["entity_type"]
+            {
+                dropped_facts.push(json!({"line":index+1,"fact":original}));
                 dropped_relations += 1;
                 continue;
             }
@@ -934,7 +1037,15 @@ fn apply_merge(
             }
             if !touched {
                 out.push(text.clone());
-            } else if entry_str(&fact, "left_key") != entry_str(&fact, "right_key") {
+            } else {
+                if entry_str(&fact, "left_key") == entry_str(&fact, "right_key") {
+                    return Err(refusal(
+                        registry,
+                        "Merge would collapse a cannot-link pair",
+                        json!({"reason":"cannot_link_violation","writes_performed":false}),
+                        "Review the exclusion explicitly before merging",
+                    ));
+                }
                 repointed_memory += 1;
                 out.push(serde_json::to_string(&fact).unwrap_or_default());
             }
@@ -965,6 +1076,7 @@ fn apply_merge(
         repointed_key_aliases,
         repointed_relations,
         dropped_relations,
+        stored: json!({"dropped_facts":dropped_facts}),
         repointed_memory,
         superseded_aliases: superseded,
         ..Default::default()
@@ -998,6 +1110,21 @@ fn base_moved(expected: &str, actual: &str) -> Refusal {
 pub fn correct(request: RegistryCorrectRequest) -> Result<RegistryCorrectOutput, Refusal> {
     let registry = request.registry.clone();
     let lines = parse_lines(&registry, &request.from)?;
+    if request.expect_base.is_none()
+        && lines.iter().any(|line| {
+            matches!(
+                line,
+                Correction::SetPolicy(..) | Correction::RepairLoops(..) | Correction::Partition(..)
+            )
+        })
+    {
+        return Err(refusal(
+            &registry,
+            "Policy changes, partition splits and loop repairs require --expect-base",
+            json!({"writes_performed":false}),
+            "Pin the current registry content hash",
+        ));
+    }
     let base_identity = registry_identity(&registry)?;
     if let Some(expected) = &request.expect_base
         && expected != &base_identity.content_hash
@@ -1042,13 +1169,34 @@ pub fn correct(request: RegistryCorrectRequest) -> Result<RegistryCorrectOutput,
     let original_anchors = model.anchors.clone();
 
     let mut summaries = Vec::new();
+    let mut policy_change = None;
     for correction in &pending {
         let ctx = ops::Ctx {
             correction_id: correction.correction_id(),
             closure_hash: correction.closure_hash(),
             outcome_ref: correction.outcome_ref(&model.registry_id),
         };
-        summaries.push(match correction {
+        let mut summary = match correction {
+            Correction::RepairLoops(ids, _) => ops::repair_loops(&registry, &mut model, ids, &ctx)?,
+            Correction::Partition(value, review) => {
+                ops::partition(&registry, &mut model, value, review, &ctx)?
+            }
+            Correction::SetPolicy(policy, _) => {
+                let bytes = fs::read(&model.registry_path)
+                    .map_err(|e| io_refusal(&model.registry_path, e))?;
+                let metadata: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                    Refusal::bad_registry(&registry.display().to_string(), &e.to_string())
+                })?;
+                policy_change = Some(policy);
+                RegistryCorrectionSummary {
+                    op: correction.op().into(),
+                    correction_id: ctx.correction_id,
+                    closure_hash: ctx.closure_hash,
+                    outcome_ref: ctx.outcome_ref,
+                    stored: json!({"prior_policy":metadata["identity_policy"],"policy":policy}),
+                    ..Default::default()
+                }
+            }
             Correction::Merge(line) => {
                 let key_check = validate(&registry, &model, line, rules.as_ref())?;
                 apply_merge(&registry, &mut model, line, key_check)?
@@ -1059,7 +1207,14 @@ pub fn correct(request: RegistryCorrectRequest) -> Result<RegistryCorrectOutput,
             Correction::RemoveCannotLink(line) => {
                 ops::apply_remove_cannot_link(&registry, &mut model, line, &ctx)?
             }
-        });
+        };
+        if matches!(
+            correction,
+            Correction::Partition(..) | Correction::SetPolicy(..) | Correction::RepairLoops(..)
+        ) {
+            summary.details = Some(summary.stored.clone());
+        }
+        summaries.push(summary);
     }
 
     let version_after = resolve_next_version(
@@ -1099,6 +1254,44 @@ pub fn correct(request: RegistryCorrectRequest) -> Result<RegistryCorrectOutput,
         )?,
     );
 
+    if let Some(policy) = policy_change {
+        let mut metadata: Map<String, Value> =
+            serde_json::from_slice(&writes[&model.registry_path]).map_err(|e| {
+                Refusal::bad_registry(&registry.display().to_string(), &e.to_string())
+            })?;
+        if policy.is_null() {
+            metadata.remove("identity_policy");
+        } else {
+            metadata.insert("identity_policy".into(), policy.clone());
+        }
+        writes.insert(
+            model.registry_path.clone(),
+            to_pretty_bytes(&metadata, &registry)?,
+        );
+    }
+    super::constraints::validate(&registry, &writes)?;
+    if let Some((_, lines)) = &model.relations {
+        let mut bindings = super::relations::Bindings::load(&registry)?;
+        let ids = model
+            .mapping
+            .values()
+            .flatten()
+            .filter_map(|row| row["canonical_id"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        bindings.include_ids(ids.iter());
+        for (index, text) in lines.iter().enumerate() {
+            let fact: crate::temporal::relation::DirectedRelationFact = serde_json::from_str(text)
+                .map_err(|e| {
+                    refusal(
+                        &registry,
+                        e.to_string(),
+                        json!({"line":index+1}),
+                        "Repair the relation sidecar",
+                    )
+                })?;
+            bindings.check(&registry, &fact, index + 1)?;
+        }
+    }
     // File hashes the correction line records: every changed file except the
     // corrections file itself, which holds this record.
     let before_hashes = |path: &Path| fs::read(path).ok().map(|bytes| hash_bytes(&bytes));
@@ -1139,6 +1332,10 @@ pub fn correct(request: RegistryCorrectRequest) -> Result<RegistryCorrectOutput,
         if let Some(object) = stored.as_object_mut() {
             match correction {
                 Correction::Merge(line) => {
+                    object.insert(
+                        "dropped_facts".into(),
+                        summary.stored["dropped_facts"].clone(),
+                    );
                     object.insert("survivor".to_string(), json!(line.survivor));
                     object.insert("retired".to_string(), json!(line.retired));
                     object.insert("key_check".to_string(), json!(summary.key_check));
@@ -1199,6 +1396,14 @@ pub fn correct(request: RegistryCorrectRequest) -> Result<RegistryCorrectOutput,
 
     let _guard =
         acquire_registry_mutation_guard(&registry).map_err(|error| io_refusal(&registry, error))?;
+    let locked = registry_identity(&registry)?;
+    if locked.content_hash != base_identity.content_hash {
+        return Err(base_moved(
+            &base_identity.content_hash,
+            &locked.content_hash,
+        ));
+    }
+    super::constraints::validate(&registry, &writes)?;
     let mut originals = BTreeMap::<PathBuf, Option<Vec<u8>>>::new();
     for path in writes.keys() {
         originals.insert(path.clone(), fs::read(path).ok());

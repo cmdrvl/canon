@@ -53,9 +53,10 @@ struct Profile {
     discovery: Option<DiscoverySettings>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DiscoverySettings {
+    bridge: Option<Bridge>,
     #[serde(default)]
     expand_accepted_neighbors: bool,
     max_pair_checks: usize,
@@ -63,6 +64,14 @@ struct DiscoverySettings {
     review_slots: usize,
     min_shared_neighbors: usize,
     overlap: Overlap,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bridge {
+    relation: String,
+    direction: Direction,
+    role: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -308,7 +317,7 @@ struct DatedPath<'a> {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct DatedSpan {
+pub(super) struct DatedSpan {
     start: Option<String>,
     end: Option<String>,
     start_inclusive: bool,
@@ -317,7 +326,7 @@ struct DatedSpan {
 }
 
 impl DatedSpan {
-    fn from_validity(validity: &Validity) -> Option<Self> {
+    pub(super) fn from_validity(validity: &Validity) -> Option<Self> {
         let (start, end, start_inclusive, end_inclusive) = match validity {
             Validity::Unknown => return None,
             Validity::Instant { at } => (Some(at.as_str()), Some(at.as_str()), true, true),
@@ -353,7 +362,40 @@ impl DatedSpan {
         })
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
+    fn intersection(&self, other: &Self) -> Option<Validity> {
+        if !self.overlaps(other) {
+            return None;
+        }
+        let start = self.start.clone().max(other.start.clone());
+        let end = match (&self.end, &other.end) {
+            (Some(a), Some(b)) => Some(a.min(b).clone()),
+            (a, b) => a.clone().or_else(|| b.clone()),
+        };
+        let start_inclusive = [self, other]
+            .iter()
+            .all(|span| span.start != start || span.start_inclusive);
+        let end_inclusive = [self, other]
+            .iter()
+            .all(|span| span.end != end || span.end_inclusive);
+        Some(Validity::Interval {
+            interval: TimeInterval {
+                start_at: start,
+                end_at: end,
+                start_bound: if start_inclusive {
+                    IntervalBoundary::Inclusive
+                } else {
+                    IntervalBoundary::Exclusive
+                },
+                end_bound: if end_inclusive {
+                    IntervalBoundary::Inclusive
+                } else {
+                    IntervalBoundary::Exclusive
+                },
+            },
+        })
+    }
+
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
         let precedes = |left: &Self, right: &Self| {
             left.end
                 .as_ref()
@@ -379,7 +421,7 @@ impl RelationshipIndex {
         subject_node: impl Fn(&str) -> Option<&'a str>,
         eligible: impl Fn(&str, &str) -> bool,
     ) -> Result<(Vec<EvidenceRecord>, RelationshipDiscovery), Refusal> {
-        let settings = self.discovery.ok_or_else(|| {
+        let settings = self.discovery.as_ref().ok_or_else(|| {
             refusal("Supply a relationship profile with a discovery section to solve")
         })?;
         let mut postings = Vec::new();
@@ -546,6 +588,12 @@ impl RelationshipIndex {
                 if let Some(proof) = &entry.left.neighbor.proof {
                     path["binding_proof"] = json!(proof);
                 }
+                for (side, witness) in [("left_bridge", entry.left), ("right_bridge", entry.right)]
+                {
+                    if let Some(bridge) = witness.provenance.get("bridge") {
+                        path[side] = bridge.clone();
+                    }
+                }
                 path
             })
             .collect::<Vec<_>>();
@@ -619,10 +667,82 @@ impl RelationshipIndex {
                 .collect(),
             observations_generation: solve.inputs.observations_generation.clone(),
             evidence_generation: solve.inputs.evidence_generation.clone(),
-            discovery: profile.discovery,
+            discovery: profile.discovery.clone(),
             profile_hash: String::new(),
             registry_definition_hashes: BTreeMap::new(),
         }
+    }
+
+    /// Expand only original, grounded observations. Never walk a derived
+    /// witness again or use a session-local candidate as a committed edge.
+    fn expand_bridge(&mut self, bridge: &Bridge) -> Result<(), Refusal> {
+        let mut expanded = Vec::new();
+        let budget = self
+            .discovery
+            .as_ref()
+            .expect("discovery enabled")
+            .max_pair_checks;
+        let mut checks = 0;
+        for path in &self.paths {
+            if path.observation_id.is_none() || path.neighbor.status != "bound" {
+                continue;
+            }
+            let Some(neighbor) = &path.neighbor.canonical else {
+                continue;
+            };
+            let Some(dates) = DatedSpan::from_validity(&path.validity) else {
+                continue;
+            };
+            let Some(edges) = self.by_subject.get(neighbor) else {
+                continue;
+            };
+            for &i in edges {
+                let edge = &self.paths[i];
+                if edge.observation_id.is_some()
+                    || edge.direction != bridge.direction
+                    || edge.relation != bridge.relation
+                    || edge.role != bridge.role
+                    || edge.provenance["source"]["closure_hash"].as_str().is_none()
+                    || edge.provenance["source"]["outcome_ref"].as_str().is_none()
+                {
+                    continue;
+                }
+                let Some(target) = &edge.neighbor.canonical else {
+                    continue;
+                };
+                if target == neighbor || path.subject.as_ref() == Some(target) {
+                    continue;
+                }
+                checks += 1;
+                if checks > budget {
+                    return Err(refusal("Relationship bridge exceeds max_pair_checks"));
+                }
+                let Some(validity) = DatedSpan::from_validity(&edge.validity)
+                    .and_then(|span| dates.intersection(&span))
+                else {
+                    continue;
+                };
+                let mut derived = path.clone();
+                derived.witness_id = hash_bytes(
+                    &serde_json::to_vec(&(&path.witness_id, &edge.witness_id))
+                        .expect("witness IDs serialize"),
+                );
+                derived.neighbor = edge.neighbor.clone();
+                derived.validity = validity;
+                derived.provenance["bridge"] = json!({"from":neighbor,"via":edge.witness_id,
+                    "relation":edge.relation,"direction":edge.direction,
+                    "relation_id":edge.provenance["relation_id"],"closure_hash":edge.provenance["source"]["closure_hash"],
+                    "outcome_ref":edge.provenance["source"]["outcome_ref"]});
+                if let Some(role) = &edge.role {
+                    derived.provenance["bridge"]["role"] = json!(role);
+                }
+                expanded.push(derived);
+            }
+        }
+        for path in expanded {
+            self.insert(path);
+        }
+        Ok(())
     }
 
     fn insert(&mut self, path: RelationshipWitness) {
@@ -710,6 +830,7 @@ impl RelationshipIndex {
 }
 
 struct RegistryView {
+    bindings: registry::relations::Bindings,
     metadata: SessionSolveRegistry,
     path: std::path::PathBuf,
     definition_hash: String,
@@ -882,12 +1003,15 @@ fn validate_profile(profile: &Profile) -> Result<(), Refusal> {
             "Relationship profiles need a positive max_posting_size and max_paths between 1 and 1000",
         ));
     }
-    if let Some(discovery) = profile.discovery
+    if let Some(discovery) = &profile.discovery
         && (discovery.max_pair_checks == 0
             || discovery.max_candidates == 0
             || discovery.review_slots == 0
             || discovery.review_slots > discovery.max_candidates
-            || discovery.min_shared_neighbors < 2)
+            || discovery.min_shared_neighbors < 2
+            || discovery.bridge.as_ref().is_some_and(|b| {
+                b.relation.trim().is_empty() || b.role.as_ref().is_some_and(|r| r.trim().is_empty())
+            }))
     {
         return Err(refusal(
             "Relationship discovery needs positive work and candidate limits, review_slots within max_candidates, and at least two shared neighbors",
@@ -991,6 +1115,7 @@ fn load_registries(manifest: &SessionManifest) -> Result<BTreeMap<String, Regist
             Ok((
                 binding.kind.clone(),
                 RegistryView {
+                    bindings: registry::relations::Bindings::load(&path)?,
                     metadata,
                     path,
                     definition_hash,
@@ -1025,7 +1150,7 @@ fn load_rows(snapshot: &EntityPublicationSnapshot) -> Result<BTreeMap<String, Va
     Ok(rows)
 }
 
-fn restricted(row: &Value) -> bool {
+pub(super) fn restricted(row: &Value) -> bool {
     row.get("sensitivity")
         .or_else(|| row["source"].get("sensitivity"))
         .and_then(Value::as_str)
@@ -1090,7 +1215,16 @@ fn persisted_path(
                 endpoint.display = Some(raw.to_string());
                 endpoint
             },
-            |(kind, registry)| registry.canonical(kind, id),
+            |(kind, registry)| {
+                let endpoint = crate::temporal::relation::RelationEndpoint {
+                    identity_id: id.to_string(),
+                    entity_type: entity_type.clone(),
+                };
+                match registry.bindings.resolve(&endpoint) {
+                    Ok(resolved) => registry.canonical(kind, &resolved),
+                    Err(reason) => BoundEndpoint::unseen(kind, reason),
+                }
+            },
         )
     };
     let subject = canonical(&fact.subject.identity_id, &fact.subject.entity_type);
@@ -1298,6 +1432,7 @@ pub(crate) fn load_relationship_index(
     let mut index = RelationshipIndex::new(&profile, solve);
     if profile
         .discovery
+        .as_ref()
         .is_some_and(|d| d.expand_accepted_neighbors)
     {
         index.neighbor_bindings = bindings;
@@ -1454,7 +1589,11 @@ pub(crate) fn load_relationship_index(
         let path = registry.path.join("relations.jsonl");
         match fs::read(&path) {
             Ok(bytes) => {
-                for fact in crate::session::parse_relation_lines(&bytes, &path)? {
+                for (i, fact) in crate::session::parse_relation_lines(&bytes, &path)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    registry.bindings.check(&registry.path, &fact, i + 1)?;
                     if fact.provenance.fragment.as_ref().is_some_and(|fragment| {
                         fact.provenance.source_system == "canon.entity.session"
                             && fragment.split(',').all(|id| recovered.contains(id))
@@ -1478,6 +1617,13 @@ pub(crate) fn load_relationship_index(
         {
             return Err(refusal("Registry changed during relationship inspection"));
         }
+    }
+    if let Some(bridge) = profile
+        .discovery
+        .as_ref()
+        .and_then(|settings| settings.bridge.as_ref())
+    {
+        index.expand_bridge(bridge)?;
     }
     Ok(index)
 }

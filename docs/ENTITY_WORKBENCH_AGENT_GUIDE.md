@@ -480,6 +480,23 @@ to evaluate additional observation/assertion rows in an isolated copy; it
 returns only changed edge states and rejected rows and never changes the source
 session.
 
+### Compare observations within a declared scope
+
+In a session derive profile, add `attribute_conflict` to `evidence.cannot_link` with a single `params.scoped` JSON string. This rule compares observations before name blocking. Each row must pass every filter independently and have a complete group, a comparable date window and an origin. The following example compares percentage values at the same instant.
+
+```yaml
+- op: attribute_conflict
+  params:
+    scoped: >-
+      {"version":"canon.session.scoped_conflict.v1","id":"terms",
+       "group_by":["/context/book","/attrs/currency"],
+       "when":{"/context/status":"open"},"time":{"kind":"instant","field":"/context/as_of"},
+       "field":"/attrs/quote","ignored":["unknown"],
+       "comparison":{"kind":"minimum_bps","minimum":50,"unit":"percent"},"max_pair_checks":10000}
+```
+
+The minimum includes equality. Units are `percent`, `fraction` and `basis_points`. For categories use `{"kind":"disjoint","groups":[["a","b"],["c"]]}`. Use `{"kind":"interval","start":"/context/from","end":"/context/until"}` for half-open windows. Only overlapping windows of equal precision qualify. A conflict produces a distinct assertion with the two observation IDs, origins, windows, values and comparator. The report gives eligible and excluded row counts, compared and conflicting pairs, and unresolved inputs. Exceeding the work limit refuses the derivation.
+
 ### Inspect relationship witnesses
 
 Copy the [supplier relationship profile](../scripts/entity_sessions/supplier_relationships.yaml)
@@ -525,6 +542,8 @@ reported with its degree omissions before any candidate expansion.
 `max_paths` caps the displayed paths for the selected seed.
 
 ### Find alternate spellings from shared relationships
+
+To examine one additional committed edge from a grounded neighbor, add `bridge: {relation: member_of, direction: outgoing}` under `discovery`. Set `role` when the edge carries a role. The path must have a committed outcome and closure and overlap the observation window. The evidence retains the intermediate endpoint, edge and closure. The extra hop supplies a review candidate only.
 
 Continue the supplier example in the same directory. Each neighbor ID has two
 scoped spellings, and the two suppliers use different names and customer keys.

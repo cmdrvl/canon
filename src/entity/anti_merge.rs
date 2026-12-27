@@ -52,6 +52,7 @@ pub enum AttributeConflictComparison {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BasisPointScale {
+    BasisPoints,
     Percent,
     Unit,
 }
@@ -375,6 +376,9 @@ fn comparison_name(comparison: AttributeConflictComparison) -> &'static str {
     match comparison {
         AttributeConflictComparison::Date => "date",
         AttributeConflictComparison::DecimalBasisPoints {
+            scale: BasisPointScale::BasisPoints,
+        } => "decimal_bps",
+        AttributeConflictComparison::DecimalBasisPoints {
             scale: BasisPointScale::Percent,
         } => "decimal_bps_percent",
         AttributeConflictComparison::DecimalBasisPoints {
@@ -457,6 +461,15 @@ impl FixedDecimal {
         tolerance_bps: u32,
         scale: BasisPointScale,
     ) -> Result<bool, StructuredAntiMergeError> {
+        Ok(self.compare_basis_points(other, tolerance_bps, scale)? != std::cmp::Ordering::Greater)
+    }
+
+    fn compare_basis_points(
+        self,
+        other: Self,
+        tolerance_bps: u32,
+        scale: BasisPointScale,
+    ) -> Result<std::cmp::Ordering, StructuredAntiMergeError> {
         let common_scale = self.scale.max(other.scale);
         let left = scale_decimal(self, common_scale, "basis_point_compare")?;
         let right = scale_decimal(other, common_scale, "basis_point_compare")?;
@@ -465,6 +478,7 @@ impl FixedDecimal {
             .and_then(i128::checked_abs)
             .ok_or_else(|| anti_merge_error("basis_point_compare", "decimal_overflow"))?;
         let multiplier = match scale {
+            BasisPointScale::BasisPoints => 1_i128,
             BasisPointScale::Percent => 100_i128,
             BasisPointScale::Unit => 10_000_i128,
         };
@@ -475,8 +489,19 @@ impl FixedDecimal {
         let scaled_tolerance = i128::from(tolerance_bps)
             .checked_mul(factor)
             .ok_or_else(|| anti_merge_error("tolerance_bps", "decimal_overflow"))?;
-        Ok(scaled_difference <= scaled_tolerance)
+        Ok(scaled_difference.cmp(&scaled_tolerance))
     }
+}
+
+pub(super) fn at_least_basis_points(
+    left: &str,
+    right: &str,
+    minimum: u32,
+    scale: BasisPointScale,
+) -> Option<bool> {
+    let left = FixedDecimal::parse_optional(left, "left_value").ok()??;
+    let right = FixedDecimal::parse_optional(right, "right_value").ok()??;
+    Some(left.compare_basis_points(right, minimum, scale).ok()? != std::cmp::Ordering::Less)
 }
 
 fn scale_decimal(

@@ -1186,7 +1186,7 @@
       "alternate_output_schemas": [
         "text/plain"
       ],
-      "description": "Apply reviewer-written corrections as one new registry version: merge two canonical IDs (the retired ID keeps resolving to the survivor as a SUPERSEDED_ID_ALIAS), detach an alias or key from an ID, split one ID into two, remove a cannot-link from registry memory, or supersede (record succession, not sameness: the old ID keeps its own entries and answers lookups as itself with a succession block naming superseded_by and the chain to the active end; named spellings move to the successor; needs a named human reviewer, evidence ids, a succession kind merged_into and an effective_date stated by the evidence); each is recorded with its closure in corrections.jsonl and never automatic",
+      "description": "Apply reviewer-written corrections as one new registry version: merge two canonical IDs (the retired ID keeps resolving to the survivor as a SUPERSEDED_ID_ALIAS), detach an alias or key from an ID, split one ID into two or more mutually distinct partitions, set or retire an identity policy, repair reviewed relation loops, remove a cannot-link from registry memory, or supersede (record succession, not sameness: the old ID keeps its own entries and answers lookups as itself with a succession block naming superseded_by and the chain to the active end; named spellings move to the successor; needs a named human reviewer, evidence ids, a succession kind merged_into and an effective_date stated by the evidence); each is recorded with its closure in corrections.jsonl and never automatic",
       "exit_codes": {
         "0": {
           "domain": "positive",
@@ -1861,7 +1861,7 @@
       "usage": "canon registry init --registry <DIR> --registry-id <ID> --prefix <PREFIX> [--zero-pad <N>] [--description <TEXT>] [--emit json|summary | --json]"
     },
     {
-      "description": "Export a versioned flat registry into deterministic downstream artifacts without changing lookup semantics: dbt-seed writes a context-scoped CSV seed by default or Parquet with --parquet plus optional dbt scaffolds; key-crosswalk writes CSV by default or Parquet with --parquet; search-index writes a self-describing SQLite artifact with entities, aliases, external keys, scoring metadata, normalization metadata, canonical IRIs, and entity context; entity-card writes one bounded JSON document per canonical ID; lookup-snapshot writes the whole lookup index as one JSON document for in-memory lookup and takes no filters",
+      "description": "Export a versioned flat registry into deterministic downstream artifacts without changing lookup semantics: dbt-seed writes a context-scoped CSV seed by default or Parquet with --parquet plus optional dbt scaffolds; key-crosswalk writes CSV by default or Parquet with --parquet; relations-seed exports each validated directed fact with raw and resolved endpoints and provenance as CSV or Parquet with optional dbt schema; search-index writes a self-describing SQLite artifact with entities, aliases, external keys, scoring metadata, normalization metadata, canonical IRIs, and entity context; entity-card writes one bounded JSON document per canonical ID; lookup-snapshot writes the whole lookup index as one JSON document for in-memory lookup and takes no filters",
       "exit_codes": {
         "0": {
           "domain": "positive",
@@ -1876,7 +1876,7 @@
       "next_command": "canon registry audit <SEED> --registry <DIR> --column <COL> --emit json",
       "options": [
         {
-          "description": "Export format: dbt-seed, search-index, key-crosswalk, entity-card, lookup-snapshot or link-evidence",
+          "description": "Export format: dbt-seed, search-index, key-crosswalk, relations-seed, entity-card, lookup-snapshot or link-evidence",
           "flag": "--format",
           "name": "format",
           "required": true,
@@ -1898,7 +1898,7 @@
         },
         {
           "default": false,
-          "description": "Write dbt-seed or key-crosswalk output as deterministic Parquet; CSV is the default and other formats refuse this flag",
+          "description": "Write dbt-seed, key-crosswalk or relations-seed output as deterministic Parquet; CSV is the default and other formats refuse this flag",
           "flag": "--parquet",
           "name": "parquet",
           "type": "boolean"
@@ -2032,7 +2032,7 @@
         "writes_work_dir": false
       },
       "status": "implemented",
-      "usage": "canon registry export --format dbt-seed|search-index|key-crosswalk|entity-card|lookup-snapshot|link-evidence (--registry <DIR>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]"
+      "usage": "canon registry export --format dbt-seed|search-index|key-crosswalk|relations-seed|entity-card|lookup-snapshot|link-evidence (--registry <DIR>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]"
     },
     {
       "description": "List providers available for registry materialization or candidate search; matches the top-level providers catalog in this manifest",
@@ -4129,7 +4129,7 @@
       "canon registry search --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]",
       "canon registry search-evidence --observations <JSONL> --profile <YAML> --cache <DIR> [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]",
       "canon registry init --registry <DIR> --registry-id <ID> --prefix <PREFIX> [--zero-pad <N>] [--description <TEXT>] [--emit json|summary | --json]",
-      "canon registry export --format dbt-seed|search-index|key-crosswalk|entity-card|lookup-snapshot|link-evidence (--registry <DIR>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]",
+      "canon registry export --format dbt-seed|search-index|key-crosswalk|relations-seed|entity-card|lookup-snapshot|link-evidence (--registry <DIR>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]",
       "canon registry next-id [PREFIX] --registry <DIR> [--zero-pad <N>] [--emit plain|json | --json]",
       "canon registry check-id <ID> [--registry <DIR> | --registries <MAP_YAML>] [--emit json|summary | --json]",
       "canon registry identity --registry <DIR> [--ref <REF>] [--emit json|summary | --json]",

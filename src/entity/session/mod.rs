@@ -505,7 +505,13 @@ fn compute_solve(
     let mut held_keys = settle::HeldKeys::new();
     // Values an earlier session's review left ambiguous.
     let mut ambiguities = settle::Ambiguities::new();
+    let mut identity_policies = BTreeMap::new();
     for registry_binding in &manifest.registries {
+        if let Some(policy) =
+            registry::constraints::SolverPolicy::load(Path::new(&registry_binding.path))?
+        {
+            identity_policies.insert(registry_binding.kind.clone(), policy);
+        }
         let scoped_observations = observations
             .iter()
             .filter(|observation| observation.entity_type == registry_binding.kind)
@@ -1269,6 +1275,22 @@ fn compute_solve(
             .iter()
             .any(|key| relation_suppressed_nodes.contains(key));
         let mut conflict_reasons = Vec::new();
+        let policy_conflict = identity_policies.get(&node_entity_type(&member_keys[0])).and_then(|policy| {
+            let tier = if all_tier_a || !has_positive { "A" } else { "B" };
+            let rows = member_nodes.iter().flat_map(|node| {
+                    let surface = (!node.observation_ids.is_empty() && !node.surface.starts_with("registry:")).then(|| {
+                    json!({"input":node.surface,"rule_id":format!("SESSION_TIER_{tier}")})
+                });
+                let keys = node.observed_keys.iter().flat_map(|(namespace, values)| {
+                    values.iter().map(move |value| json!({"input":value,"rule_id":format!("SESSION_KEY_{}",namespace.to_ascii_uppercase())}))
+                });
+                surface.into_iter().chain(keys)
+            });
+            policy.conflict(&incumbent_ids, rows)
+        });
+        if let Some(reason) = &policy_conflict {
+            conflict_reasons.push(reason.clone());
+        }
         if incumbent_ids.len() > 1 {
             conflict_reasons.push("incumbent_conflict".to_string());
         }
@@ -1335,6 +1357,8 @@ fn compute_solve(
                     joining.len()
                 ),
             )
+        } else if let Some(reason) = policy_conflict {
+            ("contradiction", None, reason)
         } else if related_not_same {
             ("contradiction", None, "related_not_same".to_string())
         } else if registry_cannot_link {
@@ -5333,6 +5357,7 @@ fn read_related_registry_pairs(
             "Repair relations.jsonl, then rerun canon session solve",
         )
     })?;
+    let bindings = registry::relations::Bindings::load(registry_path)?;
     let mut pairs = BTreeSet::new();
     for (line, value) in text.lines().enumerate() {
         if value.trim().is_empty() {
@@ -5352,6 +5377,10 @@ fn read_related_registry_pairs(
                 "Repair relations.jsonl, then rerun canon session solve",
             )
         })?;
+        bindings.check(registry_path, &fact, line + 1)?;
+        if !bindings.is_local(&fact.subject) || !bindings.is_local(&fact.object) {
+            continue;
+        }
         let (relation_name, vocabulary) = match &fact.relation {
             RelationKindRef::Extension {
                 value, vocabulary, ..
@@ -5371,8 +5400,8 @@ fn read_related_registry_pairs(
             continue;
         }
         pairs.insert(ordered_pair(
-            &fact.subject.identity_id,
-            &fact.object.identity_id,
+            &bindings.resolve(&fact.subject).expect("checked"),
+            &bindings.resolve(&fact.object).expect("checked"),
         ));
     }
     Ok(pairs)

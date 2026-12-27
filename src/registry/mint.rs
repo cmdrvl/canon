@@ -475,6 +475,9 @@ fn commit_planned_writes_locked(
         }
     }
 
+    let mut proposed = alias_writes.iter().cloned().collect::<BTreeMap<_, _>>();
+    proposed.insert(registry_path.to_path_buf(), registry_bytes.to_vec());
+    super::constraints::validate(registry_dir, &proposed)?;
     for (path, bytes) in alias_writes {
         if let Err(error) = add_entry::write_atomic(path, bytes) {
             restore_originals(&originals)?;
@@ -608,6 +611,7 @@ pub(crate) struct RegistryTypedAgentIds {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RegistryTypedWriteRequest {
+    pub(crate) relations: Vec<crate::session::SessionCommitRelation>,
     pub registry: PathBuf,
     pub prefix: Option<String>,
     pub zero_pad: Option<usize>,
@@ -1151,6 +1155,28 @@ pub(crate) fn commit_typed_entries(
     if !all_aliases.is_empty() {
         touched_files.push("registry.json".to_string());
     }
+    if !request.relations.is_empty() {
+        let allocated = minted
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .group_key
+                    .strip_prefix("new:")
+                    .map(|key| (key.to_string(), entry.canonical_id.clone()))
+            })
+            .collect();
+        let initial_grain = request
+            .grain
+            .as_deref()
+            .or_else(|| minted.first().map(|entry| entry.canonical_type.as_str()))
+            .unwrap_or_default();
+        crate::session::preflight_relations(
+            &request.registry,
+            &request.relations,
+            &allocated,
+            initial_grain,
+        )?;
+    }
     let mut output = RegistryTypedWriteOutput {
         registry: RegistryAddEntryRegistry {
             id: registry_meta.id,
@@ -1290,6 +1316,7 @@ pub fn mint_batch(request: RegistryMintBatchRequest) -> Result<RegistryMintBatch
     }
     let registry = request.registry.clone();
     let typed = commit_typed_entries(RegistryTypedWriteRequest {
+        relations: Vec::new(),
         registry,
         prefix: request.prefix,
         zero_pad: None,

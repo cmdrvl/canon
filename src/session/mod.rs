@@ -1645,6 +1645,7 @@ pub fn commit(request: SessionCommitRequest) -> Result<SessionCommitOutput, Refu
     } else {
         Some(registry::commit_typed_entries(
             registry::RegistryTypedWriteRequest {
+                relations: request.relations.clone(),
                 registry: registry_path.to_path_buf(),
                 prefix: numbered_prefix,
                 zero_pad: numbered_zero_pad,
@@ -2486,6 +2487,33 @@ fn current_registry_summary(
     })
 }
 
+pub(crate) fn preflight_relations(
+    root: &Path,
+    relations: &[SessionCommitRelation],
+    allocated: &BTreeMap<String, String>,
+    initial_grain: &str,
+) -> Result<(), Refusal> {
+    let mut bindings = registry::relations::Bindings::load(root)?;
+    bindings.set_initial_grain(initial_grain);
+    bindings.include_ids(allocated.values());
+    let mut facts = Vec::new();
+    let path = root.join("relations.jsonl");
+    if path.exists() {
+        let bytes = fs::read(&path).map_err(|e| relation_refusal(e.to_string(), false))?;
+        facts = parse_relation_lines(&bytes, &path)?;
+    }
+    for relation in relations {
+        if let Some(fact) = build_relation_fact(relation, "preview", allocated, None)? {
+            facts.push(fact);
+        }
+    }
+    for (i, fact) in facts.iter().enumerate() {
+        bindings.check(root, fact, i + 1)?;
+    }
+    finalize_relations(facts).map_err(|e| relation_refusal(e.to_string(), false))?;
+    Ok(())
+}
+
 fn write_relation_sidecar(
     registry_path: &Path,
     session_id: &str,
@@ -2548,6 +2576,10 @@ fn write_relation_sidecar(
         .iter()
         .filter(|fact| !existing_ids.contains(&fact.relation_id))
         .count();
+    let bindings = registry::relations::Bindings::load(registry_path)?;
+    for (i, fact) in facts.iter().enumerate() {
+        bindings.check(registry_path, fact, i + 1)?;
+    }
     if written == 0 {
         return Ok(0);
     }

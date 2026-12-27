@@ -221,6 +221,53 @@ fn count(output: &Value, kind: &str) -> u64 {
 }
 
 #[test]
+fn scoped_conflicts_use_raw_rows_and_inclusive_thresholds_outside_name_blocks() {
+    let case = init(RULES);
+    let mut rows = Vec::new();
+    for (id, surface, rate, date, state) in [
+        ("a", "Mercury", "1.00", "2026-04-01", "open"),
+        ("b", "Zinc", "1.50", "2026-04-01", "open"),
+        ("c", "Lead", "1.49", "2026-04-01", "open"),
+        ("d", "Copper", "9.99", "2026-04-02", "open"),
+        ("e", "Iron", "9.99", "2026-04-01", "closed"),
+    ] {
+        let mut row = observation(id, id, surface, json!({"cik":"100"}));
+        row["context"] = json!({"period":date,"group":"X","state":state});
+        row["attrs"] = json!({"quote":rate});
+        rows.push(row);
+    }
+    case.ingest(&rows);
+    let rule = json!({"version":"canon.session.scoped_conflict.v1","id":"pricing",
+        "group_by":["/context/group"],"when":{"/context/state":"open"},
+        "time":{"kind":"instant","field":"/context/period"},"field":"/attrs/quote",
+        "comparison":{"kind":"minimum_bps","minimum":50,"unit":"percent"},"max_pair_checks":6});
+    let config = profile(
+        EXACT_SUPPORT,
+        &format!("    - op: attribute_conflict\n      params:\n        scoped: '{rule}'"),
+        EXACT_BLOCK,
+        "",
+    );
+    let result = case.derive(&config, 0);
+    assert_eq!(
+        result["scoped_conflicts"]["pricing"]["compared"], 3,
+        "{result}"
+    );
+    assert_eq!(result["scoped_conflicts"]["pricing"]["conflicted"], 1);
+    assert_eq!(count(&result, "distinct"), 1);
+    let solve = case.solve();
+    assert!(solve.to_string().contains("contradiction"), "{solve}");
+    assert_eq!(
+        case.derive(&config, 0)["records_digest"],
+        result["records_digest"]
+    );
+    let refusal = case.derive(
+        &config.replace("\"max_pair_checks\":6", "\"max_pair_checks\":1"),
+        2,
+    );
+    assert!(refusal.to_string().contains("budget"), "{refusal}");
+}
+
+#[test]
 fn an_exact_view_on_a_normalised_name_derives_name_equivalent_and_the_session_accepts_it() {
     let case = init(RULES);
     case.ingest(&[

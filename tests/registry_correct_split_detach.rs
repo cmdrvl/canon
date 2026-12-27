@@ -290,6 +290,439 @@ fn id_of<'a>(rows: &'a [Value], input: &str) -> Option<&'a str> {
 }
 
 #[test]
+fn declared_identity_rules_survive_four_finance_shapes_and_fresh_replay() {
+    let shapes = [
+        (
+            "facility",
+            "affiliate_of",
+            "Term A|senior",
+            "Term B|senior",
+            "Term B|junior",
+            "Term C|?",
+            "|",
+            1,
+            "senior",
+            "junior",
+            "?",
+        ),
+        (
+            "security",
+            "part_of",
+            "2028~fixed",
+            "2030~fixed",
+            "2030~variable",
+            "2030~nil",
+            "~",
+            1,
+            "fixed",
+            "variable",
+            "nil",
+        ),
+        (
+            "share",
+            "parent_of",
+            "I;Alpha",
+            "I;Beta",
+            "R;Beta",
+            "xx;Gamma",
+            ";",
+            0,
+            "I",
+            "R",
+            "xx",
+        ),
+        (
+            "legal",
+            "affiliate_of",
+            "Trust^Oy",
+            "Trust^AB",
+            "Company^AB",
+            "-^AB",
+            "^",
+            0,
+            "Trust",
+            "Company",
+            "-",
+        ),
+    ];
+    for (
+        shape,
+        relation,
+        first,
+        second,
+        other,
+        unknown,
+        delimiter,
+        slot,
+        same,
+        different,
+        ignored,
+    ) in shapes
+    {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let registry = root.join("registry");
+        let rows = [
+            observation("a", "one", first, json!({"cik":"111"})),
+            observation("b", "two", second, json!({"cik":"111"})),
+            observation("c", "three", other, json!({"cik":"444"})),
+            observation("d", "four", unknown, json!({})),
+        ];
+        let mut related = evidence("related", "a", "c", "filing");
+        related["basis"] = json!({"relation":relation,"subject":"a"});
+        let (session, initial) = session_in(root, "initial", &registry, &rows, &[related]);
+        let commit = |version: &str, exit| {
+            run_json(
+                &["session", "commit", p(&session), "--next-version", version],
+                exit,
+            )
+        };
+        let hash = || {
+            canon::registry::registry_identity(&registry)
+                .unwrap()
+                .content_hash
+        };
+        let file = write_jsonl(
+            root,
+            "rules.jsonl",
+            &[correction(json!({"op":"set_identity_policy","policy":{
+                "version":"canon.registry.identity_policy.v1","dimensions":{(shape):{"disjoint":[[same],[different]],"ignored":[ignored]}},
+                "projections":[{"format":"delimited","rule_id":"SESSION_TIER_A","delimiter":delimiter,"escape":"\\","widths":[2],"slots":{(shape):slot}}]
+            }}))],
+        );
+        let base = hash();
+        let preview = correct(
+            &registry,
+            &file,
+            "0.2.0",
+            &["--expect-base", &base, "--dry-run"],
+            0,
+        );
+        assert_eq!(hash(), base);
+        assert_eq!(
+            correct(&registry, &file, "0.2.0", &["--expect-base", &base], 0)["corrections"],
+            preview["corrections"]
+        );
+        let prior = tree(&registry);
+        commit("0.3.0", 2);
+        assert_eq!(prior, tree(&registry));
+        let solve = || {
+            run_json(
+                &[
+                    "session",
+                    "solve",
+                    p(&session),
+                    "--rules",
+                    p(&root.join("rules.yaml")),
+                ],
+                0,
+            )
+        };
+        let updated = solve();
+        assert_eq!(initial["clusters"], updated["clusters"], "{shape}");
+        commit("0.3.0", 0);
+        let aliases = entries(&registry);
+        let id = id_of(&aliases, first).unwrap();
+        assert_eq!(id_of(&aliases, second), Some(id), "{shape} missed equality");
+        assert_ne!(
+            id_of(&aliases, other).unwrap(),
+            id,
+            "{shape} false co-cluster"
+        );
+        assert_eq!(
+            id_of(&aliases, unknown),
+            None,
+            "{shape} expected abstention"
+        );
+        let edge = root.join("edges.csv");
+        let report = run_json(
+            &[
+                "registry",
+                "export",
+                "--format",
+                "relations-seed",
+                "--registry",
+                p(&registry),
+                "--out",
+                p(&edge),
+                "--json",
+            ],
+            0,
+        );
+        assert_eq!(report["relations"]["facts"], 1, "{shape}");
+        let before = tree(&registry);
+        let incompatible = format!("novel{delimiter}{different}");
+        let incompatible = if slot == 0 {
+            format!("{different}{delimiter}novel")
+        } else {
+            incompatible
+        };
+        let refusal = run_json(
+            &[
+                "registry",
+                "add-entry",
+                "--registry",
+                p(&registry),
+                "--alias-file",
+                "aliases.json",
+                "--canonical-type",
+                "organisation",
+                "--canonical-id",
+                id,
+                "--rule-id",
+                "SESSION_TIER_A",
+                "--input",
+                &incompatible,
+                "--no-lint",
+                "--bump",
+                "patch",
+            ],
+            2,
+        );
+        assert!(
+            refusal.to_string().contains("slot_invariant_conflict"),
+            "{shape} {refusal}"
+        );
+        assert_eq!(tree(&registry), before);
+        let mut shuffled = rows.clone();
+        shuffled.reverse();
+        let (_, fresh) = session_in(root, "later", &registry, &shuffled, &[]);
+        assert!(
+            !fresh.to_string().contains("slot_invariant_conflict"),
+            "{shape} {fresh}"
+        );
+        let conflicting = [
+            observation("x", "one", first, json!({"cik":"111"})),
+            observation("y", "two", &incompatible, json!({"cik":"111"})),
+        ];
+        let (_, conflict) = session_in(root, "conflict", &registry, &conflicting, &[]);
+        assert!(
+            conflict.to_string().contains("slot_invariant_conflict"),
+            "{shape} {conflict}"
+        );
+        // Allocate two children under the same review, and move only the
+        // selected directed endpoint. Its source authority must survive.
+        let additional = if slot == 0 {
+            format!("{same}{delimiter}extra")
+        } else {
+            format!("extra{delimiter}{same}")
+        };
+        run_json(
+            &[
+                "registry",
+                "add-entry",
+                "--registry",
+                p(&registry),
+                "--alias-file",
+                "aliases.json",
+                "--canonical-type",
+                "organisation",
+                "--canonical-id",
+                id,
+                "--rule-id",
+                "SESSION_TIER_A",
+                "--input",
+                &additional,
+                "--bump",
+                "patch",
+            ],
+            0,
+        );
+        let sidecar = registry.join("relations.jsonl");
+        let fact: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        let selected = json!({"relation_id":fact["relation_id"],"endpoint":"subject"});
+        let partition = correction(json!({"op":"split","canonical_id":id,"partitions":[
+            {"inputs":[second],"relations":[selected]}, {"inputs":[additional]}
+        ]}));
+        let file = write_jsonl(root, "partition.jsonl", &[partition]);
+        let base = hash();
+        let version = "0.4.0";
+        let preview = correct(
+            &registry,
+            &file,
+            version,
+            &["--expect-base", &base, "--dry-run"],
+            0,
+        );
+        let applied = correct(&registry, &file, version, &["--expect-base", &base], 0);
+        assert_eq!(preview["corrections"], applied["corrections"]);
+        let moved: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(
+            moved["subject"]["identity_id"],
+            applied["corrections"][0]["details"]["target_ids"][0]
+        );
+        assert_eq!(moved["object"], fact["object"]);
+        assert_eq!(moved["provenance"], fact["provenance"]);
+        assert_ne!(moved["relation_id"], fact["relation_id"]);
+        assert_eq!(
+            run_json(&["registry", "lint", p(&registry)], 0)["summary"]["errors"],
+            0
+        );
+        let (_, siblings) = session_in(
+            root,
+            "siblings",
+            &registry,
+            &[
+                observation("l", "one", second, json!({})),
+                observation("r", "two", &additional, json!({})),
+            ],
+            &[evidence("asserted_alias", "l", "r", "review")],
+        );
+        assert!(
+            siblings.to_string().contains("registry_cannot_link"),
+            "{siblings}"
+        );
+        eprintln!(
+            "{shape} expected equalities=1 missed=0 distinct=1 false co-clusters=0 unresolved=1 rejected writes=1"
+        );
+    }
+}
+
+#[test]
+fn partition_review_excludes_every_sibling_pair_and_replays_once() {
+    for n in [2, 3] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let registry = two_entities_in_one_id(root);
+        let base = || {
+            canon::registry::registry_identity(&registry)
+                .unwrap()
+                .content_hash
+        };
+        let hash = base();
+        let snapshot = tree(&registry);
+        let mut targets = vec![
+            json!({"inputs":["Apex Capital LLC"]}),
+            json!({"inputs":["Apex Capital, L.L.C."]}),
+        ];
+        if n == 3 {
+            targets.push(json!({"keys":[{"namespace":"cik","value":"444"}]}));
+        }
+        let partition = |parts: &[Value]| {
+            correction(json!({"op":"split","canonical_id":"ORG-001","partitions":parts}))
+        };
+        let file = write_jsonl(
+            root,
+            "parts.jsonl",
+            &[partition(&[targets[0].clone(), targets[0].clone()])],
+        );
+        correct(&registry, &file, "0.3.0", &["--expect-base", &hash], 2);
+        assert_eq!(tree(&registry), snapshot);
+        let file = write_jsonl(root, "parts.jsonl", &[partition(&targets)]);
+        let preview = correct(
+            &registry,
+            &file,
+            "0.3.0",
+            &["--expect-base", &hash, "--dry-run"],
+            0,
+        );
+        assert_eq!(tree(&registry), snapshot);
+        let applied = correct(&registry, &file, "0.3.0", &["--expect-base", &hash], 0);
+        assert_eq!(applied["corrections"], preview["corrections"]);
+        let details = &applied["corrections"][0]["details"];
+        assert_eq!(details["target_ids"].as_array().unwrap().len(), n);
+        let memory = fs::read_to_string(registry.join("_escrow/cannot_link.jsonl")).unwrap();
+        let pairs = memory
+            .lines()
+            .map(|text| {
+                let row: Value = serde_json::from_str(text).unwrap();
+                (row["left_key"].to_string(), row["right_key"].to_string())
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(pairs.len(), n * (n + 1) / 2);
+        let after = tree(&registry);
+        correct(&registry, &file, "0.3.1", &["--expect-base", &hash], 2);
+        let replay = correct(&registry, &file, "0.3.1", &["--expect-base", &base()], 0);
+        assert_eq!(replay["outcome"], "already_applied");
+        assert_eq!(tree(&registry), after);
+    }
+}
+
+#[test]
+fn policy_activation_repair_and_retirement_are_reviewed_and_atomic() {
+    let temp = TempDir::new().unwrap();
+    let registry = two_entities_in_one_id(temp.path());
+    let base = || {
+        canon::registry::registry_identity(&registry)
+            .unwrap()
+            .content_hash
+    };
+    let policy = correction(json!({"op":"set_identity_policy","policy":{
+        "version":"canon.registry.identity_policy.v1",
+        "dimensions":{"number":{"unique":true}},
+        "projections":[{"rule_id":"SESSION_KEY_CIK","format":"delimited","delimiter":"|","escape":"\\","widths":[1],"slots":{"number":0}}]
+    }}));
+    let file = write_jsonl(temp.path(), "policy.jsonl", std::slice::from_ref(&policy));
+    let old = tree(&registry);
+    let hash = base();
+    let refusal = correct(
+        &registry,
+        &file,
+        "0.3.0",
+        &["--expect-base", &hash, "--dry-run"],
+        2,
+    );
+    assert!(
+        refusal.to_string().contains("slot_invariant_conflict"),
+        "{refusal}"
+    );
+    assert_eq!(tree(&registry), old);
+    let batch = write_jsonl(temp.path(), "repair.jsonl", &[split_line(), policy]);
+    let preview = correct(
+        &registry,
+        &batch,
+        "0.3.0",
+        &["--expect-base", &hash, "--dry-run"],
+        0,
+    );
+    assert_eq!(preview["outcome"], "dry_run");
+    assert_eq!(tree(&registry), old);
+    correct(&registry, &batch, "0.3.0", &["--expect-base", &hash], 0);
+    let active = tree(&registry);
+    let add = |input: &str, rule: &str| {
+        run_json(
+            &[
+                "registry",
+                "add-entry",
+                "--registry",
+                p(&registry),
+                "--alias-file",
+                "aliases.json",
+                "--canonical-id",
+                "ORG-001",
+                "--input",
+                input,
+                "--rule-id",
+                rule,
+                "--canonical-type",
+                "organisation",
+                "--bump",
+                "patch",
+                "--no-lint",
+            ],
+            2,
+        )
+    };
+    assert!(
+        add("555", "SESSION_KEY_CIK")
+            .to_string()
+            .contains("slot_invariant_conflict")
+    );
+    assert_eq!(tree(&registry), active);
+    let mut retire = correction(json!({"op":"set_identity_policy"}));
+    retire["policy"] = Value::Null;
+    let file = write_jsonl(temp.path(), "retire.jsonl", &[retire]);
+    correct(&registry, &file, "0.4.0", &["--expect-base", &base()], 0);
+    assert!(
+        !serde_json::from_slice::<Value>(&fs::read(registry.join("registry.json")).unwrap())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("identity_policy")
+    );
+}
+
+#[test]
 fn a_split_moves_the_named_entries_to_a_new_id_and_the_next_session_does_not_rejoin_them() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

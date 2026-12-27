@@ -4086,6 +4086,7 @@ fn cannot_link_hits_for_candidate(
     for spec in &context.profile.evidence.cannot_link {
         let hit = match spec.op.as_str() {
             "anchor_conflict" => anchor_conflict_for_spec(spec, left, right, context)?,
+            "attribute_conflict" if spec.params.contains_key("scoped") => None,
             "attribute_conflict" => attribute_conflict_for_spec(spec, left, right, context)?,
             "protected_token_conflict" => {
                 protected_token_conflict_for_spec(spec, left, right, context)?
@@ -4839,8 +4840,9 @@ fn validate_edge_operator_params(profile: &EntityProfileDocument) -> Result<(), 
                 }
             }
             "attribute_conflict"
-                if optional_score_units_param(spec, "score_units", "score")?
-                    != Some(ScoreUnits::ZERO) =>
+                if !spec.params.contains_key("scoped")
+                    && optional_score_units_param(spec, "score_units", "score")?
+                        != Some(ScoreUnits::ZERO) =>
             {
                 required_field_param(spec, "attribute_conflict")?;
                 optional_u32_param(spec, "tolerance_bps")?;

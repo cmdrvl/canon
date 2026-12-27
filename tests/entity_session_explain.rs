@@ -1129,6 +1129,219 @@ fn relationship_inspection_follows_typed_relation_direction_before_and_after_com
         fs::read(registry.join("relations.jsonl")).unwrap(),
         relation_bytes
     );
+    let seed = temp.path().join("edges.csv");
+    let schema = temp.path().join("edges.yml");
+    let export = |out: &Path, parquet: bool, exit| {
+        let mut args = vec![
+            "registry",
+            "export",
+            "--registry",
+            registry_path,
+            "--format",
+            "relations-seed",
+            "--out",
+            out.to_str().unwrap(),
+            "--schema-out",
+            schema.to_str().unwrap(),
+            "--json",
+        ];
+        if parquet {
+            args.push("--parquet");
+        }
+        run_json(&args, exit)
+    };
+    let before = tree(&registry);
+    let report = export(&seed, false, 0);
+    assert_eq!(report["relations"]["facts"], 1);
+    let csv = fs::read(&seed).unwrap();
+    let mut reader = csv::Reader::from_reader(csv.as_slice());
+    let header = reader.headers().unwrap().clone();
+    let row = reader.records().next().unwrap().unwrap();
+    let col = |name: &str| &row[header.iter().position(|s| s == name).unwrap()];
+    assert_eq!(col("subject_id"), child);
+    assert_eq!(col("object_id"), parent);
+    assert_eq!(col("relation"), "subsidiary_of");
+    assert!(!col("closure_hash").is_empty());
+    assert!(!col("outcome_ref").is_empty());
+    assert_eq!(export(&seed, false, 0), report);
+    assert_eq!(fs::read(&seed).unwrap(), csv);
+    let parquet = temp.path().join("edges.parquet");
+    export(&parquet, true, 0);
+    let bytes = fs::read(&parquet).unwrap();
+    export(&parquet, true, 0);
+    assert_eq!(fs::read(&parquet).unwrap(), bytes);
+    assert!(
+        fs::read_to_string(&schema)
+            .unwrap()
+            .contains("name: relation_id")
+    );
+    assert_eq!(tree(&registry), before);
+
+    // Exercise the repair path using the actual committed fact and its closure.
+    let mut fact: canon::temporal::relation::DirectedRelationFact =
+        serde_json::from_slice(&relation_bytes).unwrap();
+    fact.object = fact.subject.clone();
+    fact = canon::temporal::relation::finalize_relation(fact).unwrap();
+    let loop_id = fact.relation_id.clone();
+    let path = registry.join("relations.jsonl");
+    fs::write(
+        &path,
+        format!(
+            "{}{}\n",
+            String::from_utf8(relation_bytes.clone()).unwrap(),
+            serde_json::to_string(&fact).unwrap()
+        ),
+    )
+    .unwrap();
+    let bad = tree(&registry);
+    let err = export(&seed, false, 2);
+    assert_eq!(
+        err["refusal"]["detail"]["reason"], "relation_self_loop",
+        "{err}"
+    );
+    assert_eq!(fs::read(&seed).unwrap(), csv);
+    let repair = write_jsonl(
+        &temp,
+        "repair.jsonl",
+        &[
+            json!({"op":"repair_relation_loops","relation_ids":[loop_id],
+        "reviewer":"human:reviewer","evidence_ids":["evidence:blake3:aaaa"],"reason":"collapsed endpoints"}),
+        ],
+    );
+    let correct = |preview: bool| {
+        let hash = canon::registry::registry_identity(&registry)
+            .unwrap()
+            .content_hash;
+        let mut args = vec![
+            "registry",
+            "correct",
+            "--registry",
+            registry_path,
+            "--from",
+            repair.to_str().unwrap(),
+            "--expect-base",
+            &hash,
+            "--bump",
+            "patch",
+            "--json",
+        ];
+        if preview {
+            args.push("--dry-run");
+        }
+        run_json(&args, 0)
+    };
+    let preview = correct(true);
+    assert_eq!(tree(&registry), bad);
+    assert_eq!(
+        preview["corrections"][0]["details"]["removed_relations"][0]["fact"]["relation_id"],
+        loop_id
+    );
+    assert_eq!(correct(false)["corrections"], preview["corrections"]);
+    assert_eq!(fs::read(&path).unwrap(), relation_bytes);
+    assert_eq!(correct(false)["outcome"], "already_applied");
+    assert_eq!(export(&seed, false, 0)["relations"]["facts"], 1);
+
+    // Keep the same work and review budgets across all three runs. The
+    // synthetic interval scopes the existing edge for this fixture only.
+    let common = register("Independent Directory");
+    let mut dated: canon::temporal::relation::DirectedRelationFact =
+        serde_json::from_slice(&relation_bytes).unwrap();
+    dated.valid_time.start_at = Some("2026-03-01T00:00:00Z".into());
+    dated.valid_time.end_at = Some("2026-05-01T00:00:00Z".into());
+    dated.valid_time.start_bound = canon::temporal::relation::IntervalBoundary::Inclusive;
+    dated.valid_time.end_bound = canon::temporal::relation::IntervalBoundary::Exclusive;
+    let dated = canon::temporal::relation::finalize_relation(dated).unwrap();
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&dated).unwrap()),
+    )
+    .unwrap();
+    let graph = temp.path().join("graph");
+    run_json(
+        &[
+            "session",
+            "init",
+            "--goal",
+            "bridge",
+            "--registry",
+            registry_path,
+            "--work-dir",
+            graph.to_str().unwrap(),
+        ],
+        0,
+    );
+    let mut rows = Vec::new();
+    for (id, surface, neighbor) in [
+        ("a", "East Coast", &child),
+        ("b", "West Coast", &parent),
+        ("c", "East Coast", &common),
+        ("d", "West Coast", &common),
+    ] {
+        let mut row = observation(id, id, surface);
+        row["context"] = json!({"counterparty":neighbor,"when":"2026-04-01T00:00:00Z"});
+        rows.push(row);
+    }
+    let obs = write_jsonl(&temp, "bridge.jsonl", &rows);
+    ingest(&graph, &obs);
+    let direct = r#"max_posting_size: 20
+max_paths: 100
+discovery:
+  max_pair_checks: 2000
+  max_candidates: 50
+  review_slots: 10
+  min_shared_neighbors: 2
+  overlap: jaccard
+rules:
+  - subject_kind: organisation
+    relation: reports_to
+    direction: outgoing
+    neighbor:
+      kind: organisation
+      binding: {mode: canonical_id, field: context.counterparty}
+    time: {kind: instant, field: context.when}
+"#;
+    let probe = |config: &str| {
+        fs::write(&profile, config).unwrap();
+        run_json(
+            &[
+                "session",
+                "solve",
+                graph.to_str().unwrap(),
+                "--rules",
+                rules.to_str().unwrap(),
+                "--relationship-profile",
+                profile.to_str().unwrap(),
+            ],
+            0,
+        )
+    };
+    let baseline = probe(direct);
+    assert_eq!(baseline["relationship_discovery"]["eligible_pairs"], 0);
+    let expanded = direct.replace(
+        "discovery:",
+        "discovery:\n  bridge: {relation: subsidiary_of, direction: outgoing}",
+    );
+    let graph_solve = probe(&expanded);
+    assert_eq!(graph_solve["clusters"], baseline["clusters"]);
+    assert_eq!(
+        graph_solve["relationship_discovery"]["eligible_pairs"], 1,
+        "{graph_solve}"
+    );
+    let neighborhood = explain_neighborhood(&graph, "a", &profile);
+    let bridge = neighborhood["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|w| w["provenance"].get("bridge"))
+        .unwrap();
+    assert_eq!(bridge["relation_id"], dated.relation_id);
+    assert_eq!(bridge["closure_hash"], col("closure_hash"));
+    assert_eq!(bridge["outcome_ref"], col("outcome_ref"));
+    fs::write(&path, "").unwrap();
+    assert_eq!(
+        probe(&expanded)["relationship_discovery"]["eligible_pairs"],
+        0
+    );
 }
 
 #[test]

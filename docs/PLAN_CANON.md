@@ -139,7 +139,7 @@ canon inbox apply-review --inbox <INBOX.json> --review <REVIEW.json> --expected-
 canon inbox plan-entity --inbox <INBOX.json> --expected-inbox-hash <HASH> --out <REQUEST.json> [--policy <POLICY.json>] [--event-key <KEY>...] [--limit <N>] [--mode cluster|link] [--emit json|summary]
 canon registry build --source <SOURCE> --seed <SEED> --seed-column <COLUMN> --output <DIR> --version <VER> [--incremental] [--max-rows <N>] [--max-bytes <N>] [--batch-size <N>] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>] [--json]
 canon registry init --registry <DIR> --registry-id <ID> --prefix <PREFIX> [--zero-pad <N>] [--description <TEXT>] [--emit json|summary | --json]
-canon registry export --format dbt-seed|search-index|key-crosswalk|entity-card|lookup-snapshot|link-evidence (--registry <REGISTRY>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]
+canon registry export --format dbt-seed|search-index|key-crosswalk|relations-seed|entity-card|lookup-snapshot|link-evidence (--registry <REGISTRY>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]
 canon registry providers [--emit json|summary | --json]
 canon registry provider-schema <PROVIDER> [--emit json|summary | --json]
 canon registry search --seed <SEED> --seed-column <COLUMN> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]
@@ -377,6 +377,16 @@ Review requirements follow the policy retained with the solve. Each alternative 
 - outcome kinds are `minted_id`, `attached_alias`, `key_alias`, `relation` and `cannot_link`; relation lines and cannot-link records now carry `outcome_ref` and `closure_hash`
 - stdout lists each closure with its sensitivity `{level, values, unstated_inputs}`: `public` only when every input states `public` and none is unstated; no stated sensitivity is never public
 - deterministic (no clock, no session id in the closure directories); a session with no commit refuses and names `canon session commit`; canon does not seal, upload or index: `pack seal` runs on the directories
+
+`canon registry export --format relations-seed --registry <DIR> --out <PATH> [--parquet] [--schema-out <FILE>]`
+
+Each committed directed fact contributes one row, sorted by relation, subject ID, object ID, relation ID and qualified tie breakers. The report pins the registry content hash including the relation sidecar. CSV and Parquet retain raw references, resolved endpoint IDs, registry and type references, direction, validity, source, outcome and closure. Missing provenance is empty. A foreign registry unavailable to the export has binding `unbound_registry`. Identity redirects resolve within a registry and grain. Dated succession keeps its own ID. A collapsed edge raises `relation_self_loop` before output. A cycle allowance only applies to longer cycles.
+
+For a reviewed change, include `reviewer`, `evidence_ids` and `reason` on each line. Use `registry correct --expect-base <HASH> --from <FILE> --bump patch --dry-run` with the current registry identity hash. Repeat without `--dry-run` to apply the same batch.
+
+- `set_identity_policy` stores `policy` in registry.json. Use null to retire it. The version is `canon.registry.identity_policy.v1`. Dimensions declare `unique: true` or disjoint groups of equivalent strings and an optional `ignored` list. Projections select an exact rule ID, with optional excluded inputs. Structured projections address row fields by JSON pointer. Delimited projections specify delimiter, escape, allowed widths and zero-based slots. Validate all retained and proposed rows together. Missing or malformed projected values refuse the write. Explicit exclusions remain binding after retirement.
+- `split` with `partitions` retains a nonempty original and allocates one ID per listed partition in order. Each partition lists inputs or namespace/value keys, and may select scoped relation endpoints by relation ID or unique edge key. The correction records original and replacement facts and one exclusion per unordered pair, including siblings.
+- `repair_relation_loops` accepts `relation_ids` for reviewed collapsed facts. The preview and correction include each removed fact and original line number.
 
 `canon registry export --format link-evidence (--registry <DIR>|--registries <MAP>) --from <A> --to <B> [--out <FILE>] [--emit json|summary | --json]`
 - answers "how are these two linked?" from the registry directory alone (no session directory is read); `A` and `B` are an exact surface, `key:<namespace>:<value>` or a canonical id
