@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.29.0 — 2026-12-26
+
+### Added
+
+- `registry correct` can activate or retire a reviewed identity policy, split
+  an ID into mutually excluded partitions, move selected relation endpoints
+  and repair selected collapsed edges. These operations require a base hash.
+- `registry export --format relations-seed` exports directed facts with raw
+  and resolved endpoints, provenance and a pinned snapshot in CSV or Parquet.
+  Use `--schema-out` for dbt column definitions.
+- Session profiles can declare scoped attribute conflicts with exact filters,
+  dated windows, categorical exclusions and inclusive fixed-point thresholds.
+- Relationship discovery can follow one declared directed edge from a grounded
+  neighbor. Supply the exported closure directory. The extra hop uses the
+  comparison budget and supplies review candidates only.
+
+### Fixed
+
+- Registry writes check declared constraints and active exclusions against the
+  proposed mapping. Solve checks the whole component against incumbent values.
+- Session publication checks directed endpoints before writing aliases. Local
+  identity redirects resolve within their registry and grain. A collapsed
+  relation requires a reviewed correction.
+
+### Evaluation
+
+The four-shape CLI replay covers synthetic facilities, securities, share
+classes and legal organizations. The bridge test checks a candidate with the
+edge present, with its closure unavailable and with the edge removed.
+Held-out discovery gains remain unmeasured.
+
 ## 0.28.0 — 2026-12-26
 
 ### Added
