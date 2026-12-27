@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.28.0 — 2026-12-26
+
+### Added
+
+- `session frontier`, `next`, `explain` and claims now use the evidence
+  requirements recorded by the solver. Each review lists its eligible kinds,
+  credited origins and remaining requirements for each policy alternative.
+- `session frontier --guidance guide.json` compares proposed answers in
+  memory and plans requests against caller-supplied capabilities and costs.
+  `session frontier record` stores acquisition attempts under a worker claim.
+  The agent obtains evidence externally and returns it through ordinary intake.
+- Relationship profiles can opt into `discovery.expand_accepted_neighbors`
+  for dated paths to observed neighbors with supporting identity evidence.
+  A new solve checks the paths against the current decisions and vetoes.
+  Discovery candidates require separate proof before acceptance.
+
+### Evaluation
+
+The new replay tools compare name candidates and investigation strategies
+under fixed review limits. The available borrower adjudications and synthetic
+replays cover regression behavior. Held-out cross-domain gains remain unmeasured.
+
 ## 0.27.2 — 2026-12-22
 
 ### Fixed
