@@ -72,6 +72,53 @@ struct Bridge {
     relation: String,
     direction: Direction,
     role: Option<String>,
+    closures: std::path::PathBuf,
+}
+
+impl Bridge {
+    /// A registry stores a reference to the closure. Check the exported
+    /// manifest against that reference and the two raw endpoints before use.
+    fn verifies(&self, fact: &DirectedRelationFact, registry_id: &str, relation: &str) -> bool {
+        let Some(hash) = fact.provenance.closure_hash.as_deref() else {
+            return false;
+        };
+        let Some(hex) = hash.strip_prefix("blake3:") else {
+            return false;
+        };
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Ok(bytes) = fs::read(self.closures.join(hex).join("closure.json")) else {
+            return false;
+        };
+        if hash_bytes(&bytes) != hash {
+            return false;
+        }
+        let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        let decision = &manifest["decision"];
+        let Some(outcome) = fact.provenance.outcome_ref.as_deref() else {
+            return false;
+        };
+        let Some(fragment) = fact.provenance.fragment.as_deref() else {
+            return false;
+        };
+        manifest["version"] == super::session_provenance::SESSION_CLOSURE_VERSION
+            && manifest["kind"] == "relation"
+            && manifest["outcome_ref"] == outcome
+            && manifest["inputs"]["registry"]["id"] == registry_id
+            && manifest["upstream"].as_array().is_some_and(Vec::is_empty)
+            && decision["relation"] == relation
+            && decision["subject_id"] == fact.subject.identity_id
+            && decision["object_id"] == fact.object.identity_id
+            && (decision["valid_from"].is_null()
+                || decision["valid_from"] == json!(fact.valid_time.start_at))
+            && manifest["evidence_ids"] == json!(fragment.split(',').collect::<Vec<_>>())
+            && manifest["observations"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty() && !rows.iter().any(restricted))
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -293,6 +340,8 @@ pub(crate) struct RelationshipIndex {
     by_subject: BTreeMap<CanonicalEndpoint, Vec<usize>>,
     pub(crate) postings: BTreeMap<PostingKey, Posting>,
     witness_ids: BTreeSet<String>,
+    verified_bridges: BTreeSet<String>,
+    bridge_checks: usize,
     max_posting_size: usize,
     max_paths: usize,
     subjects_by_observation: BTreeMap<String, CanonicalEndpoint>,
@@ -478,7 +527,7 @@ impl RelationshipIndex {
         postings.sort_unstable_by_key(|(degree, key, _, _)| (*degree, *key));
         let mut shared =
             BTreeMap::<(&str, &str), BTreeMap<&CanonicalEndpoint, SharedNeighbor<'_>>>::new();
-        let mut pair_checks = 0;
+        let mut pair_checks = self.bridge_checks;
         let mut work_limit_reached = false;
         'postings: for (_, key, weight, paths) in postings {
             for left in &paths {
@@ -656,6 +705,8 @@ impl RelationshipIndex {
             by_subject: BTreeMap::new(),
             postings: BTreeMap::new(),
             witness_ids: BTreeSet::new(),
+            verified_bridges: BTreeSet::new(),
+            bridge_checks: 0,
             max_posting_size: profile.max_posting_size,
             max_paths: profile.max_paths,
             subjects_by_observation: BTreeMap::new(),
@@ -702,8 +753,7 @@ impl RelationshipIndex {
                     || edge.direction != bridge.direction
                     || edge.relation != bridge.relation
                     || edge.role != bridge.role
-                    || edge.provenance["source"]["closure_hash"].as_str().is_none()
-                    || edge.provenance["source"]["outcome_ref"].as_str().is_none()
+                    || !self.verified_bridges.contains(&edge.witness_id)
                 {
                     continue;
                 }
@@ -739,6 +789,7 @@ impl RelationshipIndex {
                 expanded.push(derived);
             }
         }
+        self.bridge_checks = checks;
         for path in expanded {
             self.insert(path);
         }
@@ -1252,13 +1303,26 @@ fn persisted_path(
     } else {
         Validity::Unknown
     };
+    let verified = index
+        .discovery
+        .as_ref()
+        .and_then(|d| d.bridge.as_ref())
+        .is_some_and(|bridge| {
+            bridge.relation == relation
+                && bridge.role == role
+                && bridge.verifies(fact, &owner.metadata.id, &relation)
+        });
     for (direction, from, neighbor) in [
         (Direction::Outgoing, &subject, &object),
         (Direction::Incoming, &object, &subject),
     ] {
         if let Some(subject) = &from.canonical {
+            let witness_id = format!("{}:{:?}:{}", owner.metadata.id, direction, fact.relation_id);
+            if verified {
+                index.verified_bridges.insert(witness_id.clone());
+            }
             index.insert(RelationshipWitness {
-                witness_id: format!("{}:{:?}:{}", owner.metadata.id, direction, fact.relation_id),
+                witness_id,
                 observation_id: None,
                 subject_kind: from.kind.clone(),
                 subject: Some(subject.clone()),
@@ -1409,8 +1473,16 @@ pub(crate) fn load_relationship_index(
 ) -> Result<RelationshipIndex, Refusal> {
     let bytes = fs::read(profile_path)
         .map_err(|error| refusal(format!("Unable to read relationship profile: {error}")))?;
-    let profile: Profile = serde_yaml::from_slice(&bytes)
+    let mut profile: Profile = serde_yaml::from_slice(&bytes)
         .map_err(|error| refusal(format!("Invalid relationship profile: {error}")))?;
+    if let Some(bridge) = profile.discovery.as_mut().and_then(|d| d.bridge.as_mut()) {
+        if bridge.closures.as_os_str().is_empty() {
+            return Err(refusal("A bridge needs an evidence-closure directory"));
+        }
+        if let Some(parent) = profile_path.parent() {
+            bridge.closures = parent.join(&bridge.closures);
+        }
+    }
     validate_profile(&profile)?;
     let rows = load_rows(snapshot)?;
     let registries = load_registries(manifest)?;

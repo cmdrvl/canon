@@ -589,7 +589,7 @@
       "family": "registry",
       "clap_path": "registry correct",
       "operator_name": "registry correct",
-      "primary_contracts": ["canon_registry_correct.v0"],
+      "primary_contracts": ["canon_registry_correct.v0", "canon.registry.identity_policy.v1"],
       "action": "preserve"
     },
     {
@@ -909,7 +909,7 @@
       "family": "entity",
       "clap_path": "session derive",
       "operator_name": "session derive",
-      "primary_contracts": ["canon.entity.session.derive.v1", "canon.entity.session.profile-example.v1"],
+      "primary_contracts": ["canon.entity.session.derive.v1", "canon.entity.session.profile-example.v1", "canon.session.scoped_conflict.v1"],
       "action": "preserve"
     },
     {
@@ -1509,6 +1509,7 @@
     { "id": "canon.entity.session.entity-types.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.relations.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.session.registries.v1", "family": "entity", "action": "preserve" },
+    { "id": "canon.session.scoped_conflict.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.session.adjudications.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.id.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.sample.score.v1", "family": "entity", "action": "preserve" },
@@ -1585,6 +1586,7 @@
     { "id": "canon_registry_correct.v0", "family": "registry", "action": "preserve" },
     { "id": "canon.registry.correction.v0", "family": "registry", "action": "preserve" },
     { "id": "canon.registry.correction.authority.v1", "family": "registry", "action": "preserve" },
+    { "id": "canon.registry.identity_policy.v1", "family": "registry", "action": "preserve" },
     { "id": "canon_registry_identity.v0", "family": "registry", "action": "preserve" },
     { "id": "canon_registry_link_evidence.v0", "family": "registry", "action": "preserve" },
     { "id": "canon.registry_lookup_snapshot.v1", "family": "registry", "action": "preserve" },

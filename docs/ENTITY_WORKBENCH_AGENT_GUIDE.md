@@ -543,7 +543,7 @@ reported with its degree omissions before any candidate expansion.
 
 ### Find alternate spellings from shared relationships
 
-To examine one additional committed edge from a grounded neighbor, add `bridge: {relation: member_of, direction: outgoing}` under `discovery`. Set `role` when the edge carries a role. The path must have a committed outcome and closure and overlap the observation window. The evidence retains the intermediate endpoint, edge and closure. The extra hop supplies a review candidate only.
+To examine one additional committed edge from a grounded neighbor, add `bridge: {relation: member_of, direction: outgoing, closures: exported}` under `discovery`. Set `role` when the edge carries a role. Supply the directory written by `session export --format evidence-closure`. Relative paths resolve from the profile. Canon checks the closure digest, outcome, endpoints and source evidence IDs. Missing, restricted or recursive closures and paths outside the observation window supply no candidates. The extra hop uses the same pair budget and supplies only review candidates.
 
 Continue the supplier example in the same directory. Each neighbor ID has two
 scoped spellings, and the two suppliers use different names and customer keys.

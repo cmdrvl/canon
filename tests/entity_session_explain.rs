@@ -1243,6 +1243,19 @@ fn relationship_inspection_follows_typed_relation_direction_before_and_after_com
 
     // Keep the same work and review budgets across all three runs. The
     // synthetic interval scopes the existing edge for this fixture only.
+    let closures = temp.path().join("closures");
+    run_json(
+        &[
+            "session",
+            "export",
+            session.to_str().unwrap(),
+            "--format",
+            "evidence-closure",
+            "--out",
+            closures.to_str().unwrap(),
+        ],
+        0,
+    );
     let common = register("Independent Directory");
     let mut dated: canon::temporal::relation::DirectedRelationFact =
         serde_json::from_slice(&relation_bytes).unwrap();
@@ -1319,8 +1332,10 @@ rules:
     assert_eq!(baseline["relationship_discovery"]["eligible_pairs"], 0);
     let expanded = direct.replace(
         "discovery:",
-        "discovery:\n  bridge: {relation: subsidiary_of, direction: outgoing}",
+        "discovery:\n  bridge: {relation: subsidiary_of, direction: outgoing, closures: closures}",
     );
+    let unavailable = probe(&expanded.replace("closures: closures", "closures: missing"));
+    assert_eq!(unavailable["relationship_discovery"]["eligible_pairs"], 0);
     let graph_solve = probe(&expanded);
     assert_eq!(graph_solve["clusters"], baseline["clusters"]);
     assert_eq!(

@@ -558,6 +558,11 @@ fn declared_identity_rules_survive_four_finance_shapes_and_fresh_replay() {
             run_json(&["registry", "lint", p(&registry)], 0)["summary"]["errors"],
             0
         );
+        let mut claim = evidence("asserted_alias", "l", "r", "review");
+        claim["source"]["locator"] = json!("initial-obs.jsonl#row=2");
+        claim["source"]["content_hash"] = json!(canon::witness::hash_bytes(
+            &fs::read(root.join("initial-obs.jsonl")).unwrap()
+        ));
         let (_, siblings) = session_in(
             root,
             "siblings",
@@ -566,7 +571,7 @@ fn declared_identity_rules_survive_four_finance_shapes_and_fresh_replay() {
                 observation("l", "one", second, json!({})),
                 observation("r", "two", &additional, json!({})),
             ],
-            &[evidence("asserted_alias", "l", "r", "review")],
+            &[claim],
         );
         assert!(
             siblings.to_string().contains("registry_cannot_link"),
