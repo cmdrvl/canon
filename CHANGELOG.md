@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.29.2 — 2026-12-27
+
+### Fixed
+
+- Session commit keeps conflicts between spellings of one incumbent in the
+  solve for review. It checks proposed cannot-links against the final alias
+  mapping before writing either. Both registry lint profiles flag existing
+  exclusions that resolve to a single ID.
+- Registry anchors with no observations no longer produce session aliases.
+  A reviewed detach can leave a canonical ID in memory without causing a
+  later commit to write that ID as its own spelling.
+
+For a registry already carrying an invalid exclusion, inspect `registry lint`
+and review the affected pair with `registry correct`. Upgrading preserves the
+stored evidence.
+
 ## 0.29.1 — 2026-12-26
 
 ### Fixed
