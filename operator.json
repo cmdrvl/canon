@@ -2281,7 +2281,7 @@
       "usage": "canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]"
     },
     {
-      "description": "Match verified OpenFIGI search receipts with filing observations and emit separate provider observations and session evidence",
+      "description": "Match verified OpenFIGI receipts or frozen provider facts with filing observations and emit separate provider observations and session evidence",
       "exit_codes": {
         "0": {
           "domain": "positive",
@@ -2310,17 +2310,22 @@
           "type": "path"
         },
         {
-          "description": "YAML OpenFIGI matching profile",
+          "description": "YAML matching profile for the selected source",
           "flag": "--profile",
           "name": "profile",
           "required": true,
           "type": "path"
         },
         {
-          "description": "Existing verified OpenFIGI search receipts and response content",
+          "description": "Required for openfigi-search. Existing verified search receipts and response content",
           "flag": "--cache",
           "name": "cache",
-          "required": true,
+          "type": "path"
+        },
+        {
+          "description": "Required for frozen. Local input manifest used without --cache or --provider-config",
+          "flag": "--input-manifest",
+          "name": "input_manifest",
           "type": "path"
         },
         {
@@ -2343,7 +2348,7 @@
         }
       ],
       "output_mode": "json",
-      "output_schema": "canon.openfigi.search_evidence.v1",
+      "output_schema": "canon.openfigi.search_evidence.v1 or canon.provider.search_evidence.v1",
       "read_only": true,
       "recovery": {
         "next_command": "canon registry search-evidence --help",
@@ -2378,7 +2383,7 @@
         "writes_work_dir": false
       },
       "status": "implemented",
-      "usage": "canon registry search-evidence [--source <SOURCE>] --observations <JSONL> --profile <YAML> --cache <DIR> [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]"
+      "usage": "canon registry search-evidence [--source <SOURCE>] --observations <JSONL> --profile <YAML> [--cache <DIR>] [--input-manifest <JSON>] [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]"
     },
     {
       "description": "Compare two versions of the same registry and report added, removed, changed, and unchanged effective mappings",
@@ -4141,7 +4146,7 @@
       "canon doctor --robot-triage",
       "canon registry build --source <SOURCE> --seed <SEED> --seed-column <COL> --output <DIR> --version <VER> [--incremental] [--max-rows <N>] [--max-bytes <N>] [--batch-size <N>] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>] [--json]",
       "canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]",
-      "canon registry search-evidence [--source <SOURCE>] --observations <JSONL> --profile <YAML> --cache <DIR> [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]",
+      "canon registry search-evidence [--source <SOURCE>] --observations <JSONL> --profile <YAML> [--cache <DIR>] [--input-manifest <JSON>] [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]",
       "canon registry init --registry <DIR> --registry-id <ID> --prefix <PREFIX> [--zero-pad <N>] [--description <TEXT>] [--emit json|summary | --json]",
       "canon registry export --format dbt-seed|search-index|key-crosswalk|relations-seed|entity-card|lookup-snapshot|link-evidence (--registry <DIR>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]",
       "canon registry next-id [PREFIX] --registry <DIR> [--zero-pad <N>] [--emit plain|json | --json]",
@@ -4327,6 +4332,12 @@
     "upstream": []
   },
   "providers": [
+    {
+      "description": "Interpret verified local provider facts against filing observations",
+      "id": "frozen",
+      "name": "Frozen evidence",
+      "seed_columns": []
+    },
     {
       "description": "Deterministic local materializer for tests and examples; ignores provider-config and contacts no network",
       "id": "mock",

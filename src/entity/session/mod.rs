@@ -5760,7 +5760,7 @@ fn record_origin_components(
         .unwrap_or_default()
 }
 
-pub(super) fn merge_origin_components(
+pub(crate) fn merge_origin_components(
     destination: &mut BTreeSet<BTreeSet<String>>,
     incoming: BTreeSet<BTreeSet<String>>,
 ) {

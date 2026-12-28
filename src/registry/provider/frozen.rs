@@ -78,6 +78,15 @@ struct Profile {
     scope: String,
     as_of: String,
     package_bindings: Bindings,
+    projection: Option<Projection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Projection {
+    pub namespace: String,
+    pub match_field: String,
+    pub surface_field: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +101,8 @@ pub struct Checkpoint {
 
 #[derive(Debug)]
 pub struct VerifiedPackage {
+    pub(crate) projection: Option<Projection>,
+    pub(crate) manifest_digest: String,
     pub input: Input,
     pub package: ProviderMaterializationPackage,
     pub records: usize,
@@ -133,23 +144,20 @@ fn open(root: &Path, name: &str) -> ProviderSdkResult<File> {
     Ok(file)
 }
 
-fn bounded_bytes(path: &Path) -> ProviderSdkResult<Vec<u8>> {
+pub(super) fn bounded_bytes(path: &Path) -> ProviderSdkResult<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
-        .map_err(|_| error(Code::MissingSourceFile, "manifest or profile unavailable"))?
+        .map_err(|_| error(Code::MissingSourceFile, "input unavailable"))?
         .take(4 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| error(Code::MissingSourceFile, "manifest or profile unreadable"))?;
+        .map_err(|_| error(Code::MissingSourceFile, "input unreadable"))?;
     if bytes.len() > 4 * 1024 * 1024 {
-        return Err(error(
-            Code::ResourceLimitExceeded,
-            "manifest or profile too large",
-        ));
+        return Err(error(Code::ResourceLimitExceeded, "input too large"));
     }
     Ok(bytes)
 }
 
-fn validate(input: &Input, profile: &[u8]) -> ProviderSdkResult<()> {
+fn validate(input: &Input, profile: &[u8]) -> ProviderSdkResult<Option<Projection>> {
     if input.version != INPUT_VERSION
         || input.parts.is_empty()
         || input.origin_ids.is_empty()
@@ -256,7 +264,7 @@ fn validate(input: &Input, profile: &[u8]) -> ProviderSdkResult<()> {
             ));
         }
     }
-    Ok(())
+    Ok(profile_data.projection)
 }
 
 /// Each part is processed line by line. Hash the same bytes that are parsed,
@@ -314,6 +322,7 @@ fn verify_locators(
     root: &Path,
     input: &Input,
     facts: &[ProviderFactRecord],
+    projection: Option<&Projection>,
 ) -> ProviderSdkResult<()> {
     let mut locators = BTreeMap::<(&str, u64), Vec<&ProviderFactRecord>>::new();
     for fact in facts {
@@ -348,6 +357,24 @@ fn verify_locators(
                 let row: Value = serde_json::from_slice(line)
                     .map_err(|_| error(Code::ArtifactContract, "invalid cited row"))?;
                 for fact in cited {
+                    if let Some(mapping) = projection {
+                        for field in [
+                            mapping.match_field.as_str(),
+                            mapping.surface_field.as_str(),
+                            "as_of",
+                            "identifier_namespace",
+                            "veto",
+                        ] {
+                            if fact.fields.get(field).map(String::as_str)
+                                != row.get(field).and_then(Value::as_str)
+                            {
+                                return Err(error(
+                                    Code::DigestMismatch,
+                                    "projection field differs from cited row",
+                                ));
+                            }
+                        }
+                    }
                     let field =
                         fact.locator.field_path.as_deref().ok_or_else(|| {
                             error(Code::ArtifactContract, "missing field locator")
@@ -360,7 +387,9 @@ fn verify_locators(
                     let source_value = value
                         .and_then(Value::as_str)
                         .ok_or_else(|| error(Code::ArtifactContract, "missing cited field"))?;
-                    if fact.locator.line_number != ordinal as u64
+                    if projection.is_some()
+                        && fact.fields.get("value").is_some_and(|v| v != source_value)
+                        || fact.locator.line_number != ordinal as u64
                         || fact
                             .fields
                             .get("source_record_id")
@@ -400,7 +429,7 @@ pub fn read(
         .map_err(|_| error(Code::ArtifactContract, "invalid input manifest"))?;
     input.provider_manifest = finalize_manifest(input.provider_manifest)?;
     input.source_manifest = finalize_source_manifest(input.source_manifest)?;
-    validate(&input, &bounded_bytes(profile_path)?)?;
+    let projection = validate(&input, &bounded_bytes(profile_path)?)?;
     let root = manifest_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -497,7 +526,7 @@ pub fn read(
             return Ok(Outcome::Interrupted(state));
         }
     }
-    verify_locators(root, &input, &facts)?;
+    verify_locators(root, &input, &facts, projection.as_ref())?;
     let package = finalize_verified_materialization(
         &input.provider_manifest,
         &input.source_manifest,
@@ -519,6 +548,8 @@ pub fn read(
             .map(|f| f.bytes)
             .sum::<usize>();
     Ok(Outcome::Complete(Box::new(VerifiedPackage {
+        projection,
+        manifest_digest: format!("blake3:{}", blake3::hash(&raw)),
         input,
         package,
         records: state.records,

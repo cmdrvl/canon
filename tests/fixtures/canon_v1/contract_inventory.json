@@ -717,7 +717,7 @@
       "family": "registry",
       "clap_path": "registry search-evidence",
       "operator_name": "registry search-evidence",
-      "primary_contracts": ["canon.openfigi.search_evidence.v1", "canon.openfigi.match_profile.v1"],
+      "primary_contracts": ["canon.openfigi.search_evidence.v1", "canon.openfigi.match_profile.v1", "canon.provider.search_evidence.v1"],
       "action": "preserve"
     },
     {
@@ -1260,6 +1260,13 @@
       "action": "preserve",
       "access_boundary": "internal_source_only",
       "source_path": "src/providers/reconcile.rs"
+    },
+    {
+      "id": "canon.provider.search_evidence.v1",
+      "family": "provider",
+      "action": "preserve",
+      "access_boundary": "internal_source_only",
+      "source_path": "src/registry/provider/projection.rs"
     },
     {
       "id": "canon.project.v1",

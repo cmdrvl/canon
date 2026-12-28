@@ -2554,13 +2554,17 @@ pub struct RegistrySearchEvidenceCli {
     #[arg(long)]
     pub observations: PathBuf,
 
-    /// YAML OpenFIGI matching profile
+    /// YAML matching profile for the selected source
     #[arg(long)]
     pub profile: PathBuf,
 
-    /// Directory containing the corresponding verified search captures
+    /// Required for openfigi-search. Directory of verified search captures
     #[arg(long)]
-    pub cache: PathBuf,
+    pub cache: Option<PathBuf>,
+
+    /// Local provider input manifest for --source frozen
+    #[arg(long)]
+    pub input_manifest: Option<PathBuf>,
 
     /// Same search option used at capture, such as currency=USD or max_pages=3
     #[arg(long, value_name = "KEY=VALUE")]

@@ -143,7 +143,7 @@ canon registry export --format dbt-seed|search-index|key-crosswalk|relations-see
 canon registry providers [--emit json|summary | --json]
 canon registry provider-schema <PROVIDER> [--emit json|summary | --json]
 canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COLUMN> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]
-canon registry search-evidence [--source <SOURCE>] --observations <JSONL> --profile <YAML> --cache <DIR> [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]
+canon registry search-evidence [--source <SOURCE>] --observations <JSONL> --profile <YAML> [--cache <DIR>] [--input-manifest <JSON>] [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]
 canon registry next-id [PREFIX] --registry <DIR> [--zero-pad <N>] [--emit plain|json | --json]
 canon registry check-id <ID> [--registry <DIR> | --registries <MAP_YAML>] [--emit json|summary | --json]
 canon registry identity --registry <DIR> [--ref <REF>] [--emit json|summary | --json]
@@ -319,6 +319,14 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 - collects instrument candidates from OpenFIGI `/v3/search` for each distinct query in the seed column. `canon registry provider-schema openfigi-search` describes filters, `base_url`, credential fallback, and `max_pages` (default 10).
 - emits `canon.openfigi.search_candidates.v1` with the query and filters, candidate records in page order, and page receipts carrying a SHA-256 digest and UTC capture time. When a cursor remains at the page limit, the set is `truncated: true` with status `incomplete_pagination`. Search does not select a FIGI or write registry mappings or session assertions.
 - the cache stores request receipts in `openfigi-search/<request digest without prefix>.json` and exact response bytes in `oci/blobs/sha256/`. Endpoint, query, filters, and page limit identify a capture. Credentials are kept out of receipts. A repeated request uses the existing capture, and `--replay` refuses instead of using the network if the capture is missing or invalid. Use a new cache directory for a fresh capture.
+
+#### Frozen search evidence
+
+`canon registry search-evidence --source frozen --input-manifest input.json --observations filings.jsonl --profile profile.yaml` verifies a local `canon.provider.input.v1` package offline. The manifest pins the profile bytes, version, package bindings, grain, scope and as-of. The profile's `projection` names a `namespace`, a `match_field` and a `surface_field`. The filing's `entity_type`, `context.scope` and `attrs.as_of` must match the profile. Its scalar `attrs` match field selects candidates by exact equality.
+
+The cited raw record must support the projected fields, identifier namespace, as-of, veto and the fact's `value` at the field locator. A unique candidate with `veto` equal to the string `false` and independent known ancestry can emit `same_key` when both sides share the normalized identifier. A filing without that namespace can receive unkeyed `attribute_agreement` subject to session rules. Overlapping origin sets count transitively. Incomplete packages, ambiguous matches, stale records and conflicts stay in diagnostics.
+
+The `canon.provider.search_evidence.v1` report binds the manifest, profile, filing cut and ordered JSONL streams by BLAKE3. Stage the report and both streams from identical inputs. `canon::registry::projection::verify` replays the projection and compares the staged bytes before intake. Use `--cache` for the default `openfigi-search` source. Frozen interpretation requires `--input-manifest` and rejects `--cache` and `--provider-config`.
 
 #### OpenFIGI search evidence
 

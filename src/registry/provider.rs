@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod frozen;
+pub mod projection;
 pub(crate) mod search;
 pub(crate) mod search_evidence;
 
@@ -204,6 +205,7 @@ pub(crate) struct SearchAdapter {
 pub(crate) enum Adapter {
     Build(&'static dyn RegistryProvider),
     Search(SearchAdapter),
+    Frozen,
 }
 
 pub(crate) struct Provider {
@@ -218,6 +220,7 @@ impl Provider {
         match &self.adapter {
             Adapter::Build(provider) => provider.schema(),
             Adapter::Search(search) => (search.schema)(),
+            Adapter::Frozen => projection::schema(),
         }
     }
 
@@ -225,14 +228,21 @@ impl Provider {
         match self.adapter {
             Adapter::Build(_) => &["build"],
             Adapter::Search(_) => &["capture", "interpret"],
+            Adapter::Frozen => &["interpret"],
         }
     }
 }
 
 // The order is part of the discovery contract. Each registration binds its
 // schema and entry points to the same source, independently of credentials.
-fn providers() -> [Provider; 3] {
+fn providers() -> [Provider; 4] {
     [
+        Provider {
+            id: "frozen",
+            grain: "profile",
+            offline: "interpret",
+            adapter: Adapter::Frozen,
+        },
         Provider {
             id: "mock",
             grain: "identifier",
@@ -1233,6 +1243,7 @@ mod tests {
                     Adapter::Search(_) => {
                         search::SearchOptions::new(&options, None, true).unwrap();
                     }
+                    Adapter::Frozen => assert!(options.is_empty()),
                 }
             }
         }

@@ -3899,6 +3899,15 @@ impl ObservationRowError {
     }
 }
 
+/// Apply the same normalization as ingest before comparing filing keys.
+pub(crate) fn provider_observation(line: &str, number: usize) -> Option<Value> {
+    let row = canonicalize_observation_line(line, number).ok()?;
+    if !row.key_warnings.is_empty() {
+        return None;
+    }
+    serde_json::from_slice(&row.bytes).ok()
+}
+
 fn canonicalize_observation_line(
     line: &str,
     line_number: usize,

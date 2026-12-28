@@ -5612,24 +5612,55 @@ fn run_registry_search_evidence(
     use cli::RegistrySearchEvidenceEmit;
     use std::io::Write;
 
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Report {
+        Search(registry::SearchEvidenceReport),
+        Frozen(registry::projection::Report),
+    }
     let result = (|| {
-        let refuse = |message| {
+        let refuse = |message, reason: serde_json::Value| {
             refusal::create_refusal(
                 RefusalCode::EParse,
                 message,
-                serde_json::json!({"writes_performed": false}),
+                serde_json::json!({"writes_performed": false, "reason": reason}),
                 Some("canon registry search-evidence --help".to_string()),
             )
         };
         let entry = registry_provider(&args.source, registry::Operation::Interpret)?;
-        let registry::Adapter::Search(adapter) = entry.adapter else {
-            unreachable!("interpret dispatch selects a search adapter")
+        let invalid = || {
+            refuse(
+                "Use --cache for openfigi-search or --input-manifest alone for frozen".to_owned(),
+                serde_json::json!("invalid_options"),
+            )
         };
-        let config = parse_provider_config(&args.provider_config, &args.source)?;
-        let options = registry::SearchOptions::new(&config, None, true)
-            .map_err(|error| refuse(error.to_string()))?;
-        (adapter.interpret)(&args.observations, &args.profile, &args.cache, &options)
-            .map_err(|error| refuse(error.to_string()))
+        match (entry.adapter, &args.cache, &args.input_manifest) {
+            (registry::Adapter::Frozen, None, Some(manifest))
+                if args.provider_config.is_empty() =>
+            {
+                registry::projection::project(manifest, &args.profile, &args.observations)
+                    .map(Report::Frozen)
+                    .map_err(|error| {
+                        refuse(
+                            "Frozen evidence verification failed".to_owned(),
+                            serde_json::json!(error.code),
+                        )
+                    })
+            }
+            (registry::Adapter::Search(adapter), Some(cache), None) => {
+                let config = parse_provider_config(&args.provider_config, &args.source)?;
+                let options =
+                    registry::SearchOptions::new(&config, None, true).map_err(|error| {
+                        refuse(error.to_string(), serde_json::json!("invalid_options"))
+                    })?;
+                (adapter.interpret)(&args.observations, &args.profile, cache, &options)
+                    .map(Report::Search)
+                    .map_err(|error| {
+                        refuse(error.to_string(), serde_json::json!("artifact_contract"))
+                    })
+            }
+            _ => Err(invalid()),
+        }
     })();
     match result {
         Ok(output) => {
@@ -5641,9 +5672,13 @@ fn run_registry_search_evidence(
                     writeln!(writer)?;
                 }
                 RegistrySearchEvidenceEmit::Observations | RegistrySearchEvidenceEmit::Evidence => {
+                    let (observations, evidence) = match output {
+                        Report::Search(report) => (report.observations, report.evidence),
+                        Report::Frozen(report) => (report.observations, report.evidence),
+                    };
                     let records = match args.emit {
-                        RegistrySearchEvidenceEmit::Observations => output.observations,
-                        _ => output.evidence,
+                        RegistrySearchEvidenceEmit::Observations => observations,
+                        _ => evidence,
                     };
                     for row in records {
                         serde_json::to_writer(&mut writer, &row)?;

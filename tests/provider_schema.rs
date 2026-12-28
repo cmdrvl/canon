@@ -1616,7 +1616,7 @@ fn provider_dispatch_refuses_before_reading_inputs_or_exposing_credentials() {
         if source == "unknown" {
             assert_eq!(
                 refusal["detail"]["available_providers"],
-                json!(["mock", "openfigi", "openfigi-search"])
+                json!(["frozen", "mock", "openfigi", "openfigi-search"])
             );
             assert_eq!(
                 refusal["next_command"],
@@ -1712,6 +1712,495 @@ fn provider_schema_summary_is_human_readable() {
     assert!(text.contains("provider-config options:"));
     assert!(text.contains("api_key (string, secret, env OPENFIGI_API_KEY)"));
     assert!(text.contains("mutually exclusive: exchCode | micCode"));
+}
+
+mod frozen {
+    use super::*;
+    use canon::{registry::projection, witness::hash_bytes};
+    use std::path::Path;
+
+    fn jsonl(rows: &[Value]) -> String {
+        rows.iter().map(|row| format!("{row}\n")).collect()
+    }
+
+    fn fixture(root: &Path, origins: Value, complete: bool) {
+        let template: Value = serde_json::from_str(include_str!(
+            "fixtures/providers/neutral-identity/manifest.json"
+        ))
+        .unwrap();
+        let profile = json!({
+            "version":"neutral.v1","scope":"subset-a","grain":"organisation","as_of":"2026-03-01",
+            "package_bindings":template["package_bindings"],
+            "projection":{"namespace":"cik","match_field":"company","surface_field":"name"}
+        })
+        .to_string();
+        fs::write(root.join("profile.yaml"), &profile).unwrap();
+        let mut raw = Vec::new();
+        for (company, name, key) in [
+            ("supported", "Provider", "0000000123"),
+            ("ambiguous", "Rejected", "456"),
+            ("ambiguous", "Provider", "789"),
+            ("stale", "Old", "234"),
+            ("vetoed", "Blocked", "345"),
+            ("attribute", "Attribute", "567"),
+            ("wrong", "Attribute", "678"),
+            ("conflict", "Filing", "987"),
+        ] {
+            raw.push(json!({
+                "record_id":format!("r{}",raw.len()+1),"company":company,"name":name,
+                "identifier_namespace":"cik","identifier_value":key,
+                "as_of":if company=="stale" {"2025-01-01"} else {"2026-03-01"},
+                "veto":if company=="vetoed" {"true"} else {"false"}
+            }));
+        }
+        let data = jsonl(&raw);
+        fs::write(root.join("source.jsonl"), &data).unwrap();
+        let digest = hash_bytes(data.as_bytes());
+        let facts:Vec<_> = raw.iter().enumerate().map(|(i,row)| {
+            let mut fields = row.clone();
+            fields["value"] = row["identifier_value"].clone();
+            json!({"fact_key":row["record_id"],"fact_schema":template["provider_manifest"]["mapping"]["fact_schema"],
+                "fields":fields,"source_digest":digest,
+                "locator":{"source_path":"source.jsonl","record_ordinal":i+1,"line_number":i+1,"field_path":"identifier_value"}})
+        }).collect();
+        let parts:Vec<_> = facts.chunks(4).enumerate().map(|(i,records)|{
+            let path = format!("part-{i}.jsonl");
+            let data = jsonl(records);
+            fs::write(root.join(&path), &data).unwrap();
+            json!({"path":path,"bytes":data.len(),"records":records.len(),"content_digest":hash_bytes(data.as_bytes())})
+        }).collect();
+        let input = json!({
+            "version":canon::registry::frozen::INPUT_VERSION,"provider_manifest":template["provider_manifest"],
+            "source_manifest":{"manifest_version":template["source_manifest_version"],"source_id":template["source_id"],
+                "source_version":template["source_version"],"source_revision":template["source_revision"],
+                "files":[{"path":"source.jsonl","media_type":template["source_media_type"],"content_digest":digest,"bytes":data.len()}]},
+            "scope":"subset-a","grain":"organisation","as_of":"2026-03-01","complete":complete,
+            "origin_ids":origins,"profile_version":"neutral.v1","profile_blake3":hash_bytes(profile.as_bytes()),
+            "package_bindings":template["package_bindings"],"parts":parts
+        });
+        fs::write(root.join("input.json"), input.to_string()).unwrap();
+    }
+
+    fn filing(id: &str, origins: Value) -> Value {
+        let mut row = json!({
+            "obs_id":id,"entity_type":"organisation","surface":id,
+            "attrs":{"company":id,"as_of":"2026-03-01"},"context":{"scope":"subset-a"},
+            "source":{"channel":"filing","lineage":format!("filing:{id}"),"ancestry":{"status":"known","origin_source_ids":origins}}
+        });
+        if id == "supported" {
+            row["surface"] = json!("Filing");
+            row["keys"] = json!({"cik":"123"});
+        }
+        row
+    }
+
+    fn run(root: &Path, emit: &str, extra: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_canon"))
+            .current_dir(root)
+            .args([
+                "registry",
+                "search-evidence",
+                "--observations",
+                "filings.jsonl",
+                "--profile",
+                "profile.yaml",
+                "--emit",
+                emit,
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+
+    fn replay(root: &Path, emit: &str) -> Vec<u8> {
+        let out = run(
+            root,
+            emit,
+            &["--source", "frozen", "--input-manifest", "input.json"],
+        );
+        assert!(
+            out.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    #[test]
+    fn frozen_admission_binds_streams_and_excludes_rejected_hits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fixture(root, json!(["c"]), true);
+        let mut rows: Vec<_> = [
+            "supported",
+            "ambiguous",
+            "missing",
+            "stale",
+            "vetoed",
+            "wrong",
+            "conflict",
+        ]
+        .iter()
+        .map(|id| filing(id, json!(["a", "b"])))
+        .collect();
+        rows[5]["keys"] = json!({"cik":"123"});
+        let path = root.join("filings.jsonl");
+        let original = jsonl(&rows);
+        fs::write(&path, &original).unwrap();
+        let report = replay(root, "json");
+        let value: Value = serde_json::from_slice(&report).unwrap();
+        assert_eq!(value["selected"], 1, "{value}");
+        assert_eq!(
+            value["withheld"],
+            json!({"ambiguous":1,"missing":1,"stale":1,"vetoed":1,"key_mismatch":1,"surface_conflict":1})
+        );
+        assert_eq!(
+            value["matches"][0]["alternatives"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let observations = replay(root, "observations");
+        let evidence = replay(root, "evidence");
+        for (name, stream) in [("observations", &observations), ("evidence", &evidence)] {
+            assert_eq!(jsonl(value[name].as_array().unwrap()).as_bytes(), stream);
+            assert_eq!(value["bindings"][name], hash_bytes(stream));
+        }
+        assert_eq!(value["evidence"][0]["type"], "same_key");
+        assert_eq!(
+            value["evidence"][0]["right"],
+            value["observations"][0]["obs_id"]
+        );
+        assert_eq!(value["evidence"][0]["left"], "supported");
+        assert_eq!(value["observations"][0]["keys"], json!({"cik":"123"}));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let verify = |obs: &[u8], ev: &[u8]| {
+            projection::verify(
+                &root.join("input.json"),
+                &root.join("profile.yaml"),
+                &path,
+                &report,
+                obs,
+                ev,
+            )
+        };
+        verify(&observations, &evidence).unwrap();
+        assert!(verify(&evidence, &observations).is_err());
+        let mut injected = observations.clone();
+        injected.extend_from_slice(b"{\"keys\":{\"cik\":\"456\"}}\n");
+        assert!(verify(&injected, &evidence).is_err());
+        rows.reverse();
+        fs::write(&path, jsonl(&rows)).unwrap();
+        assert!(verify(&observations, &evidence).is_err());
+        assert_eq!(replay(root, "observations"), observations);
+        assert_eq!(replay(root, "evidence"), evidence);
+        fixture(root, json!(["c"]), false);
+        let incomplete: Value = serde_json::from_slice(&replay(root, "json")).unwrap();
+        assert_eq!(incomplete["withheld"]["incomplete"], rows.len());
+        for mode in ["observations", "evidence"] {
+            assert!(replay(root, mode).is_empty());
+        }
+    }
+
+    #[test]
+    fn frozen_origins_and_attribute_only_signals() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fixture(root, json!(["c"]), true);
+        let path = root.join("filings.jsonl");
+        let mut row = filing("supported", json!(["a", "b"]));
+        let report = |rows: &[Value]| {
+            fs::write(&path, jsonl(rows)).unwrap();
+            serde_json::from_slice::<Value>(&replay(root, "json")).unwrap()
+        };
+        assert_eq!(report(std::slice::from_ref(&row))["selected"], 1);
+        row["obs_id"] = json!("copied");
+        row["source"]["lineage"] = json!("new-producer");
+        row["source"]["content_hash"] = json!("new-receipt");
+        let copied = report(&[row.clone(), filing("bridge", json!(["b", "c"]))]);
+        assert_eq!(copied["withheld"]["shared_origin"], 1);
+        assert_eq!(copied["observations"], json!([]));
+        let mut wrong_grain = filing("supported", json!(["a"]));
+        wrong_grain["entity_type"] = json!("person");
+        assert_eq!(report(&[wrong_grain])["withheld"]["grain_mismatch"], 1);
+        let mut wrong_scope = filing("supported", json!(["a"]));
+        wrong_scope["context"]["scope"] = json!("different");
+        assert_eq!(report(&[wrong_scope])["withheld"]["scope_mismatch"], 1);
+        row["source"]["ancestry"] = json!({"status":"unknown","origin_source_ids":[]});
+        assert_eq!(report(&[row])["withheld"]["unknown_ancestry"], 1);
+        let attribute = report(&[filing("attribute", json!(["a"]))]);
+        assert_eq!(attribute["evidence"][0]["type"], "attribute_agreement");
+        assert_eq!(attribute["observations"][0]["keys"], json!({}));
+        let collision = report(&[
+            filing("attribute", json!(["a"])),
+            filing("wrong", json!(["b"])),
+        ]);
+        assert_eq!(collision["withheld"]["surface_conflict"], 2);
+        assert_eq!(collision["observations"], json!([]));
+        assert_eq!(collision["evidence"], json!([]));
+    }
+
+    #[test]
+    fn frozen_session_commit_closure_and_exact_replay() {
+        for standalone in [true, false] {
+            let mut baseline = None;
+            for projected in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path();
+                fixture(root, json!(["c"]), true);
+                let rows: Vec<_> = [
+                    "supported",
+                    "ambiguous",
+                    "missing",
+                    "stale",
+                    "vetoed",
+                    "conflict",
+                ]
+                .iter()
+                .map(|id| filing(id, json!(["a"])))
+                .collect();
+                fs::write(root.join("filings.jsonl"), jsonl(&rows)).unwrap();
+                let command = |args: &[&str], code| {
+                    let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+                        .current_dir(root)
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert_eq!(
+                        output.status.code(),
+                        Some(code),
+                        "{args:?} {} {}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    serde_json::from_slice::<Value>(&output.stdout).unwrap()
+                };
+                let report = replay(root, "json");
+                let diagnostics: Value = serde_json::from_slice(&report).unwrap();
+                let obs = replay(root, "observations");
+                let evidence = replay(root, "evidence");
+                projection::verify(
+                    &root.join("input.json"),
+                    &root.join("profile.yaml"),
+                    &root.join("filings.jsonl"),
+                    &report,
+                    &obs,
+                    &evidence,
+                )
+                .unwrap();
+                fs::write(root.join("providers.jsonl"), obs).unwrap();
+                fs::write(root.join("evidence.jsonl"), evidence).unwrap();
+                fs::write(root.join("registries.yml"),"version: canon.session.registries.v1\nkinds:\n  organisation:\n    registry: registry\n    registry_id: firms\n    canonical_type: firm\n    prefix: ORG\n    zero_pad: 4\n    alias_file: aliases.json\n    key_file: keys.json\n").unwrap();
+                let mut rules = canon::entity::session::rules::rules_template();
+                if !standalone {
+                    rules = rules.replace(
+                        "mint_when_authoritative_key: true",
+                        "mint_when_authoritative_key: false",
+                    );
+                }
+                fs::write(root.join("rules.yaml"), rules).unwrap();
+                command(
+                    &[
+                        "session",
+                        "init",
+                        "--goal",
+                        "Frozen evidence",
+                        "--work-dir",
+                        "work",
+                        "--registries",
+                        "registries.yml",
+                    ],
+                    0,
+                );
+                let mut inputs = vec![("ingest", "filings.jsonl", rows.len())];
+                if projected {
+                    inputs.extend([
+                        ("ingest", "providers.jsonl", 1),
+                        ("assert", "evidence.jsonl", 1),
+                    ]);
+                }
+                for (verb, file, count) in inputs {
+                    let receipt = command(&["session", verb, "work", file], 0);
+                    assert_eq!(receipt["accepted"], count, "{receipt}");
+                    assert_eq!(receipt["rejected"], json!([]));
+                }
+                let solve = command(&["session", "solve", "work", "--rules", "rules.yaml"], 0);
+                assert_eq!(solve["summary"]["dangling_evidence"], 0, "{solve}");
+                assert_eq!(
+                    solve["summary"]["accepted_tier_a"],
+                    usize::from(projected || standalone)
+                );
+                let commit = || {
+                    command(
+                        &["session", "commit", "work", "--bump", "patch"],
+                        i32::from(!standalone && !projected),
+                    )
+                };
+                let committed = commit();
+                let minted = committed["minted"].as_array().unwrap().len();
+                assert_eq!(minted, usize::from(standalone || projected), "{committed}");
+                if minted == 0 {
+                    assert_eq!(committed["outcome"], "nothing_to_commit");
+                    assert_eq!(committed["registries"][0]["changed_files"], json!([]));
+                    continue;
+                }
+                let entry = &committed["registries"][0];
+                assert_eq!(entry["closures"].as_array().unwrap().len(), 1);
+                let exported = command(
+                    &[
+                        "session",
+                        "export",
+                        "work",
+                        "--format",
+                        "evidence-closure",
+                        "--out",
+                        "closures",
+                    ],
+                    0,
+                );
+                let closure = &exported["closures"][0];
+                let directory = root
+                    .join("closures")
+                    .join(closure["directory"].as_str().unwrap());
+                let records = fs::read_to_string(directory.join("observations.jsonl")).unwrap();
+                assert!(records.contains("\"obs_id\":\"supported\""));
+                if projected {
+                    assert!(
+                        records
+                            .contains(diagnostics["observations"][0]["obs_id"].as_str().unwrap())
+                    );
+                    assert!(
+                        records.contains(
+                            diagnostics["observations"][0]["source"]["content_hash"]
+                                .as_str()
+                                .unwrap()
+                        )
+                    );
+                }
+                for rejected in ["456", "789", "Rejected", "Blocked", "Old"] {
+                    assert!(!records.contains(rejected));
+                }
+                command(&["registry", "lint", "registry"], 0);
+                let lookup = |surface: &str, code| {
+                    fs::write(root.join("tape.csv"), format!("name\n{surface}\n")).unwrap();
+                    command(
+                        &[
+                            "tape.csv",
+                            "--registry",
+                            "registry",
+                            "--column",
+                            "name",
+                            "--no-witness",
+                        ],
+                        code,
+                    )
+                };
+                let id = lookup("Filing", 0)["mappings"][0]["canonical_id"].clone();
+                assert_eq!(lookup("123", 0)["mappings"][0]["canonical_id"], id);
+                if projected {
+                    assert_eq!(lookup("Provider", 0)["mappings"][0]["canonical_id"], id);
+                }
+                for rejected in ["Rejected", "456", "789", "Blocked", "Old"] {
+                    assert_eq!(lookup(rejected, 1)["summary"]["unresolved"], 1);
+                }
+                let repeat = commit();
+                assert_eq!(repeat["registries"][0]["changed_files"], json!([]));
+                assert_eq!(
+                    repeat["registries"][0]["base"],
+                    repeat["registries"][0]["new"]
+                );
+                assert_eq!(lookup("Filing", 0)["mappings"][0]["canonical_id"], id);
+                if !projected {
+                    baseline = Some(id);
+                } else if standalone {
+                    assert_eq!(baseline.as_ref(), Some(&id));
+                }
+                eprintln!(
+                    "standalone={standalone} projected={projected} selected={} withheld={} minted={minted} changed={} unresolved=5 rejected=0",
+                    diagnostics["selected"],
+                    diagnostics["withheld"],
+                    entry["changed_files"].as_array().unwrap().len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_refusals_are_structured_for_every_emit_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fixture(root, json!(["c"]), true);
+        fs::write(
+            root.join("filings.jsonl"),
+            jsonl(&[filing("supported", json!(["a"]))]),
+        )
+        .unwrap();
+        let check = |args: &[&str], reason: &str| {
+            for mode in ["json", "observations", "evidence"] {
+                let out = run(root, mode, args);
+                assert_eq!(out.status.code(), Some(2));
+                let bytes = if mode == "json" {
+                    assert!(out.stderr.is_empty());
+                    out.stdout
+                } else {
+                    assert!(out.stdout.is_empty());
+                    out.stderr
+                };
+                let report: Value = serde_json::from_slice(&bytes).unwrap();
+                let refusal = &report["refusal"];
+                assert_eq!(refusal["code"], "E_PARSE");
+                assert_eq!(refusal["detail"]["reason"], reason, "{report}");
+                assert_eq!(refusal["detail"]["writes_performed"], false);
+                assert_eq!(
+                    refusal["next_command"],
+                    "canon registry search-evidence --help"
+                );
+            }
+        };
+        for args in [
+            &[][..],
+            &["--source", "frozen"],
+            &["--input-manifest", "input.json"],
+            &[
+                "--source",
+                "openfigi-search",
+                "--cache",
+                "cache",
+                "--input-manifest",
+                "input.json",
+            ],
+            &[
+                "--source",
+                "frozen",
+                "--cache",
+                "cache",
+                "--input-manifest",
+                "input.json",
+            ],
+            &[
+                "--source",
+                "frozen",
+                "--input-manifest",
+                "input.json",
+                "--provider-config",
+                "api_key=private",
+            ],
+        ] {
+            check(args, "invalid_options");
+        }
+        let args = &["--source", "frozen", "--input-manifest", "input.json"];
+        fs::write(root.join("profile.yaml"), "version: changed").unwrap();
+        check(args, "compatibility_policy");
+        fixture(root, json!(["c"]), true);
+        let part = root.join("part-1.jsonl");
+        let data = fs::read_to_string(&part)
+            .unwrap()
+            .replace("Blocked", "Altered");
+        fs::write(part, data).unwrap();
+        check(args, "digest_mismatch");
+    }
 }
 
 fn provider_ids(catalog: &Value) -> Vec<&str> {
