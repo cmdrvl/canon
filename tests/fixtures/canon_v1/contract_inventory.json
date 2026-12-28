@@ -1247,6 +1247,14 @@
       "source_path": "src/extensions/source_mapping.rs"
     },
     {
+      "id": "canon.provider.input.v1",
+      "family": "provider",
+      "action": "preserve",
+      "access_boundary": "public_crate_api",
+      "crate_module": "canon::registry::frozen",
+      "source_path": "src/registry/provider/frozen.rs"
+    },
+    {
       "id": "canon.provider.reconcile.v1",
       "family": "provider",
       "action": "preserve",
@@ -1508,6 +1516,7 @@
     { "id": "canon.entity.session.sample.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.entity-types.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.relations.v1", "family": "entity", "action": "preserve" },
+    { "id": "canon.entity.session.issuance.v1", "family": "entity", "action": "preserve", "source_path": "src/session/mod.rs" },
     { "id": "canon.session.registries.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.session.scoped_conflict.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.session.adjudications.v1", "family": "entity", "action": "preserve" },
