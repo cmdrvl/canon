@@ -378,23 +378,21 @@ pub fn finalize_manifest(mut manifest: ProviderManifest) -> ProviderSdkResult<Pr
     Ok(manifest)
 }
 
-pub fn finalize_source_bundle(
-    mut bundle: FrozenSourceBundle,
-) -> ProviderSdkResult<FrozenSourceBundle> {
-    bundle.manifest.manifest_version = normalized_non_empty(
-        &bundle.manifest.manifest_version,
-        "manifest.manifest_version",
-    )?;
-    bundle.manifest.source_id =
-        normalized_non_empty(&bundle.manifest.source_id, "manifest.source_id")?;
-    bundle.manifest.source_version =
-        normalized_non_empty(&bundle.manifest.source_version, "manifest.source_version")?;
-    bundle.manifest.source_revision =
-        normalized_non_empty(&bundle.manifest.source_revision, "manifest.source_revision")?;
+/// Validate the declarations independently of the source bytes. File-backed
+/// readers can check a manifest before opening any of its parts.
+pub fn finalize_source_manifest(
+    mut manifest: FrozenSourceManifest,
+) -> ProviderSdkResult<FrozenSourceManifest> {
+    manifest.manifest_version =
+        normalized_non_empty(&manifest.manifest_version, "manifest.manifest_version")?;
+    manifest.source_id = normalized_non_empty(&manifest.source_id, "manifest.source_id")?;
+    manifest.source_version =
+        normalized_non_empty(&manifest.source_version, "manifest.source_version")?;
+    manifest.source_revision =
+        normalized_non_empty(&manifest.source_revision, "manifest.source_revision")?;
 
-    bundle.manifest.files = dedupe_components(
-        bundle
-            .manifest
+    manifest.files = dedupe_components(
+        manifest
             .files
             .into_iter()
             .map(normalize_declared_source_file)
@@ -402,6 +400,13 @@ pub fn finalize_source_bundle(
         |file| file.path.clone(),
         "declared source file",
     )?;
+    Ok(manifest)
+}
+
+pub fn finalize_source_bundle(
+    mut bundle: FrozenSourceBundle,
+) -> ProviderSdkResult<FrozenSourceBundle> {
+    bundle.manifest = finalize_source_manifest(bundle.manifest)?;
 
     let declared = bundle
         .manifest
@@ -440,12 +445,9 @@ pub fn finalize_source_bundle(
     }
 
     let files = declared
-        .keys()
-        .map(|path| {
-            let declared_file = declared
-                .get(path)
-                .expect("declared source file path available");
-            let provided_file = by_path.get(path).ok_or_else(|| {
+        .into_iter()
+        .map(|(path, declared_file)| {
+            let provided_file = by_path.remove(&path).ok_or_else(|| {
                 missing_source_file_error(format!("source file {} was not provided", path))
             })?;
             let digest = blake3_digest(&provided_file.content);
@@ -463,7 +465,7 @@ pub fn finalize_source_bundle(
                     declared_file.bytes
                 )));
             }
-            Ok(provided_file.clone())
+            Ok(provided_file)
         })
         .collect::<ProviderSdkResult<Vec<_>>>()?;
 
@@ -485,7 +487,7 @@ pub fn run_provider_conformance<P: FrozenSourceProvider>(
     let bundle = finalize_source_bundle(bundle.clone())?;
     validate_source_bundle_limits(&manifest, &bundle)?;
     let draft = provider.materialize(&bundle, checkpoint)?;
-    finalize_materialization(&manifest, &bundle, draft)
+    finalize_verified_materialization(&manifest, &bundle, draft)
 }
 
 pub fn finalize_materialization(
@@ -495,6 +497,15 @@ pub fn finalize_materialization(
 ) -> ProviderSdkResult<ProviderMaterializationPackage> {
     let manifest = finalize_manifest(manifest.clone())?;
     let bundle = finalize_source_bundle(bundle.clone())?;
+    validate_source_bundle_limits(&manifest, &bundle)?;
+    finalize_verified_materialization(&manifest, &bundle, draft)
+}
+
+fn finalize_verified_materialization(
+    manifest: &ProviderManifest,
+    bundle: &FrozenSourceBundle,
+    draft: ProviderMaterializationDraft,
+) -> ProviderSdkResult<ProviderMaterializationPackage> {
     let declared_paths = bundle
         .manifest
         .files
@@ -596,7 +607,7 @@ pub fn finalize_materialization(
     quarantined_rows.dedup();
 
     let package_version = "provider_materialization_package.v1".to_string();
-    let source_manifest_digest = source_manifest_digest(&bundle)?;
+    let source_manifest_digest = canonical_digest(&bundle.manifest)?;
     let payload = ProviderMaterializationPackagePayload {
         package_version: package_version.clone(),
         provider_id: manifest.provider_id.clone(),
@@ -715,6 +726,11 @@ fn validate_source_bundle_limits(
     manifest: &ProviderManifest,
     bundle: &FrozenSourceBundle,
 ) -> ProviderSdkResult<()> {
+    if manifest.source_manifest_version != bundle.manifest.manifest_version {
+        return Err(compatibility_policy_error(
+            "source manifest version differs from the provider declaration",
+        ));
+    }
     let total_input_bytes = bundle.files.iter().try_fold(0usize, |acc, file| {
         acc.checked_add(file.content.len()).ok_or_else(|| {
             resource_limit_error("source bundle byte count overflowed usize during validation")

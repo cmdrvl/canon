@@ -42,6 +42,10 @@ fn external_fixture_provider_passes_conformance_without_core_changes() {
     );
 
     let package = run_provider_conformance(&provider, &bundle, None).expect("provider conforms");
+    assert_eq!(
+        package.source_manifest_digest,
+        provider_sdk::source_manifest_digest(&bundle).unwrap()
+    );
     assert_eq!(package.provider_id, "pkg.synthetic.provider");
     assert_eq!(package.facts.len(), 2);
     assert!(package.quarantined_rows.is_empty());
@@ -150,6 +154,50 @@ fn resource_limits_and_undeclared_file_reads_are_rejected() {
     let error = run_provider_conformance(&undeclared_provider, &bundle, None)
         .expect_err("undeclared file usage should fail");
     assert_eq!(error.code, ProviderSdkErrorCode::UndeclaredFile);
+}
+
+#[test]
+fn source_manifest_version_is_checked_before_materialization_and_direct_finalization() {
+    let provider = FixtureProvider;
+    let mut bundle = fixture_bundle(
+        "records.pipe",
+        "record_id|fact_type|subject|value|status\nr1|fact.synthetic|alpha|north|ok\n",
+        "rev-version",
+    );
+    let draft = provider.materialize(&bundle, None).unwrap();
+    bundle.manifest.manifest_version = "frozen_source_manifest.v2".into();
+    let error = run_provider_conformance(&provider, &bundle, None).unwrap_err();
+    assert_eq!(error.code, ProviderSdkErrorCode::CompatibilityPolicy);
+    let error =
+        provider_sdk::finalize_materialization(&provider.manifest(), &bundle, draft).unwrap_err();
+    assert_eq!(error.code, ProviderSdkErrorCode::CompatibilityPolicy);
+}
+
+#[test]
+fn manifest_only_validation_matches_bundle_and_rejects_bad_declarations() {
+    let mut bundle = fixture_bundle("records.pipe", "record_id\nr1\n", "rev-manifest");
+    let manifest = provider_sdk::finalize_source_manifest(bundle.manifest.clone()).unwrap();
+    assert_eq!(
+        provider_sdk::finalize_source_bundle(bundle.clone())
+            .unwrap()
+            .manifest,
+        manifest
+    );
+    bundle.manifest.files[0].content_digest = "blake3:bad".into();
+    assert_eq!(
+        provider_sdk::finalize_source_manifest(bundle.manifest.clone())
+            .unwrap_err()
+            .code,
+        ProviderSdkErrorCode::ArtifactContract
+    );
+    bundle.manifest = manifest;
+    bundle.manifest.files[0].path = "../records.pipe".into();
+    assert_eq!(
+        provider_sdk::finalize_source_manifest(bundle.manifest)
+            .unwrap_err()
+            .code,
+        ProviderSdkErrorCode::ArtifactContract
+    );
 }
 
 #[test]

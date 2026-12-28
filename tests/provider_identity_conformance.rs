@@ -159,6 +159,18 @@ fn neutral_fixture_provider_emits_distinct_black_box_fact_families() {
     )
     .expect("neutral provider conforms");
 
+    let provider = NeutralIdentityProvider {
+        mode: ProviderMode::Valid,
+    };
+    let draft = provider.materialize(&bundle, None).unwrap();
+    let direct =
+        provider_sdk::finalize_materialization(&provider.manifest(), &bundle, draft).unwrap();
+    assert_eq!(direct, package);
+    assert_eq!(
+        package.source_manifest_digest,
+        provider_sdk::source_manifest_digest(&bundle).unwrap()
+    );
+
     let projected = package.facts.iter().map(project_fact).collect::<Vec<_>>();
     assert_eq!(projected, expected.projected_facts);
     assert_eq!(expected.selection_predicate, fixture.selection_predicate);
