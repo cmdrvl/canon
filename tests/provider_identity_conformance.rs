@@ -9,7 +9,7 @@ use provider_sdk::{
     ProviderMaterializationDraft, ProviderSdkError, ProviderSdkErrorCode, ProviderSdkResult,
     SourceRecordLocator, provider_manifest_schema_version, run_provider_conformance, semantic_diff,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -36,7 +36,7 @@ struct NeutralFixtureManifest {
     package_bindings: NeutralPackageBindings,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 struct NeutralPackageBindings {
     ontology_package: String,
     identity_vocabulary_package: String,
@@ -143,6 +143,213 @@ fn provider_sdk_docs_and_schema_describe_neutral_fact_family_boundary() {
             "provider sdk docs should mention {required}"
         );
     }
+}
+
+#[test]
+fn frozen_reader_verifies_shards_locators_and_resume_against_neutral_facts() {
+    use canon::provider_sdk::ProviderSdkErrorCode as Code;
+    use canon::registry::frozen::{self, Input, Outcome, Part};
+    let fixture = fixture_manifest();
+    let source = fixture_bundle(FIXTURE_SOURCE_JSONL, &fixture.source_revision);
+    let expected = run_provider_conformance(
+        &NeutralIdentityProvider {
+            mode: ProviderMode::Valid,
+        },
+        &source,
+        None,
+    )
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manifest = root.join("input.json");
+    let profile = root.join("profile.yaml");
+    let profile_bytes = serde_json::to_vec(&serde_json::json!({
+        "version":"neutral.v1","scope":"subset-a","grain":"organisation","as_of":"2026-03-01",
+        "package_bindings":fixture.package_bindings
+    }))
+    .unwrap();
+    std::fs::write(&profile, &profile_bytes).unwrap();
+    std::fs::write(root.join(&fixture.source_path), FIXTURE_SOURCE_JSONL).unwrap();
+    let mut input: Input = serde_json::from_value(serde_json::json!({
+        "version":frozen::INPUT_VERSION,"provider_manifest":fixture.provider_manifest,
+        "source_manifest":source.manifest,"scope":"subset-a","grain":"organisation","as_of":"2026-03-01",
+        "complete":true,"origin_ids":["fixture:neutral"],"profile_version":"neutral.v1",
+        "profile_blake3":format!("blake3:{}",blake3::hash(&profile_bytes)),
+        "package_bindings":fixture.package_bindings,"parts":[],
+        "pages":[{"source_path":fixture.source_path,"request_sha256":canon::distribution::cache::sha256_digest(b"subset-a"),
+            "response_sha256":canon::distribution::cache::sha256_digest(FIXTURE_SOURCE_JSONL.as_bytes())}]
+    })).unwrap();
+    let part = |name: &str, records: &[ProviderFactRecord]| {
+        let data = records
+            .iter()
+            .map(|fact| serde_json::to_string(fact).unwrap() + "\n")
+            .collect::<String>();
+        std::fs::write(root.join(name), &data).unwrap();
+        Part {
+            path: name.into(),
+            content_digest: source_digest(&data),
+            bytes: data.len(),
+            records: records.len(),
+        }
+    };
+    let write =
+        |input: &Input| std::fs::write(&manifest, serde_json::to_vec(input).unwrap()).unwrap();
+    let read = |checkpoint| frozen::read(&manifest, &profile, checkpoint, None);
+    for chunk in [1, expected.facts.len()] {
+        input.parts = expected
+            .facts
+            .chunks(chunk)
+            .enumerate()
+            .map(|(i, rows)| part(&format!("facts-{i}.jsonl"), rows))
+            .collect();
+        write(&input);
+        let Outcome::Complete(result) = read(None).unwrap() else {
+            panic!("expected a complete package")
+        };
+        assert_eq!(
+            serde_json::to_value(&result.package).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(result.records, expected.facts.len());
+        assert!(result.peak_buffered_records <= input.provider_manifest.limits.max_facts);
+        println!(
+            "records={} bytes={} rejected={} digest={}",
+            result.records,
+            result.bytes,
+            result.package.quarantined_rows.len(),
+            result.package.content_digest
+        );
+    }
+    input.parts = vec![
+        part("a.jsonl", &expected.facts[..1]),
+        part("b.jsonl", &expected.facts[1..]),
+    ];
+    write(&input);
+    let Outcome::Interrupted(checkpoint) =
+        frozen::read(&manifest, &profile, None, Some(1)).unwrap()
+    else {
+        panic!("missing checkpoint")
+    };
+    let Outcome::Complete(resumed) = read(Some(&checkpoint)).unwrap() else {
+        panic!("expected complete resume")
+    };
+    assert_eq!(resumed.package.content_digest, expected.content_digest);
+    let mut changed = input.clone();
+    changed.source_manifest.source_revision = "different".into();
+    write(&changed);
+    assert_eq!(
+        read(Some(&checkpoint)).unwrap_err().code,
+        Code::CheckpointConflict
+    );
+    let reject = |candidate: &Input, code: Code| {
+        write(candidate);
+        assert_eq!(read(None).unwrap_err().code, code);
+    };
+    for field in [
+        "ontology_package",
+        "identity_vocabulary_package",
+        "relationship_vocabulary_package",
+        "status_vocabulary_package",
+        "exception_vocabulary_package",
+        "identifier_namespace_package",
+    ] {
+        let mut value = serde_json::to_value(&input).unwrap();
+        value["package_bindings"][field] = serde_json::json!("other");
+        reject(
+            &serde_json::from_value(value).unwrap(),
+            Code::CompatibilityPolicy,
+        );
+    }
+    let mut bad = input.clone();
+    bad.parts[0].content_digest = "blake3:short".into();
+    reject(&bad, Code::ArtifactContract);
+    bad = input.clone();
+    bad.parts[0].path = "absent".into();
+    reject(&bad, Code::MissingSourceFile);
+    bad.parts[0].path = "../outside".into();
+    reject(&bad, Code::ArtifactContract);
+    bad = input.clone();
+    bad.attempted_network_access = true;
+    reject(&bad, Code::OfflinePolicy);
+    bad = input.clone();
+    bad.used_source_paths.push("unknown".into());
+    reject(&bad, Code::UndeclaredFile);
+    bad = input.clone();
+    bad.provider_manifest.limits.max_input_bytes = bad.parts[0].bytes;
+    reject(&bad, Code::ResourceLimitExceeded);
+    bad = input.clone();
+    bad.parts[1] = part("duplicate.jsonl", &expected.facts[..1]);
+    bad.provider_manifest.policies.duplicate_fact_policy =
+        canon::provider_sdk::DuplicateFactPolicy::RejectBuild;
+    reject(&bad, Code::DuplicateFact);
+    bad.provider_manifest.policies.duplicate_fact_policy =
+        canon::provider_sdk::DuplicateFactPolicy::QuarantineLaterDuplicates;
+    write(&bad);
+    let Outcome::Interrupted(duplicate_checkpoint) =
+        frozen::read(&manifest, &profile, None, Some(1)).unwrap()
+    else {
+        panic!("missing checkpoint")
+    };
+    let Outcome::Complete(duplicate) = read(Some(&duplicate_checkpoint)).unwrap() else {
+        panic!("missing result")
+    };
+    assert_eq!(duplicate.package.facts.len(), 1);
+    assert_eq!(duplicate.package.quarantined_rows.len(), 1);
+    let Outcome::Complete(uninterrupted) = read(None).unwrap() else {
+        panic!("missing result")
+    };
+    assert_eq!(duplicate.package, uninterrupted.package);
+    assert_eq!(
+        duplicate.package.quarantined_rows[0].reason_code,
+        "duplicate_fact_key"
+    );
+    let mut wrong = expected.facts[0].clone();
+    wrong.locator.field_path = Some("record_kind".into());
+    bad = input.clone();
+    bad.parts[0] = part("wrong.jsonl", &[wrong]);
+    reject(&bad, Code::DigestMismatch);
+    let mut wrong = expected.facts[0].clone();
+    wrong.locator.record_ordinal = 500;
+    bad.parts[0] = part("ordinal.jsonl", &[wrong]);
+    reject(&bad, Code::ArtifactContract);
+    bad = input.clone();
+    bad.parts[0].records += 1;
+    reject(&bad, Code::ArtifactContract);
+    bad = input.clone();
+    bad.pages[0].response_sha256 =
+        canon::distribution::cache::sha256_digest(b"substituted response");
+    reject(&bad, Code::DigestMismatch);
+    bad = input.clone();
+    bad.provider_manifest.limits.max_rows = 1;
+    reject(&bad, Code::ResourceLimitExceeded);
+    bad = input.clone();
+    let malformed = "malformed\n";
+    std::fs::write(root.join("bad.jsonl"), malformed).unwrap();
+    bad.parts.push(Part {
+        path: "bad.jsonl".into(),
+        bytes: malformed.len(),
+        records: 1,
+        content_digest: source_digest(malformed),
+    });
+    write(&bad);
+    let Outcome::Complete(quarantine) = read(None).unwrap() else {
+        panic!("missing result")
+    };
+    assert_eq!(
+        quarantine.package.quarantined_rows[0].reason_code,
+        "malformed_fact"
+    );
+    assert_eq!(
+        quarantine.package.quarantined_rows[0].locator.source_path,
+        "bad.jsonl"
+    );
+    assert_eq!(quarantine.package.facts.len(), expected.facts.len());
+    write(&input);
+    std::fs::write(root.join("b.jsonl"), "changed").unwrap();
+    assert_eq!(
+        read(Some(&checkpoint)).unwrap_err().code,
+        Code::DigestMismatch
+    );
 }
 
 #[test]

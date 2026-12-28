@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+pub mod frozen;
 pub(crate) mod search;
 pub(crate) mod search_evidence;
 

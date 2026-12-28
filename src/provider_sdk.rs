@@ -487,7 +487,7 @@ pub fn run_provider_conformance<P: FrozenSourceProvider>(
     let bundle = finalize_source_bundle(bundle.clone())?;
     validate_source_bundle_limits(&manifest, &bundle)?;
     let draft = provider.materialize(&bundle, checkpoint)?;
-    finalize_verified_materialization(&manifest, &bundle, draft)
+    finalize_verified_materialization(&manifest, &bundle.manifest, draft, Vec::new())
 }
 
 pub fn finalize_materialization(
@@ -498,22 +498,21 @@ pub fn finalize_materialization(
     let manifest = finalize_manifest(manifest.clone())?;
     let bundle = finalize_source_bundle(bundle.clone())?;
     validate_source_bundle_limits(&manifest, &bundle)?;
-    finalize_verified_materialization(&manifest, &bundle, draft)
+    finalize_verified_materialization(&manifest, &bundle.manifest, draft, Vec::new())
 }
 
-fn finalize_verified_materialization(
+pub(crate) fn finalize_verified_materialization(
     manifest: &ProviderManifest,
-    bundle: &FrozenSourceBundle,
+    source: &FrozenSourceManifest,
     draft: ProviderMaterializationDraft,
+    part_quarantine: Vec<ProviderQuarantineRow>,
 ) -> ProviderSdkResult<ProviderMaterializationPackage> {
-    let declared_paths = bundle
-        .manifest
+    let declared_paths = source
         .files
         .iter()
         .map(|file| file.path.clone())
         .collect::<BTreeSet<_>>();
-    let declared_digests = bundle
-        .manifest
+    let declared_digests = source
         .files
         .iter()
         .map(|file| (file.path.clone(), file.content_digest.clone()))
@@ -603,17 +602,21 @@ fn finalize_verified_materialization(
         deduped_facts.push(fact);
     }
 
+    quarantined_rows.extend(part_quarantine);
     quarantined_rows.sort_by(|left, right| left.quarantine_key.cmp(&right.quarantine_key));
     quarantined_rows.dedup();
+    if quarantined_rows.len() > manifest.limits.max_quarantine_rows {
+        return Err(resource_limit_error("quarantine limit exceeded"));
+    }
 
     let package_version = "provider_materialization_package.v1".to_string();
-    let source_manifest_digest = canonical_digest(&bundle.manifest)?;
+    let source_manifest_digest = canonical_digest(source)?;
     let payload = ProviderMaterializationPackagePayload {
         package_version: package_version.clone(),
         provider_id: manifest.provider_id.clone(),
         provider_version: manifest.provider_version.clone(),
         source_manifest_digest: source_manifest_digest.clone(),
-        source_revision: bundle.manifest.source_revision.clone(),
+        source_revision: source.source_revision.clone(),
         facts: deduped_facts,
         quarantined_rows,
         diagnostics,
@@ -783,7 +786,7 @@ fn normalize_declared_source_file(
     Ok(file)
 }
 
-fn normalize_fact_record(
+pub(crate) fn normalize_fact_record(
     mut fact: ProviderFactRecord,
     declared_digests: &BTreeMap<String, String>,
     expected_schema: &str,
@@ -1096,7 +1099,7 @@ fn blake3_digest(bytes: &[u8]) -> String {
     format!("blake3:{}", blake3::hash(bytes).to_hex())
 }
 
-fn canonical_digest<T: Serialize>(value: &T) -> ProviderSdkResult<String> {
+pub(crate) fn canonical_digest<T: Serialize>(value: &T) -> ProviderSdkResult<String> {
     let bytes = serde_json::to_vec(value).map_err(|error| {
         artifact_contract_error(format!(
             "failed to serialize value for digest computation: {error}"

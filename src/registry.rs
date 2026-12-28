@@ -91,6 +91,7 @@ pub use package::{
     canonical_package_bytes, compile_registry_package, parse_registry_package, plan_registry_merge,
     plan_registry_package_merge, validate_registry_package,
 };
+pub use provider::frozen;
 pub(crate) use provider::search::SearchOptions;
 pub(crate) use provider::{
     Adapter, Operation, Provider, find_provider, resolve as resolve_provider,
