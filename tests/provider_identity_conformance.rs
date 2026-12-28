@@ -308,6 +308,38 @@ fn frozen_reader_verifies_shards_locators_and_resume_against_neutral_facts() {
     bad = input.clone();
     bad.parts[0] = part("wrong.jsonl", &[wrong]);
     reject(&bad, Code::DigestMismatch);
+    // A real source file with a valid digest is still the wrong citation
+    // when its record identity differs from the fact's original record.
+    let other = FIXTURE_SOURCE_JSONL.replace("row-005", "row-999");
+    std::fs::write(root.join("other.jsonl"), &other).unwrap();
+    let mut source_file = input.source_manifest.files[0].clone();
+    source_file.path = "other.jsonl".into();
+    source_file.content_digest = source_digest(&other);
+    source_file.bytes = other.len();
+    let mut forged = expected.facts[0].clone();
+    forged.locator.source_path = source_file.path.clone();
+    forged.source_digest = source_file.content_digest.clone();
+    bad = input.clone();
+    bad.source_manifest.files.push(source_file);
+    bad.parts[0] = part("forged.jsonl", &[forged]);
+    reject(&bad, Code::DigestMismatch);
+    bad = input.clone();
+    bad.version = "canon.provider.input.v2".into();
+    reject(&bad, Code::ArtifactContract);
+    bad = input.clone();
+    bad.profile_version = "neutral.v2".into();
+    reject(&bad, Code::CompatibilityPolicy);
+    bad = input.clone();
+    bad.parts[0].bytes = usize::MAX;
+    reject(&bad, Code::ResourceLimitExceeded);
+    let mut forged_checkpoint = checkpoint.clone();
+    forged_checkpoint.records = 0;
+    write(&input);
+    assert_eq!(
+        read(Some(&forged_checkpoint)).unwrap_err().code,
+        Code::CheckpointConflict
+    );
+    bad = input.clone();
     let mut wrong = expected.facts[0].clone();
     wrong.locator.record_ordinal = 500;
     bad.parts[0] = part("ordinal.jsonl", &[wrong]);
