@@ -1,0 +1,22 @@
+{
+  "version": "neutral_projection.v1",
+  "cli_version": "0.29.2",
+  "input": "canon.provider.input.v1",
+  "report": "canon.provider.search_evidence.v1",
+  "profile": "neutral.v1",
+  "selected": 1,
+  "withheld": {"ambiguous": 1},
+  "filing": "original-alpha",
+  "provider_surface": "Alpha Research Collective",
+  "provider_key": "alpha-001",
+  "locator": {"source_path":"source.jsonl","record_ordinal":1,"line_number":1,"field_path":"identifier_value"},
+  "competitor": "original-beta",
+  "competitor_count": 2,
+  "lookup": {"total":2,"resolved":1,"unresolved":1},
+  "refusals": {
+    "part":"digest_mismatch",
+    "profile":"compatibility_policy",
+    "unknown_field":"artifact_contract",
+    "escaping_link":"artifact_contract"
+  }
+}

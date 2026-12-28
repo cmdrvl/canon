@@ -1,0 +1,19 @@
+{
+  "version": "neutral.v1",
+  "scope": "subset-a",
+  "grain": "organisation",
+  "as_of": "2026-03-01",
+  "package_bindings": {
+    "ontology_package": "pkg.neutral.ontology@blake3:1111111111111111111111111111111111111111111111111111111111111111",
+    "identity_vocabulary_package": "pkg.neutral.identity_vocab@blake3:2222222222222222222222222222222222222222222222222222222222222222",
+    "relationship_vocabulary_package": "pkg.neutral.relationship_vocab@blake3:3333333333333333333333333333333333333333333333333333333333333333",
+    "status_vocabulary_package": "pkg.neutral.status_vocab@blake3:4444444444444444444444444444444444444444444444444444444444444444",
+    "exception_vocabulary_package": "pkg.neutral.exception_vocab@blake3:5555555555555555555555555555555555555555555555555555555555555555",
+    "identifier_namespace_package": "pkg.neutral.identifier_namespace@blake3:6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "projection": {
+    "namespace": "id.synthetic.external",
+    "match_field": "entity_key",
+    "surface_field": "primary_name"
+  }
+}

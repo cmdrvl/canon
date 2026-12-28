@@ -162,6 +162,30 @@ twinning rest \
   --run 'canon registry build --source openfigi --seed seeds.csv --seed-column cusip --provider-config id_type=ID_CUSIP --provider-config exchCode=US --provider-config api_key=stub-key --provider-config base_url="$TWIN_BASE_URL/v3/mapping" --output registries/openfigi-cusip/ --version 2026.06.09'
 ```
 
+### Offline producer example
+
+The portable neutral fixture under `tests/fixtures/providers/neutral-identity/portable/` targets Canon 0.29.2 with frozen intake support. Copy that directory and the matching binary to a separate machine. The example uses Python 3 and the `blake3` package to produce source and fact digests independently of Canon.
+
+```bash
+python3 portable/walkthrough.py /absolute/path/to/canon
+python3 portable/walkthrough.py /absolute/path/to/canon --producer pkg.independent.directory
+```
+
+The producer uses the public `canon.provider.manifest.v1` declaration and writes a `canon.provider.input.v1` package, raw source JSONL, ordered fact parts and a pinned `neutral.v1` profile. It runs `canon registry search-evidence --source frozen` three times and verifies the `canon.provider.search_evidence.v1` report and both streams before session intake. The session commits one identity. The next lookup resolves Alpha Research Collective and leaves Beta Analysis Bureau unresolved because two candidates compete. Both lookups must return identical bytes.
+
+The hashes verify the cited bytes. Identity still depends on the profile, the independent filing identifier and the session rules. A changed part yields `digest_mismatch`, a changed profile yields `compatibility_policy`, and unknown manifest fields or an escaping symlink yield `artifact_contract`. Inspect the refusal with `canon registry search-evidence --help` and rebuild from the original inputs before retrying.
+
+To run the pinned case from the matching source revision, set both absolute paths. Supply the trusted executable digest when using a separately built binary. The inventory pins the input files, expected outcomes and producer script.
+
+```bash
+export CANON_CONFORMANCE_BIN=/absolute/path/to/canon
+export CANON_CONFORMANCE_FIXTURES=/absolute/path/to/portable
+export CANON_CONFORMANCE_BIN_SHA256=<trusted-executable-sha256>
+cargo test --locked --features integration --test provider_identity_conformance -- --nocapture
+```
+
+### Self-authored registries
+
 Self-authored registries are local operator conventions expressed as exact aliases. The maintenance commands keep `registry.json`, version bumps, and entry counts synchronized:
 
 ```bash

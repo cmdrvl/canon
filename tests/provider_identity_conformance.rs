@@ -22,6 +22,365 @@ const FIXTURE_SOURCE_JSONL: &str = include_str!("fixtures/providers/neutral-iden
 const EXPECTED_FACTS_JSON: &str =
     include_str!("fixtures/providers/neutral-identity/expected_facts.json");
 
+mod portable {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::{
+        env, fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    const INVENTORY: &[u8] =
+        include_bytes!("fixtures/providers/neutral-identity/portable/inventory.json");
+
+    fn digest(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    struct Runner {
+        binary: PathBuf,
+        cwd: PathBuf,
+        home: PathBuf,
+        bundle: PathBuf,
+    }
+
+    impl Runner {
+        fn command(&self, args: &[&str], code: i32) -> Vec<u8> {
+            let out = Command::new(&self.binary)
+                .env_clear()
+                .env("HOME", &self.home)
+                .current_dir(&self.cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(code),
+                "{} exit {:?}",
+                args[0],
+                out.status.code()
+            );
+            if args[0] == "registry" && args[1] == "search-evidence" {
+                assert!(out.stderr.is_empty(), "unexpected projection diagnostic");
+            }
+            out.stdout
+        }
+
+        fn search(&self, mode: &str, code: i32) -> Vec<u8> {
+            let file = |name: &str| self.bundle.join(name).to_str().unwrap().to_owned();
+            self.command(
+                &[
+                    "registry",
+                    "search-evidence",
+                    "--source",
+                    "frozen",
+                    "--input-manifest",
+                    &file("input.json"),
+                    "--profile",
+                    &file("profile.yaml"),
+                    "--observations",
+                    &file("filings.jsonl"),
+                    "--emit",
+                    mode,
+                ],
+                code,
+            )
+        }
+
+        fn replay(&self, expected: &Value) -> (Value, Vec<u8>, Vec<u8>) {
+            let report: Value = serde_json::from_slice(&self.search("json", 0)).unwrap();
+            assert_eq!(report["version"], expected["report"]);
+            assert_eq!(report["selected"], expected["selected"]);
+            assert_eq!(report["withheld"], expected["withheld"]);
+            assert_eq!(report["matches"][1]["filing"], expected["competitor"]);
+            assert_eq!(
+                report["matches"][1]["alternatives"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                expected["competitor_count"]
+            );
+            let obs = &report["observations"][0];
+            assert_eq!(obs["surface"], expected["provider_surface"]);
+            assert_eq!(
+                obs["keys"]["id.synthetic.external"],
+                expected["provider_key"]
+            );
+            assert_eq!(obs["source"]["raw_locator"], expected["locator"]);
+            assert_eq!(report["evidence"][0]["type"], "same_key");
+            assert_eq!(report["evidence"][0]["left"], expected["filing"]);
+            assert_eq!(report["evidence"][0]["right"], obs["obs_id"]);
+            for name in ["observations", "evidence"] {
+                let data = self.search(name, 0);
+                let rows: Vec<Value> = std::str::from_utf8(&data)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(json!(rows), report[name]);
+                assert_eq!(
+                    report["bindings"][name],
+                    format!("blake3:{}", blake3::hash(&data))
+                );
+                fs::write(self.cwd.join(format!("{name}.jsonl")), data).unwrap();
+            }
+            for (name, path) in [
+                ("input_manifest", "input.json"),
+                ("profile", "profile.yaml"),
+                ("filings", "filings.jsonl"),
+            ] {
+                let bytes = fs::read(self.bundle.join(path)).unwrap();
+                assert_eq!(
+                    report["bindings"][name],
+                    format!("blake3:{}", blake3::hash(&bytes))
+                );
+            }
+            fs::write(self.cwd.join("registries.yml"),"version: canon.session.registries.v1\nkinds:\n  organisation:\n    registry: registry\n    registry_id: firms\n    canonical_type: firm\n    prefix: ORG\n    zero_pad: 4\n    alias_file: aliases.json\n").unwrap();
+            fs::write(self.cwd.join("rules.yml"),"version: canon.entity.session.rules.v1\nkeys:\n  id.synthetic.external: {authoritative: true, single_valued: true}\ntier_a:\n  evidence_types: [same_key, asserted_alias]\ntier_b:\n  eligible_evidence_types: [attribute_agreement]\n  min_distinct_evidence_types: 2\n  min_distinct_lineages: 2\nstandalone:\n  mint_when_authoritative_key: true\n").unwrap();
+            self.command(
+                &[
+                    "session",
+                    "init",
+                    "--goal",
+                    "Independent producer",
+                    "--work-dir",
+                    "work",
+                    "--registries",
+                    "registries.yml",
+                ],
+                0,
+            );
+            for (verb, file, count) in [
+                ("ingest", self.bundle.join("filings.jsonl"), 2),
+                ("ingest", "observations.jsonl".into(), 1),
+                ("assert", "evidence.jsonl".into(), 1),
+            ] {
+                let receipt: Value = serde_json::from_slice(
+                    &self.command(&["session", verb, "work", file.to_str().unwrap()], 0),
+                )
+                .unwrap();
+                assert_eq!(receipt["accepted"], count);
+                assert_eq!(receipt["rejected"], json!([]));
+            }
+            let solve: Value = serde_json::from_slice(
+                &self.command(&["session", "solve", "work", "--rules", "rules.yml"], 0),
+            )
+            .unwrap();
+            assert_eq!(solve["summary"]["dangling_evidence"], 0);
+            let commit: Value = serde_json::from_slice(
+                &self.command(&["session", "commit", "work", "--bump", "patch"], 0),
+            )
+            .unwrap();
+            assert_eq!(commit["minted"].as_array().unwrap().len(), 1);
+            let exported: Value = serde_json::from_slice(&self.command(
+                &[
+                    "session",
+                    "export",
+                    "work",
+                    "--format",
+                    "evidence-closure",
+                    "--out",
+                    "closures",
+                ],
+                0,
+            ))
+            .unwrap();
+            let closure = exported["closures"][0]["directory"].as_str().unwrap();
+            let records = fs::read(
+                self.cwd
+                    .join("closures")
+                    .join(closure)
+                    .join("observations.jsonl"),
+            )
+            .unwrap();
+            let text = std::str::from_utf8(&records).unwrap();
+            for field in [
+                &expected["filing"],
+                &obs["obs_id"],
+                &obs["source"]["content_hash"],
+                &obs["source"]["locator"],
+            ] {
+                assert!(text.contains(field.as_str().unwrap()));
+            }
+            assert!(!text.contains("beta-001"));
+            self.command(&["registry", "lint", "registry"], 0);
+            fs::write(
+                self.cwd.join("tape.csv"),
+                "name\nAlpha Research Collective\nBeta Analysis Bureau\n",
+            )
+            .unwrap();
+            let lookup = || {
+                self.command(
+                    &[
+                        "tape.csv",
+                        "--registry",
+                        "registry",
+                        "--column",
+                        "name",
+                        "--explicit",
+                        "--plain-json-values",
+                        "--no-witness",
+                    ],
+                    1,
+                )
+            };
+            let first = lookup();
+            assert_eq!(first, lookup());
+            let mapping: Value = serde_json::from_slice(&first).unwrap();
+            assert_eq!(mapping["summary"], expected["lookup"]);
+            assert_eq!(
+                mapping["mappings"][0]["input"],
+                expected["provider_surface"]
+            );
+            println!(
+                "selected={} withheld={} minted=1 lookup={}",
+                report["selected"], report["withheld"], mapping["summary"]
+            );
+            (report, records, first)
+        }
+
+        fn refuse(&self, expected: &Value, case: &str) {
+            let report: Value = serde_json::from_slice(&self.search("json", 2)).unwrap();
+            let refusal = &report["refusal"];
+            assert_eq!(refusal["code"], "E_PARSE");
+            assert_eq!(refusal["detail"]["reason"], expected["refusals"][case]);
+            assert_eq!(refusal["detail"]["writes_performed"], false);
+            assert_eq!(
+                refusal["next_command"],
+                "canon registry search-evidence --help"
+            );
+            assert!(!self.cwd.join("registry").exists());
+            println!("{case} exit=2 reason={}", refusal["detail"]["reason"]);
+        }
+    }
+
+    #[test]
+    fn external_binary_frozen_intake() {
+        let selection = (
+            env::var_os("CANON_CONFORMANCE_BIN"),
+            env::var_os("CANON_CONFORMANCE_FIXTURES"),
+        );
+        let (binary, root) = match selection {
+            (Some(binary), Some(root)) => (PathBuf::from(binary), PathBuf::from(root)),
+            (None, None) => (
+                PathBuf::from(env!("CARGO_BIN_EXE_canon")),
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/providers/neutral-identity/portable"),
+            ),
+            _ => panic!("set both external conformance paths"),
+        };
+        assert!(binary.is_absolute() && root.is_absolute());
+        let bin_hash = digest(&fs::read(&binary).unwrap());
+        if let Some(pin) = env::var_os("CANON_CONFORMANCE_BIN_SHA256") {
+            assert_eq!(bin_hash, pin.to_str().unwrap(), "binary pin mismatch");
+        } else if binary != Path::new(env!("CARGO_BIN_EXE_canon")) {
+            assert_eq!(
+                bin_hash,
+                digest(&fs::read(env!("CARGO_BIN_EXE_canon")).unwrap()),
+                "binary pin mismatch"
+            );
+        }
+        let inventory = fs::read(root.join("inventory.json")).unwrap();
+        assert_eq!(inventory, INVENTORY, "fixture inventory mismatch");
+        let pins: Value = serde_json::from_slice(&inventory).unwrap();
+        assert_eq!(pins["version"], "neutral_fixture_inventory.v1");
+        let files = pins["sha256"].as_object().unwrap();
+        for (name, hash) in files {
+            assert_eq!(
+                digest(&fs::read(root.join(name)).unwrap()),
+                *hash,
+                "fixture mismatch {name}"
+            );
+        }
+        let expected: Value =
+            serde_json::from_slice(&fs::read(root.join("expected.json")).unwrap()).unwrap();
+        let input: Value =
+            serde_json::from_slice(&fs::read(root.join("input.json")).unwrap()).unwrap();
+        assert_eq!(input["version"], expected["input"]);
+        assert_eq!(input["profile_version"], expected["profile"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = |label: &str| {
+            let base = tmp.path().join(label);
+            let runner = Runner {
+                binary: binary.clone(),
+                cwd: base.join("unrelated"),
+                home: base.join("empty home"),
+                bundle: base.join("bundle"),
+            };
+            for folder in [&runner.home, &runner.cwd, &runner.bundle] {
+                fs::create_dir_all(folder).unwrap();
+            }
+            for name in files.keys() {
+                fs::copy(root.join(name), runner.bundle.join(name)).unwrap();
+            }
+            runner
+        };
+        let original = stage("original");
+        let version = String::from_utf8(original.command(&["--version"], 0)).unwrap();
+        assert_eq!(
+            version.trim(),
+            format!("canon {}", expected["cli_version"].as_str().unwrap())
+        );
+        println!(
+            "external_binary_frozen_intake version={} revision={} target={} binary_sha256={bin_hash} inventory_sha256={} input={} report={} profile={}",
+            version.trim(),
+            env::var("CANON_CONFORMANCE_REVISION").unwrap_or_else(|_| "local".into()),
+            env::var("CANON_CONFORMANCE_TARGET").unwrap_or_else(|_| format!(
+                "{}-{}",
+                env::consts::ARCH,
+                env::consts::OS
+            )),
+            digest(&inventory),
+            expected["input"],
+            expected["report"],
+            expected["profile"]
+        );
+        let first = original.replay(&expected);
+        let moved = stage("relocated with spaces");
+        fs::rename(&original.bundle, tmp.path().join("offline")).unwrap();
+        assert_eq!(first, moved.replay(&expected));
+        let other = stage("second producer");
+        let mut changed = input.clone();
+        changed["provider_manifest"]["provider_id"] = json!("pkg.independent.directory");
+        changed["source_manifest"]["source_id"] = json!("independent_directory");
+        fs::write(other.bundle.join("input.json"), changed.to_string()).unwrap();
+        let second = other.replay(&expected);
+        assert_eq!(first.0["matches"], second.0["matches"]);
+        assert_eq!(
+            second.0["observations"][0]["source"]["producer"],
+            "pkg.independent.directory"
+        );
+        assert_eq!(first.2, second.2);
+        for (case, name, from, to) in [
+            ("part", "facts.jsonl", "alpha-001", "alpha-999"),
+            ("profile", "profile.yaml", "neutral.v1", "neutral.v2"),
+            (
+                "unknown_field",
+                "input.json",
+                "\"complete\": true",
+                "\"extra\": true, \"complete\": true",
+            ),
+        ] {
+            let bad = stage(case);
+            let path = bad.bundle.join(name);
+            let bytes = fs::read_to_string(&path).unwrap();
+            assert!(bytes.contains(from));
+            fs::write(path, bytes.replace(from, to)).unwrap();
+            bad.refuse(&expected, case);
+        }
+        #[cfg(unix)]
+        {
+            let bad = stage("escaping link");
+            let path = bad.bundle.join("facts.jsonl");
+            let outside = bad.cwd.join("facts.jsonl");
+            fs::rename(&path, &outside).unwrap();
+            std::os::unix::fs::symlink(outside, path).unwrap();
+            bad.refuse(&expected, "escaping_link");
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct NeutralFixtureManifest {
     fixture_manifest_version: String,

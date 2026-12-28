@@ -1,0 +1,12 @@
+{
+  "version": "neutral_fixture_inventory.v1",
+  "sha256": {
+    "input.json": "3923f9e48d55addc65f382e9ef54bb8cf425fb39a985cb749466c07ca043062b",
+    "source.jsonl": "ca5c1cafe7aa9b7717d75e8e9b096a65bc1563b4d4112296385e786193466596",
+    "facts.jsonl": "2aa1687e00f5f265dd905ad8fee151f04fcbfd7ae2efef81d3350bd85564e7c4",
+    "profile.yaml": "43a7cb6e7b91efcd9359a08298d70375f3c714ea403ba82b4d4454900fc95c6c",
+    "filings.jsonl": "2615584fcbaff40417ebb625f467a8bb05bc7ffdb6ad66502c3d1e70aaadcd51",
+    "expected.json": "42fa73feb693f8e12bf631c871bdb4a07cc61ca22b09266cc7ca8fe38edd47a9",
+    "walkthrough.py": "5ff2d67099c57e85a021dec0a01c49ab828fe2d5e85e0b1666a0dcd8f8d7d4a3"
+  }
+}
