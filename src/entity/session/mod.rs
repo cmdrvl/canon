@@ -769,7 +769,31 @@ fn compute_solve(
             && place::is_place_grain(&right_target.entity_type);
         let party_grains = party::is_party_grain(&left_target.entity_type)
             && party::is_party_grain(&right_target.entity_type);
-        if left_target.entity_type != right_target.entity_type && (place_grains || party_grains) {
+        let issuance = RELATION_TYPES.contains(&evidence_type(&record).as_str())
+            && relation_value(&record) == "issued_by";
+        if issuance {
+            let subject = relation_subject_node(
+                &record,
+                left_target_id,
+                right_target_id,
+                &left_target.node_key,
+                &right_target.node_key,
+            );
+            let (from, to) = if subject == left_target.node_key {
+                (&left_target.entity_type, &right_target.entity_type)
+            } else {
+                (&right_target.entity_type, &left_target.entity_type)
+            };
+            if !crate::session::issuer_grains(from, to) {
+                return Err(solve_refusal(
+                    "issued_by requires an instrument subject and organization object".to_owned(),
+                    json!({"reason":"invalid_issuer_grain","evidence_id":record.evidence_id,"writes_performed":false}),
+                    "Check the subject and entity types before solving",
+                ));
+            }
+        } else if left_target.entity_type != right_target.entity_type
+            && (place_grains || party_grains)
+        {
             // Two place grains never share a node, and neither do two party
             // grains, so nothing here can merge them. A relation along an
             // allowed (relation, subject grain, object grain) triple is the
@@ -3460,7 +3484,8 @@ fn relation_belongs_to_kind(
     let cross_grain = relation.object_external_id.is_none()
         && subject_kind != object_kind
         && ((place::is_place_grain(subject_kind) && place::is_place_grain(object_kind))
-            || (party::is_party_grain(subject_kind) && party::is_party_grain(object_kind)));
+            || (party::is_party_grain(subject_kind) && party::is_party_grain(object_kind))
+            || relation.relation == "issued_by");
     if !cross_grain {
         return subject_kind == context.entity_kind;
     }

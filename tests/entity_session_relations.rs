@@ -222,6 +222,103 @@ fn relation_facts(registry: &Path) -> Vec<Value> {
 }
 
 #[test]
+fn issuance_keeps_the_instrument_and_issuer_distinct_and_rejects_reversed_grains() {
+    let temp = TempDir::new().unwrap();
+    let rules = write_lines(&temp, "rules.yaml", &[RULES.trim_end().into()]);
+    let map = temp.path().join("registries.json");
+    let mut kinds = serde_json::Map::new();
+    for (kind, prefix) in [("instrument", "INS"), ("organisation", "ORG")] {
+        kinds.insert(
+            kind.into(),
+            json!({"registry":temp.path().join(kind),"registry_id":kind,
+            "prefix":prefix,"zero_pad":4,"canonical_type":kind,"alias_file":"aliases.json"}),
+        );
+    }
+    fs::write(
+        &map,
+        json!({"version":"canon.session.registries.v1","kinds":kinds}).to_string(),
+    )
+    .unwrap();
+    let work = temp.path().join("session");
+    canon()
+        .args(["session", "init", "--goal", "issuance", "--registries"])
+        .arg(map)
+        .arg("--work-dir")
+        .arg(&work)
+        .assert()
+        .success();
+    let mut note: Value = serde_json::from_str(&observation(
+        "note", "filing", "Note", "100", None, None, None,
+    ))
+    .unwrap();
+    note["entity_type"] = json!("instrument");
+    let issuer = observation("issuer", "filing", "Issuer", "200", None, None, None);
+    ingest(
+        &work,
+        &write_lines(&temp, "rows.jsonl", &[note.to_string(), issuer]),
+    );
+    assert_evidence(
+        &work,
+        &write_lines(
+            &temp,
+            "related.jsonl",
+            &[relation_evidence("note", "issuer", "issued_by", "filing")],
+        ),
+    );
+    let solution = solve(&work, &rules);
+    assert_eq!(solution["summary"]["cluster_count"], 2);
+    assert_eq!(solution["summary"]["relations"], 1);
+    let status = || {
+        let out = canon()
+            .args(["session", "status"])
+            .arg(&work)
+            .arg("--rules")
+            .arg(&rules)
+            .assert()
+            .success();
+        json_stdout(&out)
+    };
+    assert_eq!(status()["solve"]["stale"], false);
+    let aliases = temp.path().join("organisation/aliases.json");
+    let original = fs::read(&aliases).unwrap();
+    let mut changed = original.clone();
+    changed.push(b'\n');
+    fs::write(&aliases, changed).unwrap();
+    assert_eq!(
+        status()["solve"]["stale_reasons"],
+        json!(["registry_changed"])
+    );
+    fs::write(&aliases, original).unwrap();
+    let result = commit(&work, Some("0.1.0"));
+    assert_eq!(result["relations_written"], 1);
+    let facts = relation_facts(&temp.path().join("organisation"));
+    assert_eq!(facts[0]["relation"]["value"], "issued_by");
+    assert_eq!(
+        facts[0]["relation"]["vocabulary"],
+        "canon.entity.session.issuance"
+    );
+    assert_evidence(
+        &work,
+        &write_lines(
+            &temp,
+            "reverse.jsonl",
+            &[relation_evidence("issuer", "note", "issued_by", "other")],
+        ),
+    );
+    let rejected = canon()
+        .args(["session", "solve"])
+        .arg(&work)
+        .arg("--rules")
+        .arg(&rules)
+        .assert()
+        .code(2);
+    assert_eq!(
+        json_stdout(&rejected)["refusal"]["detail"]["reason"],
+        "invalid_issuer_grain"
+    );
+}
+
+#[test]
 fn resolving_again_then_recommitting_keeps_relation_fact_and_id_stable() {
     let temp = TempDir::new().expect("tempdir");
     let rules = write_lines(&temp, "stable-rules.yaml", &[RULES.trim_end().to_string()]);

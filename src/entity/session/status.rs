@@ -246,13 +246,13 @@ pub fn session_status(request: SessionStatusRequest) -> Result<SessionStatusOutp
     let session_dir = absolute_session_path(&request.session)?;
     let session_arg = request.session.display().to_string();
     let manifest = base::read_manifest(&session_dir)?;
-    let binding = manifest.registries.first().ok_or_else(|| {
-        solve_refusal(
+    if manifest.registries.is_empty() {
+        return Err(solve_refusal(
             "The session manifest has no registry binding",
             json!({"field": "registries", "writes_performed": false}),
             "Reinitialize the session with --registry, then rerun status",
-        )
-    })?;
+        ));
+    }
 
     let observations_head = base::open_stream_head(&session_dir, SESSION_OBSERVATIONS_STREAM_ID)?;
     let evidence_head = base::open_stream_head(&session_dir, SESSION_EVIDENCE_STREAM_ID)?;
@@ -281,9 +281,26 @@ pub fn session_status(request: SessionStatusRequest) -> Result<SessionStatusOutp
         *evidence_by_type.entry(kind).or_insert(0) += 1;
     }
 
-    let registry_path = Path::new(&binding.path);
-    let (registry_id, registry_version) = read_registry_identity(registry_path)?;
-    let registry_snapshot = registry_snapshot_hash(registry_path, &registry_id, &registry_version)?;
+    // Solve pins all bound kinds, in manifest order. Comparing only the
+    // first registry reports every fresh multi-kind solve as stale.
+    let mut parts = Vec::new();
+    for binding in &manifest.registries {
+        let path = Path::new(&binding.path);
+        let (id, version) = read_registry_identity(path)?;
+        let snapshot_hash = registry_snapshot_hash(path, &id, &version)?;
+        parts.push((
+            binding.kind.clone(),
+            super::SessionSolveRegistry {
+                id,
+                version,
+                snapshot_hash,
+                escrow_snapshot_hash: super::registry_escrow_snapshot_hash(path)?,
+            },
+        ));
+    }
+    let registry = super::aggregate_registry_metadata(&parts);
+    let (registry_id, registry_version, registry_snapshot) =
+        (registry.id, registry.version, registry.snapshot_hash);
     let current_registry = registry_key(&registry_id, &registry_version, &registry_snapshot);
 
     let commit_head = commit_head_snapshot

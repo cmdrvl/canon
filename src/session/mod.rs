@@ -259,6 +259,7 @@ pub struct SessionCommitRelation {
 /// The relation names the engine itself knows. Session rules may declare more
 /// role relations (`roles`), under names not in this list.
 pub const SESSION_RELATIONS: &[&str] = &[
+    "issued_by",
     "part_of",
     "owned_by",
     "managed_by",
@@ -2804,7 +2805,21 @@ fn build_relation_fact(
             false,
         ));
     }
-    let relation_kind = if relation.declared_role {
+    let relation_kind = if relation.relation == "issued_by" {
+        if !issuer_grains(&relation.subject.entity_type, &relation.object.entity_type) {
+            return Err(relation_refusal(
+                "Invalid issued_by direction or grain".to_owned(),
+                false,
+            ));
+        }
+        RelationKindRef::Extension {
+            package_digest: hash_bytes(
+                b"canon.entity.session.issuance.v1:instrument:issued_by:organization",
+            ),
+            vocabulary: "canon.entity.session.issuance".to_string(),
+            value: relation.relation.clone(),
+        }
+    } else if relation.declared_role {
         RelationKindRef::Extension {
             package_digest: declared_role_package_digest(&relation.relation)?,
             vocabulary: DECLARED_ROLE_VOCABULARY.to_string(),
@@ -2948,6 +2963,10 @@ fn relation_endpoint_id(
         })
         .or_else(|| endpoint.external_id.clone())
         .filter(|id| !id.trim().is_empty())
+}
+
+pub(crate) fn issuer_grains(subject: &str, object: &str) -> bool {
+    subject == "instrument" && matches!(object, "org" | "organisation" | "organization")
 }
 
 fn relation_entity_type(value: &str) -> RelationEntityTypeRef {
@@ -3439,7 +3458,8 @@ fn compile_short_assertion(
             let relation = required_basis_string(basis, "relation", line_number)?;
             if !matches!(
                 relation.as_str(),
-                "part_of"
+                "issued_by"
+                    | "part_of"
                     | "parent_of"
                     | "successor_of"
                     | "affiliate_of"
