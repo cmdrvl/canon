@@ -1,6 +1,4 @@
-use super::provider::{
-    ProviderConfig, RegistryMaterializedEntry, available_sources, provider_for_source,
-};
+use super::provider::{Adapter, Operation, ProviderConfig, RegistryMaterializedEntry, resolve};
 use crate::{
     RegistryBuildFailure, RegistryBuildOutput, RegistryBuildSpecialReason, RegistryBuildSummary,
     RegistryBuildUnresolvedEntry, RegistryMeta,
@@ -76,15 +74,21 @@ pub fn build_registry(
 ) -> Result<RegistryBuildOutput, RegistryBuildError> {
     let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let build_started = Instant::now();
-    let provider = provider_for_source(&request.source).ok_or_else(|| {
-        RegistryBuildError::parse(
-            format!("Unknown registry build source '{}'", request.source),
-            json!({
-                "source": request.source,
-                "available_sources": available_sources(),
-            }),
-        )
-    })?;
+    let entry = resolve(&request.source, Operation::Build)
+        .map_err(|detail| RegistryBuildError::parse("Invalid registry build source", detail))?;
+    let Adapter::Build(provider) = entry.adapter else {
+        unreachable!("build dispatch selects a materializer")
+    };
+    provider
+        .validate_options(&request.seed_column, &request.provider_options)
+        .map_err(|error| {
+            RegistryBuildError::parse(
+                error.to_string(),
+                json!({
+                    "provider": request.source, "operation": "build", "writes_performed": false
+                }),
+            )
+        })?;
 
     if request.output_dir.exists() && !request.output_dir.is_dir() {
         return Err(RegistryBuildError::io(

@@ -143,6 +143,14 @@ pub trait RegistryProvider {
     /// Machine-discoverable `--provider-config` option contract for this provider.
     fn schema(&self) -> ProviderSchema;
 
+    fn validate_options(
+        &self,
+        _seed_column: &str,
+        _options: &BTreeMap<String, String>,
+    ) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
+
     fn default_batch_size(&self, _provider_options: &BTreeMap<String, String>) -> usize {
         100
     }
@@ -156,25 +164,131 @@ pub trait RegistryProvider {
     }
 }
 
-pub fn provider_for_source(source: &str) -> Option<Box<dyn RegistryProvider>> {
-    match source {
-        "mock" => Some(Box::new(MockProvider)),
-        "openfigi" => Some(Box::new(OpenFigiProvider)),
-        _ => None,
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    Build,
+    Capture,
+    Interpret,
+}
+
+impl Operation {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Capture => "capture",
+            Self::Interpret => "interpret",
+        }
     }
 }
 
-pub fn available_sources() -> Vec<&'static str> {
-    vec!["mock", "openfigi"]
+type Capture = fn(
+    &[String],
+    &search::SearchOptions,
+    &std::path::Path,
+    bool,
+) -> Result<serde_json::Value, Box<dyn Error>>;
+type Interpret = fn(
+    &std::path::Path,
+    &std::path::Path,
+    &std::path::Path,
+    &search::SearchOptions,
+) -> Result<search_evidence::SearchEvidenceReport, Box<dyn Error>>;
+
+pub(crate) struct SearchAdapter {
+    schema: fn() -> ProviderSchema,
+    pub capture: Capture,
+    pub interpret: Interpret,
 }
 
-/// The deterministic provider catalog for `canon registry providers`, ordered
-/// by `available_sources()`.
-pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
-    available_sources()
+pub(crate) enum Adapter {
+    Build(&'static dyn RegistryProvider),
+    Search(SearchAdapter),
+}
+
+pub(crate) struct Provider {
+    id: &'static str,
+    pub grain: &'static str,
+    pub offline: &'static str,
+    pub adapter: Adapter,
+}
+
+impl Provider {
+    pub(crate) fn schema(&self) -> ProviderSchema {
+        match &self.adapter {
+            Adapter::Build(provider) => provider.schema(),
+            Adapter::Search(search) => (search.schema)(),
+        }
+    }
+
+    pub(crate) fn operations(&self) -> &'static [&'static str] {
+        match self.adapter {
+            Adapter::Build(_) => &["build"],
+            Adapter::Search(_) => &["capture", "interpret"],
+        }
+    }
+}
+
+// The order is part of the discovery contract. Each registration binds its
+// schema and entry points to the same source, independently of credentials.
+fn providers() -> [Provider; 3] {
+    [
+        Provider {
+            id: "mock",
+            grain: "identifier",
+            offline: "build",
+            adapter: Adapter::Build(&MockProvider),
+        },
+        Provider {
+            id: "openfigi",
+            grain: "instrument",
+            offline: "none",
+            adapter: Adapter::Build(&OpenFigiProvider),
+        },
+        Provider {
+            id: "openfigi-search",
+            grain: "instrument",
+            offline: "replay and interpret",
+            adapter: Adapter::Search(SearchAdapter {
+                schema: search::schema,
+                capture: search::search,
+                interpret: search_evidence::search_evidence,
+            }),
+        },
+    ]
+}
+
+pub(crate) fn resolve(source: &str, operation: Operation) -> Result<Provider, serde_json::Value> {
+    let mut detail = serde_json::json!({
+        "provider": source, "operation": operation.name(), "writes_performed": false
+    });
+    let Some(entry) = find_provider(source) else {
+        detail["available_providers"] = serde_json::json!(providers().map(|entry| entry.id));
+        if matches!(operation, Operation::Build) {
+            detail["source"] = serde_json::json!(source);
+            detail["available_sources"] = serde_json::json!(available_sources());
+        }
+        return Err(detail);
+    };
+    if !entry.operations().contains(&operation.name()) {
+        detail["supported_operations"] = serde_json::json!(entry.operations());
+        return Err(detail);
+    }
+    Ok(entry)
+}
+
+pub fn available_sources() -> Vec<&'static str> {
+    providers()
         .into_iter()
-        .chain(["openfigi-search"])
-        .filter_map(provider_schema)
+        .filter(|entry| matches!(entry.adapter, Adapter::Build(_)))
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// The deterministic provider catalog for `canon registry providers`.
+pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
+    providers()
+        .into_iter()
+        .map(|entry| entry.schema())
         .map(|schema| ProviderCatalogEntry {
             id: schema.id,
             name: schema.name,
@@ -186,10 +300,13 @@ pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
 
 /// The full option schema for one provider id, or `None` if unknown.
 pub fn provider_schema(source: &str) -> Option<ProviderSchema> {
-    if source == "openfigi-search" {
-        return Some(search::schema());
-    }
-    provider_for_source(source).map(|provider| provider.schema())
+    find_provider(source).map(|entry| entry.schema())
+}
+
+pub(crate) fn find_provider(source: &str) -> Option<Provider> {
+    let mut matches = providers().into_iter().filter(|entry| entry.id == source);
+    let entry = matches.next()?;
+    matches.next().is_none().then_some(entry)
 }
 
 struct MockProvider;
@@ -298,6 +415,23 @@ const OPENFIGI_BOOL_FILTERS: [&str; 1] = ["includeUnlistedEquities"];
 struct OpenFigiProvider;
 
 impl RegistryProvider for OpenFigiProvider {
+    fn validate_options(
+        &self,
+        seed_column: &str,
+        options: &BTreeMap<String, String>,
+    ) -> Result<(), Box<dyn Error>> {
+        let schema = self.schema();
+        if options
+            .keys()
+            .any(|key| !schema.options.iter().any(|option| &option.key == key))
+        {
+            return Err("Unsupported OpenFIGI mapping option".into());
+        }
+        openfigi_id_type(seed_column, options)?;
+        openfigi_mapping_filters(options)?;
+        Ok(())
+    }
+
     fn name(&self) -> &str {
         "openfigi"
     }
@@ -311,7 +445,7 @@ impl RegistryProvider for OpenFigiProvider {
         identifiers: &[String],
         config: &ProviderConfig,
     ) -> Result<ProviderFetchResult, Box<dyn Error>> {
-        let id_type = openfigi_id_type(config)?;
+        let id_type = openfigi_id_type(&config.seed_column, &config.provider_options)?;
         let base_url = openfigi_base_url(&config.provider_options);
         let auth_header_value = openfigi_auth_header_value(&config.provider_options);
         let mapping_filters = openfigi_mapping_filters(&config.provider_options)?;
@@ -755,28 +889,30 @@ fn select_openfigi_candidate(
     }
 }
 
-fn openfigi_id_type(config: &ProviderConfig) -> Result<String, Box<dyn Error>> {
-    if let Some(configured) = config.provider_options.get("id_type") {
+fn openfigi_id_type(
+    seed_column: &str,
+    options: &BTreeMap<String, String>,
+) -> Result<String, Box<dyn Error>> {
+    if let Some(configured) = options.get("id_type") {
         let normalized = configured.trim().to_ascii_uppercase();
         if OPENFIGI_ID_TYPES.contains(&normalized.as_str()) {
             return Ok(normalized);
         }
 
         return Err(format!(
-            "Unsupported OpenFIGI id_type '{}'; supported values: {}",
-            configured,
+            "Unsupported OpenFIGI id_type; supported values: {}",
             OPENFIGI_ID_TYPES.join(", ")
         )
         .into());
     }
 
-    match config.seed_column.to_ascii_lowercase().as_str() {
+    match seed_column.to_ascii_lowercase().as_str() {
         "cusip" => Ok("ID_CUSIP".to_string()),
         "isin" => Ok("ID_ISIN".to_string()),
         "sedol" => Ok("ID_SEDOL".to_string()),
         _ => Err(format!(
             "Cannot infer OpenFIGI id_type from seed column '{}'; set --provider-config id_type=...",
-            config.seed_column
+            seed_column
         )
         .into()),
     }
@@ -879,7 +1015,7 @@ fn parse_interval_filter(
     kind: IntervalKind,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let parsed = serde_json::from_str::<serde_json::Value>(value)
-        .map_err(|error| format!("OpenFIGI filter {key} must be a JSON array interval: {error}"))?;
+        .map_err(|_| format!("OpenFIGI filter {key} must be a JSON array interval"))?;
     let items = parsed
         .as_array()
         .ok_or_else(|| format!("OpenFIGI filter {key} must be a JSON array interval"))?;
@@ -1071,6 +1207,35 @@ fn normalize_nonempty(value: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_registrations_are_unique_sorted_and_match_their_schemas() {
+        let entries = providers();
+        assert!(entries.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert_eq!(available_sources(), ["mock", "openfigi"]);
+        for entry in entries {
+            let schema = entry.schema();
+            assert_eq!(entry.id, schema.id);
+            for example in schema.examples {
+                let options = example
+                    .provider_config
+                    .iter()
+                    .map(|pair| {
+                        let (key, value) = pair.split_once('=').unwrap();
+                        (key.to_string(), value.to_string())
+                    })
+                    .collect();
+                match &entry.adapter {
+                    Adapter::Build(provider) => provider
+                        .validate_options(&schema.seed_columns[0], &options)
+                        .unwrap(),
+                    Adapter::Search(_) => {
+                        search::SearchOptions::new(&options, None, true).unwrap();
+                    }
+                }
+            }
+        }
+    }
     use std::{
         sync::mpsc,
         thread::{self, JoinHandle},
@@ -1554,21 +1719,30 @@ mod tests {
         let mut config = openfigi_config("http://127.0.0.1:1/v3/mapping");
 
         config.seed_column = "isin".to_string();
-        assert_eq!(openfigi_id_type(&config).unwrap(), "ID_ISIN");
+        assert_eq!(
+            openfigi_id_type(&config.seed_column, &config.provider_options).unwrap(),
+            "ID_ISIN"
+        );
 
         config.seed_column = "sedol".to_string();
-        assert_eq!(openfigi_id_type(&config).unwrap(), "ID_SEDOL");
+        assert_eq!(
+            openfigi_id_type(&config.seed_column, &config.provider_options).unwrap(),
+            "ID_SEDOL"
+        );
 
         config
             .provider_options
             .insert("id_type".to_string(), "id_cusip".to_string());
-        assert_eq!(openfigi_id_type(&config).unwrap(), "ID_CUSIP");
+        assert_eq!(
+            openfigi_id_type(&config.seed_column, &config.provider_options).unwrap(),
+            "ID_CUSIP"
+        );
 
         config
             .provider_options
             .insert("id_type".to_string(), "ID_BOGUS".to_string());
         assert!(
-            openfigi_id_type(&config)
+            openfigi_id_type(&config.seed_column, &config.provider_options)
                 .unwrap_err()
                 .to_string()
                 .contains("Unsupported OpenFIGI id_type")

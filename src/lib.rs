@@ -5549,35 +5549,48 @@ fn run_registry_build(build: &RegistryBuildCli) -> Result<u8, Box<dyn Error>> {
 }
 
 #[allow(clippy::result_large_err)]
+fn registry_provider(
+    source: &str,
+    operation: registry::Operation,
+) -> Result<registry::Provider, CanonOutput> {
+    registry::resolve_provider(source, operation).map_err(|detail| {
+        let (message, next) = if detail.get("supported_operations").is_some() {
+            (
+                format!("Provider '{source}' does not support {}", operation.name()),
+                format!("canon registry provider-schema {source}"),
+            )
+        } else {
+            (
+                format!("Unknown registry provider '{source}'"),
+                "canon registry providers --emit json".to_string(),
+            )
+        };
+        refusal::create_refusal(RefusalCode::EParse, message, detail, Some(next))
+    })
+}
+
+#[allow(clippy::result_large_err)]
 fn run_registry_search(search: &cli::RegistrySearchCli) -> Result<u8, Box<dyn Error>> {
     let result = (|| {
-        if search.provider_config.iter().any(|option| {
-            option
-                .split_once('=')
-                .is_none_or(|(key, _)| key.trim().is_empty())
-        }) {
-            return Err(refusal::create_refusal(
-                RefusalCode::EParse,
-                "Invalid --provider-config option. Expected KEY=VALUE".into(),
-                serde_json::json!({}),
-                Some("canon registry provider-schema openfigi-search".to_string()),
-            ));
-        }
-        let config = parse_provider_config(&search.provider_config)?;
+        let entry = registry_provider(&search.source, registry::Operation::Capture)?;
+        let registry::Adapter::Search(adapter) = entry.adapter else {
+            unreachable!("capture dispatch selects a search adapter")
+        };
+        let config = parse_provider_config(&search.provider_config, &search.source)?;
         let options = registry::SearchOptions::new(&config, search.rate_limit_ms, search.replay)
             .map_err(|error| {
                 refusal::create_refusal(
                     RefusalCode::EParse,
                     error.to_string(),
                     serde_json::json!({}),
-                    Some("canon registry provider-schema openfigi-search".to_string()),
+                    Some(format!("canon registry provider-schema {}", search.source)),
                 )
             })?;
         let values = input::parse_input(&search.seed, &search.seed_column, None, None)
             .map_err(create_input_refusal)?;
         let mut queries = values.values.into_keys().collect::<Vec<_>>();
         queries.sort();
-        registry::search_openfigi(&queries, &options, &search.cache, search.replay)
+        (adapter.capture)(&queries, &options, &search.cache, search.replay)
             .map_err(|error| create_io_refusal(std::io::Error::other(error.to_string())))
     })();
     match result {
@@ -5608,19 +5621,14 @@ fn run_registry_search_evidence(
                 Some("canon registry search-evidence --help".to_string()),
             )
         };
-        if args.provider_config.iter().any(|option| {
-            option
-                .split_once('=')
-                .is_none_or(|(key, _)| key.trim().is_empty())
-        }) {
-            return Err(refuse(
-                "Invalid --provider-config option. Expected KEY=VALUE".to_string(),
-            ));
-        }
-        let config = parse_provider_config(&args.provider_config)?;
+        let entry = registry_provider(&args.source, registry::Operation::Interpret)?;
+        let registry::Adapter::Search(adapter) = entry.adapter else {
+            unreachable!("interpret dispatch selects a search adapter")
+        };
+        let config = parse_provider_config(&args.provider_config, &args.source)?;
         let options = registry::SearchOptions::new(&config, None, true)
             .map_err(|error| refuse(error.to_string()))?;
-        registry::search_openfigi_evidence(&args.observations, &args.profile, &args.cache, &options)
+        (adapter.interpret)(&args.observations, &args.profile, &args.cache, &options)
             .map_err(|error| refuse(error.to_string()))
     })();
     match result {
@@ -5692,6 +5700,9 @@ struct ProvidersReport {
 #[derive(Serialize)]
 struct ProviderSchemaReport {
     version: &'static str,
+    operations: &'static [&'static str],
+    grain: &'static str,
+    offline: &'static str,
     #[serde(flatten)]
     schema: registry::ProviderSchema,
 }
@@ -5722,17 +5733,27 @@ fn run_registry_providers(providers: &RegistryProvidersCli) -> Result<u8, Box<dy
 }
 
 fn run_registry_provider_schema(schema: &RegistryProviderSchemaCli) -> Result<u8, Box<dyn Error>> {
-    match registry::provider_schema(&schema.provider) {
-        Some(provider_schema) => {
+    match registry::find_provider(&schema.provider) {
+        Some(provider) => {
+            let provider_schema = provider.schema();
             match schema.emit {
                 RegistryEmitMode::Json => {
                     let report = ProviderSchemaReport {
                         version: "canon_registry_provider_schema.v0",
+                        operations: provider.operations(),
+                        grain: provider.grain,
+                        offline: provider.offline,
                         schema: provider_schema,
                     };
                     println!("{}", serde_json::to_string(&report)?);
                 }
                 RegistryEmitMode::Summary => {
+                    println!(
+                        "operations: {}\ngrain: {}\noffline: {}",
+                        provider.operations().join(", "),
+                        provider.grain,
+                        provider.offline
+                    );
                     print!("{}", render_provider_schema_summary(&provider_schema));
                 }
             }
@@ -9075,7 +9096,18 @@ fn run_registry_audit_pipeline(
 fn run_registry_build_pipeline(
     build: &RegistryBuildCli,
 ) -> Result<RegistryBuildOutput, CanonOutput> {
-    let provider_options = parse_provider_config(&build.provider_config)?;
+    let entry = registry_provider(&build.source, registry::Operation::Build)?;
+    let provider_options = parse_provider_config(&build.provider_config, &build.source)?;
+    let registry::Adapter::Build(provider) = entry.adapter else {
+        unreachable!("build dispatch selects a materializer")
+    };
+    provider.validate_options(&build.seed_column, &provider_options).map_err(|error| {
+        refusal::create_refusal(
+            RefusalCode::EParse, error.to_string(),
+            serde_json::json!({"provider":build.source,"operation":"build","writes_performed":false}),
+            Some(format!("canon registry provider-schema {}", build.source)),
+        )
+    })?;
     let input_values = input::parse_input(
         &build.seed,
         &build.seed_column,
@@ -9127,29 +9159,29 @@ fn run_registry_build_pipeline(
 }
 
 #[allow(clippy::result_large_err)]
-fn parse_provider_config(options: &[String]) -> Result<BTreeMap<String, String>, CanonOutput> {
+fn parse_provider_config(
+    options: &[String],
+    source: &str,
+) -> Result<BTreeMap<String, String>, CanonOutput> {
     let mut parsed = BTreeMap::new();
+    let invalid = |message: &str| {
+        refusal::create_refusal(
+            RefusalCode::EParse,
+            message.into(),
+            serde_json::json!({"provider":source,"writes_performed":false}),
+            Some(format!("canon registry provider-schema {source}")),
+        )
+    };
 
     for option in options {
-        let (raw_key, raw_value) = option.split_once('=').ok_or_else(|| {
-            refusal::create_refusal(
-                RefusalCode::EParse,
-                format!("Invalid --provider-config '{}'; expected KEY=VALUE", option),
-                serde_json::json!({ "provider_config": option }),
-                None,
-            )
-        })?;
+        let (raw_key, raw_value) = option
+            .split_once('=')
+            .ok_or_else(|| invalid("Invalid --provider-config option. Expected KEY=VALUE"))?;
 
         let key = raw_key.trim();
         if key.is_empty() {
-            return Err(refusal::create_refusal(
-                RefusalCode::EParse,
-                format!(
-                    "Invalid --provider-config '{}'; key cannot be empty",
-                    option
-                ),
-                serde_json::json!({ "provider_config": option }),
-                None,
+            return Err(invalid(
+                "Invalid --provider-config option. Key cannot be empty",
             ));
         }
 
@@ -9157,12 +9189,7 @@ fn parse_provider_config(options: &[String]) -> Result<BTreeMap<String, String>,
             .insert(key.to_string(), raw_value.to_string())
             .is_some()
         {
-            return Err(refusal::create_refusal(
-                RefusalCode::EParse,
-                format!("Duplicate --provider-config key '{}'", key),
-                serde_json::json!({ "provider_config_key": key }),
-                None,
-            ));
+            return Err(invalid("Duplicate --provider-config key"));
         }
     }
 

@@ -43,6 +43,13 @@ fn search_schema_lists_filters_and_capture_options() {
     let (code, schema) = run_json(&["registry", "provider-schema", "openfigi-search"]);
     assert_eq!(code, 0);
     assert_eq!(schema["id"], "openfigi-search");
+    assert_eq!(schema["operations"], json!(["capture", "interpret"]));
+    assert_eq!(schema["grain"], "instrument");
+    assert_eq!(schema["offline"], "replay and interpret");
+    assert_eq!(
+        run_json(&["registry", "provider-schema", "openfigi"]).1["operations"],
+        json!(["build"])
+    );
     assert!(schema.get("id_types").is_none());
     let options = schema["options"].as_array().unwrap();
     for key in [
@@ -130,7 +137,9 @@ fn openfigi_search_captures_pages_replays_and_marks_truncation() {
                 pages,
             ]);
         if replay {
-            command.arg("--replay").env_remove("OPENFIGI_API_KEY");
+            command
+                .args(["--source", "openfigi-search", "--replay"])
+                .env_remove("OPENFIGI_API_KEY");
         } else {
             command.env("OPENFIGI_API_KEY", "twin-only-credential");
         }
@@ -159,6 +168,7 @@ fn openfigi_search_captures_pages_replays_and_marks_truncation() {
     assert!(!receipt.contains("twin-only-credential"));
     let limited = run(&cache, "max_pages=1", false);
     assert!(limited.status.success(), "{limited:?}");
+    assert_eq!(run(&cache, "max_pages=1", true).stdout, limited.stdout);
     let limited: Value = serde_json::from_slice(&limited.stdout).unwrap();
     let limited = &limited["candidate_sets"][0];
     assert_eq!(limited["status"], "incomplete_pagination");
@@ -514,7 +524,7 @@ fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
         .assert()
         .success();
     served.join().unwrap();
-    let replay = |emit: &str| {
+    let replay = |emit: &str, source: &[&str]| {
         command()
             .args([
                 "registry",
@@ -528,6 +538,7 @@ fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
                 "--emit",
                 emit,
             ])
+            .args(source)
             .args(options)
             .assert()
             .success()
@@ -535,8 +546,13 @@ fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
             .stdout
             .clone()
     };
-    let report = replay("json");
-    assert_eq!(report, replay("json"));
+    let report = replay("json", &[]);
+    for emit in ["json", "observations", "evidence"] {
+        assert_eq!(
+            replay(emit, &[]),
+            replay(emit, &["--source", "openfigi-search"])
+        );
+    }
     let report: Value = serde_json::from_slice(&report).unwrap();
     assert_eq!(report["version"], "canon.openfigi.search_evidence.v1");
     let matches = report["matches"].as_array().unwrap();
@@ -584,8 +600,8 @@ fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
         jsonl(&filings)
     );
 
-    fs::write(root.join("providers.jsonl"), replay("observations")).unwrap();
-    fs::write(root.join("evidence.jsonl"), replay("evidence")).unwrap();
+    fs::write(root.join("providers.jsonl"), replay("observations", &[])).unwrap();
+    fs::write(root.join("evidence.jsonl"), replay("evidence", &[])).unwrap();
     fs::write(root.join("registries.yml"), "version: canon.session.registries.v1\nkinds:\n  instrument:\n    registry: registry\n    registry_id: instruments\n    canonical_type: instrument\n    prefix: INS\n    zero_pad: 4\n    alias_file: aliases.json\n").unwrap();
     command()
         .args([
@@ -1513,6 +1529,145 @@ fn provider_catalog_and_schemas_are_deterministic_and_catalog_backed() {
             option_keys.len(),
             "{id} provider schema option keys must be unique"
         );
+    }
+}
+
+#[test]
+fn provider_dispatch_refuses_before_reading_inputs_or_exposing_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    for (operation, source, args) in [
+        (
+            "build",
+            "openfigi-search",
+            &[
+                "build",
+                "--seed",
+                "missing.csv",
+                "--seed-column",
+                "cusip",
+                "--output",
+                "out",
+                "--version",
+                "1",
+            ][..],
+        ),
+        (
+            "capture",
+            "openfigi",
+            &[
+                "search",
+                "--seed",
+                "missing.csv",
+                "--seed-column",
+                "query",
+                "--cache",
+                "cache",
+            ][..],
+        ),
+        (
+            "interpret",
+            "mock",
+            &[
+                "search-evidence",
+                "--observations",
+                "missing.jsonl",
+                "--profile",
+                "missing.yaml",
+                "--cache",
+                "cache",
+            ][..],
+        ),
+        (
+            "capture",
+            "unknown",
+            &[
+                "search",
+                "--seed",
+                "missing.csv",
+                "--seed-column",
+                "query",
+                "--cache",
+                "cache",
+            ][..],
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+            .current_dir(dir.path())
+            .arg("registry")
+            .args(args)
+            .args([
+                "--source",
+                source,
+                "--provider-config",
+                "api_key=private-sentinel",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("private-sentinel"));
+        }
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let refusal = &report["refusal"];
+        assert_eq!(refusal["code"], "E_PARSE");
+        assert_eq!(refusal["detail"]["provider"], source);
+        assert_eq!(refusal["detail"]["operation"], operation);
+        assert_eq!(refusal["detail"]["writes_performed"], false);
+        if source == "unknown" {
+            assert_eq!(
+                refusal["detail"]["available_providers"],
+                json!(["mock", "openfigi", "openfigi-search"])
+            );
+            assert_eq!(
+                refusal["next_command"],
+                "canon registry providers --emit json"
+            );
+        } else {
+            assert_eq!(
+                refusal["next_command"],
+                format!("canon registry provider-schema {source}")
+            );
+        }
+    }
+    assert!(!dir.path().join("cache").exists());
+    assert!(!dir.path().join("out").exists());
+}
+
+#[test]
+fn search_and_mapping_reject_each_others_options_before_input() {
+    for args in [
+        &[
+            "registry",
+            "build",
+            "--source",
+            "openfigi",
+            "--seed",
+            "missing.csv",
+            "--seed-column",
+            "cusip",
+            "--output",
+            "out",
+            "--version",
+            "1",
+            "--provider-config",
+            "max_pages=2",
+        ][..],
+        &[
+            "registry",
+            "search",
+            "--seed",
+            "missing.csv",
+            "--seed-column",
+            "query",
+            "--cache",
+            "cache",
+            "--provider-config",
+            "id_type=ID_ISIN",
+        ][..],
+    ] {
+        let (code, output) = run_json(args);
+        assert_eq!(code, 2);
+        assert_eq!(output["refusal"]["code"], "E_PARSE");
     }
 }
 

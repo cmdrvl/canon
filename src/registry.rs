@@ -91,8 +91,10 @@ pub use package::{
     canonical_package_bytes, compile_registry_package, parse_registry_package, plan_registry_merge,
     plan_registry_package_merge, validate_registry_package,
 };
-pub(crate) use provider::search::{SearchOptions, search as search_openfigi};
-pub(crate) use provider::search_evidence::search_evidence as search_openfigi_evidence;
+pub(crate) use provider::search::SearchOptions;
+pub(crate) use provider::{
+    Adapter, Operation, Provider, find_provider, resolve as resolve_provider,
+};
 pub use provider::{
     ProviderCatalogEntry, ProviderExample, ProviderOption, ProviderSchema, provider_catalog,
     provider_schema,

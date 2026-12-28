@@ -2515,6 +2515,10 @@ pub struct RegistryBuildCli {
 
 #[derive(Args, Debug, Clone)]
 pub struct RegistrySearchCli {
+    /// Provider that captures or replays candidate sets
+    #[arg(long, default_value = "openfigi-search")]
+    pub source: String,
+
     /// Seed CSV or JSONL file containing search queries
     #[arg(long)]
     pub seed: PathBuf,
@@ -2542,6 +2546,10 @@ pub struct RegistrySearchCli {
 
 #[derive(Args, Debug, Clone)]
 pub struct RegistrySearchEvidenceCli {
+    /// Provider that interprets verified candidate sets offline
+    #[arg(long, default_value = "openfigi-search")]
+    pub source: String,
+
     /// Filing observations in Canon session JSONL format
     #[arg(long)]
     pub observations: PathBuf,

@@ -142,8 +142,8 @@ canon registry init --registry <DIR> --registry-id <ID> --prefix <PREFIX> [--zer
 canon registry export --format dbt-seed|search-index|key-crosswalk|relations-seed|entity-card|lookup-snapshot|link-evidence (--registry <REGISTRY>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]
 canon registry providers [--emit json|summary | --json]
 canon registry provider-schema <PROVIDER> [--emit json|summary | --json]
-canon registry search --seed <SEED> --seed-column <COLUMN> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]
-canon registry search-evidence --observations <JSONL> --profile <YAML> --cache <DIR> [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]
+canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COLUMN> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]
+canon registry search-evidence [--source <SOURCE>] --observations <JSONL> --profile <YAML> --cache <DIR> [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]
 canon registry next-id [PREFIX] --registry <DIR> [--zero-pad <N>] [--emit plain|json | --json]
 canon registry check-id <ID> [--registry <DIR> | --registries <MAP_YAML>] [--emit json|summary | --json]
 canon registry identity --registry <DIR> [--ref <REF>] [--emit json|summary | --json]
@@ -314,7 +314,8 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 - the OpenFIGI schema is derived from the same constants the resolver validates against, so the published contract cannot drift from runtime behavior; tests assert this and never contact `api.openfigi.com`
 - an unknown provider refuses with `E_PARSE`, the available provider ids in `detail`, and `next_command: canon registry providers --emit json`; deterministic and offline
 
-`canon registry search --seed <SEED> --seed-column <COLUMN> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]`
+`canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COLUMN> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]`
+- Both search commands default to `openfigi-search`. `registry providers` lists installed sources. `provider-schema` reports operations, grain and offline support. Choose a build source for materialization. Unsupported operations and unknown sources refuse with `E_PARSE` before reading inputs or creating a cache.
 - collects instrument candidates from OpenFIGI `/v3/search` for each distinct query in the seed column. `canon registry provider-schema openfigi-search` describes filters, `base_url`, credential fallback, and `max_pages` (default 10).
 - emits `canon.openfigi.search_candidates.v1` with the query and filters, candidate records in page order, and page receipts carrying a SHA-256 digest and UTC capture time. When a cursor remains at the page limit, the set is `truncated: true` with status `incomplete_pagination`. Search does not select a FIGI or write registry mappings or session assertions.
 - the cache stores request receipts in `openfigi-search/<request digest without prefix>.json` and exact response bytes in `oci/blobs/sha256/`. Endpoint, query, filters, and page limit identify a capture. Credentials are kept out of receipts. A repeated request uses the existing capture, and `--replay` refuses instead of using the network if the capture is missing or invalid. Use a new cache directory for a fresh capture.
