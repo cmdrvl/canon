@@ -67,7 +67,7 @@ fn lock(path: &Path, until: Instant) -> Result<File> {
     }
 }
 
-fn write_state(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_state(path: &Path, bytes: &[u8]) -> Result<()> {
     let stage = path.with_extension("pending");
     let mut file = OpenOptions::new()
         .create(true)
@@ -155,6 +155,19 @@ impl<'a> Capture<'a> {
         limits: Limits,
         delay_ms: u64,
     ) -> Result<Self> {
+        Self::open(cache, digest, source, limits, delay_ms, None)
+    }
+
+    // A batch can contain several independent resources. Each resource has
+    // one validator chain, while the budget and source clock span the batch.
+    fn open(
+        cache: &'a ContentCache,
+        digest: &str,
+        source: &str,
+        limits: Limits,
+        delay_ms: u64,
+        shared_clock: Option<&Path>,
+    ) -> Result<Self> {
         if limits.max_pages == 0
             || limits.max_calls == 0
             || limits.max_bytes == 0
@@ -182,10 +195,11 @@ impl<'a> Capture<'a> {
                     || state.calls > limits.max_calls
                     || state.bytes > limits.max_bytes
                     || state.calls < state.pages.len() as u32
-                    || state
-                        .pages
-                        .iter()
-                        .any(|page| page.validator != state.validator)
+                    || shared_clock.is_none()
+                        && state
+                            .pages
+                            .iter()
+                            .any(|page| page.validator != state.validator)
                     || state
                         .pages
                         .iter()
@@ -210,8 +224,10 @@ impl<'a> Capture<'a> {
             Err(error) => return Err(error.into()),
         };
         let source_id = sha256_digest(source.as_bytes());
+        let clocks = shared_clock.map_or(root, |path| path.join("provider-capture"));
+        fs::create_dir_all(&clocks)?;
         let clock = SourceClock {
-            path: root.join(&source_id[7..]).with_extension("clock"),
+            path: clocks.join(&source_id[7..]).with_extension("clock"),
             delay_ms,
             now: now_ms,
             sleep: std::thread::sleep,
@@ -242,6 +258,16 @@ impl<'a> Capture<'a> {
         send: impl Fn(Duration) -> std::result::Result<ureq::Response, Box<ureq::Error>>,
         page_cap: u64,
         credential: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        self.read_resource(send, page_cap, credential, !self.progress.pages.is_empty())
+    }
+
+    fn read_resource(
+        &mut self,
+        send: impl Fn(Duration) -> std::result::Result<ureq::Response, Box<ureq::Error>>,
+        page_cap: u64,
+        credential: Option<&str>,
+        continuation: bool,
     ) -> Result<Vec<u8>> {
         for attempt in 0..3 {
             if self.progress.calls >= self.progress.limits.max_calls
@@ -310,7 +336,7 @@ impl<'a> Capture<'a> {
             if let Some(value) = &validator {
                 ensure_no_credential(value.as_bytes(), credential)?;
             }
-            if !self.progress.pages.is_empty() && self.progress.validator != validator {
+            if continuation && self.progress.validator != validator {
                 return Err("capture validator changed".into());
             }
             self.progress.validator = validator;
@@ -360,6 +386,150 @@ impl<'a> Capture<'a> {
             response_bytes: Some(bytes.len() as u64),
         });
         self.save()
+    }
+}
+
+/// GET batches store their source bytes beside the offline snapshot. Replay
+/// walks the same request sequence and checks each URL before opening a blob.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GetReceipt {
+    pub request_sha256: String,
+    pub pages: Vec<Page>,
+    pub calls: u32,
+    pub bytes: u64,
+}
+
+pub(super) struct Get<'a> {
+    cache: &'a ContentCache,
+    live: Option<Capture<'a>>,
+    receipt: GetReceipt,
+    index: usize,
+}
+
+impl<'a> Get<'a> {
+    pub fn begin(
+        cache: &'a ContentCache,
+        base: &Path,
+        digest: &str,
+        source: &str,
+        limits: Limits,
+        delay: u64,
+    ) -> Result<Self> {
+        let live = Capture::open(cache, digest, source, limits, delay, Some(base))?;
+        let (calls, bytes) = live.totals();
+        let receipt = GetReceipt {
+            request_sha256: digest.to_owned(),
+            pages: live.pages().to_vec(),
+            calls,
+            bytes,
+        };
+        Ok(Self {
+            cache,
+            live: Some(live),
+            receipt,
+            index: 0,
+        })
+    }
+
+    pub fn replay(
+        cache: &'a ContentCache,
+        receipt: &GetReceipt,
+        digest: &str,
+        limits: &Limits,
+    ) -> Result<Self> {
+        if receipt.request_sha256 != digest
+            || receipt.calls > limits.max_calls
+            || receipt.bytes > limits.max_bytes
+            || receipt.pages.len() > limits.max_pages
+            || receipt.pages.len() > receipt.calls as usize
+            || receipt
+                .pages
+                .iter()
+                .try_fold(0u64, |n, p| n.checked_add(p.response_bytes?))
+                .is_none_or(|n| n > receipt.bytes)
+        {
+            return Err("invalid GET receipt".into());
+        }
+        Ok(Self {
+            cache,
+            live: None,
+            receipt: receipt.clone(),
+            index: 0,
+        })
+    }
+
+    pub fn page(
+        &mut self,
+        url: &url::Url,
+        continuation: bool,
+        cap: u64,
+        agent: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let address = url.as_str();
+        if let Some(page) = self.receipt.pages.get(self.index) {
+            if page.start.as_deref() != Some(address)
+                || !page.response_sha256.starts_with("sha256:")
+                || DateTime::parse_from_rfc3339(&page.queried_utc).is_err()
+                || continuation
+                    && (self.index == 0
+                        || self.receipt.pages[self.index - 1].validator != page.validator)
+            {
+                return Err("invalid GET page chain".into());
+            }
+            let bytes = self
+                .cache
+                .get_blob(&page.response_sha256)?
+                .ok_or("missing GET response")?;
+            if bytes.len() as u64 > cap || page.response_bytes != Some(bytes.len() as u64) {
+                return Err("invalid GET response length".into());
+            }
+            return Ok(bytes);
+        }
+        let live = self.live.as_mut().ok_or("incomplete GET receipt")?;
+        let bytes = live.read_resource(
+            |timeout| {
+                let client = ureq::AgentBuilder::new()
+                    .redirects(0)
+                    .timeout_connect(timeout.min(Duration::from_secs(10)))
+                    .build();
+                let mut request = client.get(address).timeout(timeout);
+                if let Some(agent) = agent {
+                    request = request.set("User-Agent", agent);
+                }
+                request.call().map_err(Box::new)
+            },
+            cap,
+            agent,
+            continuation,
+        )?;
+        ensure_no_credential(&bytes, agent)?;
+        Ok(bytes)
+    }
+
+    // Only validated responses may advance the resume cursor. The byte
+    // and call reservations have already been charged, even on rejection.
+    pub fn admit(&mut self, url: &url::Url, bytes: &[u8]) -> Result<&Page> {
+        let i = self.index;
+        self.index += 1;
+        if let Some(page) = self.receipt.pages.get(i) {
+            return Ok(page);
+        }
+        let live = self.live.as_mut().ok_or("missing GET page")?;
+        live.accept(Some(url.as_str().to_owned()), bytes)?;
+        Ok(&live.pages()[i])
+    }
+
+    pub fn finish(&self) -> Result<GetReceipt> {
+        let mut receipt = self.receipt.clone();
+        if let Some(live) = &self.live {
+            receipt.pages = live.pages().to_vec();
+            (receipt.calls, receipt.bytes) = live.totals();
+        }
+        if self.index != receipt.pages.len() {
+            return Err("unconsumed GET pages".into());
+        }
+        Ok(receipt)
     }
 }
 

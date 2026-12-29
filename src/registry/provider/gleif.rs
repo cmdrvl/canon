@@ -5,6 +5,7 @@ use super::{
     index::{Reader, Release, Selector, Snapshot},
     projection::{self, Report},
 };
+mod api;
 use crate::{
     keys::{KeyNamespace, is_placeholder},
     provider_sdk::{
@@ -14,6 +15,7 @@ use crate::{
     temporal::relation::{IntervalBoundary, TimeInterval, parse_valid_time},
     witness::hash_bytes,
 };
+pub(super) use api::capture;
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,10 +33,10 @@ const MAX_ROWS: usize = 100_000;
 const MAX_FANOUT: usize = 100;
 
 pub(super) fn schema() -> ProviderSchema {
-    ProviderSchema {
+    let mut schema = ProviderSchema {
         id:"gleif".into(),name:"GLEIF".into(),
-        description:"Offline LEI identity, accounting consolidation and reporting exceptions".into(),
-        seed_columns:vec!["lei".into()],id_types:vec!["lei".into()],
+        description:"LEI identity, accounting consolidation and reporting exceptions from a local snapshot or explicit API capture".into(),
+        seed_columns:vec!["lei".into(),"legal_name".into(),"fulltext".into()],id_types:vec!["lei".into()],
         id_type_inference:BTreeMap::from([("lei".into(),"lei".into())]),
         options:vec![ProviderOption {
             key:"snapshot".into(),value_type:"string".into(),required:false,secret:false,
@@ -43,7 +45,9 @@ pub(super) fn schema() -> ProviderSchema {
         }],
         mutual_exclusions:vec![],interval_encoding:Some("validity [start,end) unless explicitly bounded".into()),
         examples:vec![],
-    }
+    };
+    api::options(&mut schema);
+    schema
 }
 
 fn invalid(message: &'static str) -> ProviderSdkError {
@@ -114,6 +118,8 @@ struct Local {
     level2: Option<Vec<String>>,
     exceptions: Option<Vec<String>>,
     files: BTreeMap<String, String>,
+    #[serde(default)]
+    capture: Option<api::Receipt>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,6 +161,54 @@ impl Row {
     }
 
     fn source(&self, field: &str) -> Value {
+        if let Some(wire) = self.data.get("_wire") {
+            let mut source = wire.clone();
+            let pointer = wire["pointer"].as_str().unwrap_or_default();
+            let suffix = match field {
+                "lei" => "lei".into(),
+                "legal_name" => "entity/legalName/name".into(),
+                "entity_status" => "entity/status".into(),
+                "jurisdiction" => "entity/legalJurisdiction".into(),
+                "registration_status" => "registration/status".into(),
+                "recorded_at" => "registration/lastUpdateDate".into(),
+                "start_node_id" => "relationship/startNode/id".into(),
+                "end_node_id" => "relationship/endNode/id".into(),
+                "relationship_type" => "relationship/type".into(),
+                "relationship_status" => "relationship/status".into(),
+                "exception_category" => "category".into(),
+                "exception_reason1" => "reason".into(),
+                _ if field.starts_with("period_") => {
+                    let (index, part) = field[7..]
+                        .split_once('_')
+                        .expect("normalized relationship period");
+                    let index = index.parse::<usize>().expect("normalized period index") - 1;
+                    let part = match part {
+                        "start_date" => "startDate",
+                        "end_date" => "endDate",
+                        _ => "type",
+                    };
+                    format!("relationship/periods/{index}/{part}")
+                }
+                _ if field.starts_with("/successors/") => {
+                    if let Some(path) = wire["event_sources"][field].as_str() {
+                        path.to_owned()
+                    } else if self.data["successors"]
+                        .as_array()
+                        .is_some_and(|v| v.len() == 1)
+                        && wire["singular_successor"] == true
+                    {
+                        field.replacen("/successors/0", "entity/successorEntity", 1)
+                    } else {
+                        field.replacen("/successors/", "entity/successorEntities/", 1)
+                    }
+                }
+                _ => field
+                    .trim_start_matches('/')
+                    .replace("other_names/", "entity/otherNames/"),
+            };
+            source["field_path"] = json!(format!("{pointer}/attributes/{suffix}"));
+            return source;
+        }
         json!({"source_path":self.locator.source_path,"source_digest":self.digest,
             "record_ordinal":self.locator.record_ordinal,"line_number":self.locator.line_number,
             "field_path":field})
@@ -183,7 +237,12 @@ impl Row {
         locator.field_path = fields
             .iter()
             .find(|field| self.data.get(**field).is_some())
-            .map(|field| (*field).to_owned());
+            .map(|field| {
+                self.source(field)["field_path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
         let fields = BTreeMap::from([
             ("value".into(), key.into()),
             ("identifier_namespace".into(), "lei".into()),
@@ -691,6 +750,10 @@ pub(super) fn local_release(
     let local: Local =
         serde_json::from_slice(raw).map_err(|_| invalid("invalid GLEIF snapshot"))?;
     let (policy, profile_digest) = profile(profile_path)?;
+    if let Some(receipt) = &local.capture {
+        api::verify(manifest, raw, receipt)
+            .map_err(|_| invalid("invalid GLEIF capture receipt"))?;
+    }
     if local.version != SNAPSHOT_VERSION
         || local.scope != policy.scope
         || local.as_of != policy.as_of
@@ -741,7 +804,29 @@ pub(super) fn local_release(
         return Err(invalid("extra GLEIF source file"));
     }
     let count = rows.len();
-    let facts = materialize(rows, &policy)?;
+    for row in &mut rows {
+        if local.capture.is_some() {
+            let source = &row.data["_wire"];
+            row.digest = source["source_digest"]
+                .as_str()
+                .ok_or_else(|| invalid("missing capture digest"))?
+                .to_owned();
+            row.locator.source_path = source["source_path"]
+                .as_str()
+                .ok_or_else(|| invalid("missing capture path"))?
+                .to_owned();
+            row.locator.record_ordinal = source["record_ordinal"]
+                .as_u64()
+                .ok_or_else(|| invalid("missing capture ordinal"))?;
+        } else if row.data.get("_wire").is_some() {
+            return Err(invalid("unverified GLEIF capture locator"));
+        }
+    }
+    let facts = if rows.is_empty() && local.capture.is_some() {
+        Vec::new()
+    } else {
+        materialize(rows, &policy)?
+    };
     let manifest_digest = hash_bytes(raw);
     let lineage = canonical_digest(
         &json!({"version":local.version,"scope":local.scope,"origins":local.origin_ids,"bindings":policy.package_bindings}),
@@ -798,6 +883,9 @@ pub(super) fn portable_release(manifest: &Path, path: &Path) -> ProviderSdkResul
         let data = raw
             .remove(&fact.fact_key)
             .ok_or_else(|| invalid("missing GLEIF citation"))?;
+        if data.get("_wire").is_some() {
+            return Err(invalid("unverified GLEIF capture locator"));
+        }
         let family = match data["source_role"].as_str() {
             Some("entity") => Family::Entity,
             Some("relationship") => Family::Relationship,
@@ -877,7 +965,14 @@ impl Cut {
                 (reader.snapshot.clone(), Some(reader))
             }
             (None, Some(manifest)) if options.is_empty() => {
-                let release = portable_release(manifest, path)?;
+                let raw = frozen::bounded_bytes(manifest)?;
+                let header: Value =
+                    serde_json::from_slice(&raw).map_err(|_| invalid("invalid GLEIF input"))?;
+                let release = if header["version"] == SNAPSHOT_VERSION {
+                    local_release(manifest, &raw, path)?
+                } else {
+                    portable_release(manifest, path)?
+                };
                 let mut snapshot = release.result;
                 snapshot.snapshot = release.manifest_digest;
                 for fact in release.facts {

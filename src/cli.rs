@@ -1302,7 +1302,7 @@ pub enum RegistrySubcommand {
     Audit(RegistryAuditCli),
     /// Materialize a registry from a provider and seed corpus
     Build(RegistryBuildCli),
-    /// Collect or replay OpenFIGI search candidates from a seed column
+    /// Capture or replay provider evidence from a seed column
     Search(RegistrySearchCli),
     /// Match cached OpenFIGI candidates and emit evidence for an existing session
     SearchEvidence(RegistrySearchEvidenceCli),
@@ -2525,7 +2525,7 @@ pub struct RegistrySearchCli {
     #[arg(long)]
     pub seed: PathBuf,
 
-    /// Column containing OpenFIGI query text
+    /// Column containing the provider's identifiers or search text
     #[arg(long)]
     pub seed_column: String,
 
@@ -2541,7 +2541,7 @@ pub struct RegistrySearchCli {
     #[arg(long)]
     pub rate_limit_ms: Option<u64>,
 
-    /// OpenFIGI option such as currency=USD or max_pages=10
+    /// Provider option from registry provider-schema, such as max_pages=10
     #[arg(long, value_name = "KEY=VALUE")]
     pub provider_config: Vec<String>,
 }

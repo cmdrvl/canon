@@ -2178,7 +2178,7 @@
       "usage": "canon registry provider-schema <PROVIDER> [--emit json|summary | --json]"
     },
     {
-      "description": "Collect OpenFIGI instrument candidate pages and SHA-256 receipts, or replay cached responses offline. Does not write registry mappings or assign FIGIs",
+      "description": "Capture OpenFIGI instrument candidates or GLEIF organisation evidence with SHA-256 receipts. Replay cached responses offline",
       "exit_codes": {
         "0": {
           "domain": "positive",
@@ -2234,14 +2234,14 @@
           "type": "integer"
         },
         {
-          "description": "Repeatable OpenFIGI search option. Discover keys with canon registry provider-schema openfigi-search",
+          "description": "Repeatable provider option. Discover keys with canon registry provider-schema <SOURCE>",
           "flag": "--provider-config",
           "name": "provider_config",
           "type": "string"
         }
       ],
       "output_mode": "json",
-      "output_schema": "canon.openfigi.search_candidates.v1",
+      "output_schema": "canon.openfigi.search_candidates.v1 | canon.gleif.api.v1",
       "read_only": false,
       "recovery": {
         "next_command": "canon registry provider-schema openfigi-search",
@@ -4438,11 +4438,13 @@
       "seed_columns": []
     },
     {
-      "description": "Offline LEI identity, accounting consolidation and reporting exceptions",
+      "description": "LEI identity, accounting consolidation and reporting exceptions from a local snapshot or explicit API capture",
       "id": "gleif",
       "name": "GLEIF",
       "seed_columns": [
-        "lei"
+        "lei",
+        "legal_name",
+        "fulltext"
       ]
     },
     {

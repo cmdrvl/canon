@@ -6158,9 +6158,9 @@
     {
       "name": "registry search",
       "usage": "canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]",
-      "description": "Collect OpenFIGI instrument candidate pages and SHA-256 receipts, or replay cached responses offline. Does not write registry mappings or assign FIGIs",
+      "description": "Capture OpenFIGI instrument candidates or GLEIF organisation evidence with SHA-256 receipts. Replay cached responses offline",
       "output_mode": "json",
-      "output_schema": "canon.openfigi.search_candidates.v1",
+      "output_schema": "canon.openfigi.search_candidates.v1 | canon.gleif.api.v1",
       "exit_codes": {
         "0": {"meaning": "Candidate sets emitted, including explicit incomplete pagination", "domain": "positive"},
         "2": {"meaning": "REFUSAL / invalid input, missing or invalid replay receipt, or provider failure", "domain": "error"}
@@ -6172,7 +6172,7 @@
         {"name": "cache", "flag": "--cache", "type": "path", "required": true, "description": "Directory holding request receipts and digest-addressed response bytes"},
         {"name": "replay", "flag": "--replay", "type": "boolean", "default": false, "description": "Require cached response receipts and do not contact the provider"},
         {"name": "rate_limit_ms", "flag": "--rate-limit-ms", "type": "integer", "description": "Override the live delay between requests in milliseconds"},
-        {"name": "provider_config", "flag": "--provider-config", "type": "string", "description": "Repeatable OpenFIGI search option. Discover keys with canon registry provider-schema openfigi-search"}
+        {"name": "provider_config", "flag": "--provider-config", "type": "string", "description": "Repeatable provider option. Discover keys with canon registry provider-schema <SOURCE>"}
       ],
       "status": "implemented",
       "read_only": false,
@@ -10916,8 +10916,8 @@
     {
       "id": "gleif",
       "name": "GLEIF",
-      "description": "Offline LEI identity, accounting consolidation and reporting exceptions",
-      "seed_columns": ["lei"]
+      "description": "LEI identity, accounting consolidation and reporting exceptions from a local snapshot or explicit API capture",
+      "seed_columns": ["lei", "legal_name", "fulltext"]
     },
     {
       "id": "mock",

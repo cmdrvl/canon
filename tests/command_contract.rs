@@ -1568,7 +1568,7 @@ impl RuntimeHarness {
                 .assert_eq("providers.0.id", json!("frozen"))
                 .assert_eq("providers.0.seed_columns", json!([]))
                 .assert_eq("providers.1.id", json!("gleif"))
-                .assert_eq("providers.1.seed_columns", json!(["lei"]))
+                .assert_eq("providers.1.seed_columns", json!(["lei","legal_name","fulltext"]))
                 .assert_eq("providers.2.id", json!("mock"))
                 .assert_eq("providers.3.id", json!("openfigi"))
                 .assert_eq("providers.4.id", json!("openfigi-search"))

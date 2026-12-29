@@ -8,6 +8,8 @@
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, thread, time::Duration};
+#[path = "support/provider_twins.rs"]
+mod twins;
 
 /// The compiled operator manifest, the same bytes `canon --describe` emits.
 const OPERATOR_JSON: &str = include_str!("../operator.json");
@@ -388,7 +390,7 @@ fn concurrent_openfigi_capture_resumes_one_chain_and_keeps_revision_pins() {
 
 #[test]
 #[ignore = "requires the pinned Twinning REST binary"]
-fn twinning_openfigi_capture_replays_without_reissuing_a_complete_chain() {
+fn provider_twins_openfigi_capture_replays_without_reissuing_a_complete_chain() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     fs::write(root.join("seed.csv"), "name\nTwin Issuer\nTwin Issuer\n").unwrap();
@@ -411,39 +413,11 @@ fn twinning_openfigi_capture_replays_without_reissuing_a_complete_chain() {
     let spec = json!({"openapi":"3.0.3","info":{"title":"OpenFIGI","version":"1"},
         "paths":{"/v3/search":{"post":{"responses":{"200":{"description":"page"}}}}},
         "x-twinning":{"response-stubs":[first,second]}});
-    fs::write(root.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
-    let binary = std::env::var_os("TWINNING_BIN").expect("provide the pinned Twinning executable");
     let child = format!(
         r#""{}" registry search --seed seed.csv --seed-column name --cache cache --rate-limit-ms 1 --provider-config base_url="$TWIN_BASE_URL/v3/search" --provider-config revision=wire --provider-config max_pages=2 --provider-config max_calls=3 --provider-config max_bytes=128 > result.json"#,
         env!("CARGO_BIN_EXE_canon")
     );
-    let run = std::process::Command::new(binary)
-        .current_dir(root)
-        .env_clear()
-        .env("HOME", root)
-        .env("PATH", "/usr/bin:/bin")
-        .args([
-            "rest",
-            "--json",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--spec",
-            "spec.json",
-            "--report",
-            "twin.json",
-            "--run",
-            &child,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let report: Value = serde_json::from_slice(&fs::read(root.join("twin.json")).unwrap()).unwrap();
+    let report = twins::rest(root, &spec, &child, &[]);
     assert_eq!(
         report["session"]["response_stubs"],
         json!({"page-one":1,"page-two":1})
@@ -511,6 +485,560 @@ fn twinning_openfigi_capture_replays_without_reissuing_a_complete_chain() {
         );
     }
     println!("Twinning REST calls=2 warm=0 replay=0");
+}
+
+#[test]
+fn gleif_requests_bind_the_query_family_and_resume_after_a_throttle() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let id = "5493001KJTIIGC8Y1R12";
+    fs::write(
+        root.join("seed.csv"),
+        format!("lei,name\n{id},North & South\n"),
+    )
+    .unwrap();
+    fs::write(root.join("profile.yml"),r#"{"version":"canon.gleif.match_profile.v1","grain":"organisation","scope":"group","as_of":"2026-03-01"}"#).unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "base_url=http://{}/api/v1/lei-records",
+        server.server_addr()
+    );
+    let worker = thread::spawn(move || {
+        let entity = json!({"id":id,"type":"lei-records","attributes":{"lei":id,"entity":{"legalName":{"name":"North & South"},"status":"ACTIVE"},"registration":{"status":"ISSUED"}}});
+        let page = json!({"data":[entity],"meta":{"pagination":{"currentPage":1,"perPage":100,"total":1,"lastPage":1}}});
+        for i in 0..5 {
+            let req = server
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap();
+            let url = url::Url::parse(&format!("http://127.0.0.1{}", req.url())).unwrap();
+            if i == 2 {
+                assert_eq!(url.path(), format!("/api/v1/lei-records/{id}"));
+                assert!(url.query().is_none());
+                req.respond(tiny_http::Response::from_string(
+                    json!({"data":entity}).to_string(),
+                ))
+                .unwrap();
+                continue;
+            }
+            assert_eq!(url.path(), "/api/v1/lei-records");
+            let params: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+            if i >= 3 {
+                assert_eq!(params["filter[lei]"], id);
+                let reply = if i == 3 {
+                    json!({"data":[],"meta":{"pagination":{"currentPage":1,"perPage":100,"total":1,"lastPage":1}}})
+                } else {
+                    json!({"data":[],"meta":{"pagination":{"currentPage":1,"perPage":100,"total":0,"lastPage":1}}})
+                };
+                req.respond(tiny_http::Response::from_string(reply.to_string()))
+                    .unwrap();
+                continue;
+            }
+            assert_eq!(params["filter[entity.legalName]"], "North & South");
+            if i == 0 {
+                let delay = tiny_http::Header::from_bytes("Retry-After", "0").unwrap();
+                req.respond(
+                    tiny_http::Response::from_string("limited")
+                        .with_status_code(429)
+                        .with_header(delay),
+                )
+                .unwrap();
+            } else {
+                req.respond(tiny_http::Response::from_string(page.to_string()))
+                    .unwrap();
+            }
+        }
+    });
+    let run = |query: &str, column: &str, options: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .args([
+                "registry",
+                "search",
+                "--source",
+                "gleif",
+                "--seed",
+                "seed.csv",
+                "--seed-column",
+                column,
+                "--cache",
+                "cache",
+                "--rate-limit-ms",
+                "1",
+                "--provider-config",
+                "revision=one",
+                "--provider-config",
+                "profile=profile.yml",
+                "--provider-config",
+                &endpoint,
+                "--provider-config",
+                query,
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        )
+    };
+    for key in [
+        "page_size=201",
+        "snapshot=bad",
+        "api_key=private",
+        "base_url=http://example.invalid",
+    ] {
+        let (code, report) = run("query=legal_name", "name", &["--provider-config", key]);
+        assert_eq!(code, Some(2));
+        assert!(!report.to_string().contains("private"));
+    }
+    let by_name = run("query=legal_name", "name", &[]);
+    assert_eq!(by_name.0, Some(0), "{by_name:?}");
+    assert_eq!(by_name.1["calls"], 2);
+    assert_eq!(
+        by_name.1["bytes"].as_u64().unwrap(),
+        by_name.1["pages"][0]["response_bytes"].as_u64().unwrap() + 7
+    );
+    let exact = run("query=individual", "lei", &[]);
+    assert_eq!(exact.0, Some(0), "{exact:?}");
+    assert_eq!(exact.1["calls"], 1);
+    assert_eq!(run("query=lei", "lei", &[]).0, Some(2));
+    let empty = run("query=lei", "lei", &[]);
+    assert_eq!(empty.0, Some(0), "{empty:?}");
+    assert_eq!(empty.1["calls"], 2);
+    assert_eq!(empty.1["coverage"][0]["missing"], json!([id]));
+    assert_eq!(empty.1["pages"].as_array().unwrap().len(), 1);
+    worker.join().unwrap();
+    assert_eq!(run("query=lei", "lei", &["--replay"]), empty);
+    fs::write(root.join("filings.jsonl"),format!("{}\n",json!({"obs_id":"missing","entity_type":"organisation","surface":"Unknown","context":{"scope":"group"},"attrs":{"as_of":"2026-03-01"},"keys":{"lei":id},"source":{"channel":"filing","id":"filing","lineage":"filing"}}))).unwrap();
+    let report = Command::new(env!("CARGO_BIN_EXE_canon"))
+        .current_dir(root)
+        .args([
+            "registry",
+            "search-evidence",
+            "--source",
+            "gleif",
+            "--input-manifest",
+            empty.1["manifest"].as_str().unwrap(),
+            "--profile",
+            "profile.yml",
+            "--observations",
+            "filings.jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stdout)
+    );
+    let evidence: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(evidence["selected"], 0);
+    assert_eq!(evidence["observations"], json!([]));
+    assert_eq!(run("query=legal_name", "name", &["--replay"]), by_name);
+    assert_eq!(run("query=individual", "lei", &["--replay"]), exact);
+    assert_ne!(by_name.1["request_sha256"], exact.1["request_sha256"]);
+    assert_eq!(run("query=fulltext", "name", &["--replay"]).0, Some(2));
+}
+
+fn gleif_collection_route() -> Value {
+    json!({"get":{"parameters":[
+        {"name":"filter","in":"query","style":"deepObject","schema":{"type":"object","properties":{"lei":{"type":"string"},"fulltext":{"type":"string"}}}},
+        {"name":"page","in":"query","style":"deepObject","schema":{"type":"object","properties":{"number":{"type":"integer"},"size":{"type":"integer"}}}}
+    ],"responses":{"200":{"description":"page"}}}})
+}
+
+#[test]
+#[ignore = "requires pinned Twinning REST"]
+fn provider_twins_gleif_batches_hierarchy_and_replay() {
+    use std::collections::BTreeMap;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let ids: Vec<_> = (1..=5)
+        .map(|i| {
+            let body = format!("123400{i:012}");
+            let check = 98 - format!("{body}00").parse::<u128>().unwrap() % 97;
+            format!("{body}{check:02}")
+        })
+        .collect();
+    let [a, b, c, d, missing] = ids.as_slice() else {
+        unreachable!()
+    };
+    let path = "/api/v1/lei-records";
+    let member = |owner: &str, suffix: &str| format!("{path}/{owner}/{suffix}");
+    let entity = |id: &str, name: &str, status: &str| {
+        json!({
+            "id":id,"type":"lei-records","attributes":{"lei":id,"entity":{"legalName":{"name":name},"status":status},
+            "registration":{"status":if status=="ACTIVE"{"ISSUED"}else{"RETIRED"},"lastUpdateDate":"2025-01-01T00:00:00Z"}}
+        })
+    };
+    let mut child = entity(a, "Child", "ACTIVE");
+    child["relationships"] = json!({
+        "direct-parent":{"links":{"relationship-record":member(a,"direct-parent-relationship")}},
+        "ultimate-parent":{"links":{"relationship-record":member(a,"ultimate-parent-relationship")}}
+    });
+    let mut parent = entity(b, "Parent", "ACTIVE");
+    parent["relationships"] = json!({"direct-parent":{"links":{"reporting-exception":member(b,"direct-parent-reporting-exception")}}});
+    let mut prior = entity(d, "Retired", "INACTIVE");
+    prior["attributes"]["entity"]["successorEntities"] = json!([{"lei":a}]);
+    prior["attributes"]["entity"]["eventGroups"] = json!([{"groupType":"STANDALONE","events":[{
+        "type":"MERGERS_AND_ACQUISITIONS","status":"COMPLETED","effectiveDate":"2025-01-01","recordedDate":"2025-02-01",
+        "affectedFields":[{"value":a,"xpath":"/lei:LEIData/lei:LEIRecords/lei:LEIRecord/lei:Entity/lei:SuccessorEntity/lei:SuccessorLEI"}]
+    }]}]);
+    let edge = |id: &str, end: &str, role: &str| {
+        json!({"data":{"type":"relationship-records","id":id,
+        "attributes":{"relationship":{"startNode":{"type":"LEI","id":a},"endNode":{"type":"LEI","id":end},"type":role,"status":"ACTIVE",
+        "periods":[{"type":"RELATIONSHIP_PERIOD","startDate":"2020-01-01"}]},"registration":{"status":"PUBLISHED","lastUpdateDate":"2025-01-01"}}}})
+    };
+    let query = |id: &str, lei_batch: &str, number: usize, count: usize, record: Value| {
+        let next = if number < count {
+            json!(format!(
+                "{path}?filter%5Blei%5D={}&page%5Bnumber%5D={}&page%5Bsize%5D=1",
+                lei_batch.replace(',', "%2C"),
+                number + 1
+            ))
+        } else {
+            Value::Null
+        };
+        json!({"id":id,"method":"GET","path":path,"status":200,
+            "when":{"query-equals":{"filter[lei]":lei_batch,"page[number]":number.to_string(),"page[size]":"1"}},
+            "body":{"meta":{"pagination":{"currentPage":number,"perPage":1,"total":count,"lastPage":count.max(1)}},"links":{"next":next},"data":record}})
+    };
+    let one = |name: &str, url: String, body: Value| json!({"id":name,"method":"GET","path":url,"status":200,"body":body});
+    let ab = format!("{a},{b}");
+    let cd = format!("{c},{d}");
+    let stubs = vec![
+        query("a", &ab, 1, 2, json!([child])),
+        query("b", &ab, 2, 2, json!([parent])),
+        query("c", &cd, 1, 2, json!([entity(c, "Ultimate", "ACTIVE")])),
+        query("d", &cd, 2, 2, json!([prior])),
+        query("missing", missing, 1, 0, json!([])),
+        one(
+            "direct",
+            member(a, "direct-parent-relationship"),
+            edge("r1", b, "IS_DIRECTLY_CONSOLIDATED_BY"),
+        ),
+        one(
+            "ultimate",
+            member(a, "ultimate-parent-relationship"),
+            edge("r2", c, "IS_ULTIMATELY_CONSOLIDATED_BY"),
+        ),
+        one(
+            "exception",
+            member(b, "direct-parent-reporting-exception"),
+            json!({"data":{"id":"ex1","type":"reporting-exceptions","attributes":{"lei":b,"category":"DIRECT_ACCOUNTING_CONSOLIDATION_PARENT","reason":"NON_CONSOLIDATING"}}}),
+        ),
+    ];
+    let mut paths = BTreeMap::new();
+    for stub in &stubs {
+        paths.insert(
+            stub["path"].as_str().unwrap(),
+            json!({"get":{"responses":{"200":{"description":"record"}}}}),
+        );
+    }
+    paths.insert(path, gleif_collection_route());
+    let spec = json!({"openapi":"3.0.3","info":{"title":"GLEIF","version":"1"},"paths":paths,"x-twinning":{"response-stubs":stubs}});
+    fs::write(
+        root.join("seed.csv"),
+        format!("lei\n{}\n{a}\n", ids.join("\n")),
+    )
+    .unwrap();
+    let profile = json!({"version":"canon.gleif.match_profile.v1","scope":"group","as_of":"2026-03-01","grain":"organisation"});
+    fs::write(root.join("profile.yml"), profile.to_string()).unwrap();
+    let command = format!(
+        r#""{}" registry search --source gleif --seed seed.csv --seed-column lei --cache cache --rate-limit-ms 1 --provider-config profile=profile.yml --provider-config revision=wire --provider-config page_size=1 --provider-config batch_size=2 --provider-config base_url="$TWIN_BASE_URL{path}" > result.json"#,
+        env!("CARGO_BIN_EXE_canon")
+    );
+    let report = twins::rest(root, &spec, &command, &[]);
+    assert_eq!(report["session"]["request_count"], 8);
+    assert_eq!(
+        report["session"]["response_stubs"],
+        json!({"a":1,"b":1,"c":1,"d":1,"missing":1,"direct":1,"ultimate":1,"exception":1})
+    );
+    let raw = fs::read(root.join("result.json")).unwrap();
+    let result: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(result["calls"], 8);
+    assert_eq!(result["coverage"][2]["missing"], json!([missing]));
+    assert_eq!(result["coverage"][2]["complete"], true);
+    let manifest = root.join(result["manifest"].as_str().unwrap());
+    let source: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let endpoint = format!(
+        "base_url={}",
+        source["capture"]["request"]["endpoint"].as_str().unwrap()
+    );
+    let search = |replay: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_canon"));
+        cmd.current_dir(root).env_clear().env("HOME", root).args([
+            "registry",
+            "search",
+            "--source",
+            "gleif",
+            "--seed",
+            "seed.csv",
+            "--seed-column",
+            "lei",
+            "--cache",
+            "cache",
+            "--rate-limit-ms",
+            "1",
+            "--provider-config",
+            "profile=profile.yml",
+            "--provider-config",
+            "revision=wire",
+            "--provider-config",
+            "page_size=1",
+            "--provider-config",
+            "batch_size=2",
+            "--provider-config",
+            &endpoint,
+        ]);
+        if replay {
+            cmd.arg("--replay");
+        }
+        cmd.output().unwrap()
+    };
+    for replay in [false, true] {
+        assert_eq!(search(replay).stdout, raw);
+    }
+    let filings: String=ids.iter().enumerate().map(|(i,lei)|format!("{}\n",json!({"obs_id":format!("f{i}"),"surface":format!("Filing {i}"),"entity_type":"organisation",
+        "keys":{"lei":lei},"attrs":{"as_of":"2026-03-01"},"context":{"scope":"group"},"source":{"channel":"filing","id":"filing","ancestry":{"status":"known","origin_source_ids":["filing:1"]}}}))).collect();
+    fs::write(root.join("filings.jsonl"), filings).unwrap();
+    let evidence = |manifest: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_canon"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .args([
+                "registry",
+                "search-evidence",
+                "--source",
+                "gleif",
+                "--profile",
+                "profile.yml",
+                "--observations",
+                "filings.jsonl",
+                "--input-manifest",
+            ])
+            .arg(manifest)
+            .output()
+            .unwrap()
+    };
+    let result1 = evidence(&manifest);
+    assert!(
+        result1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result1.stdout)
+    );
+    let selected: Value = serde_json::from_slice(&result1.stdout).unwrap();
+    assert_eq!(selected["selected"], 3);
+    assert_eq!(selected["withheld"]["inactive_entity"], 1);
+    assert!(
+        selected["matches"]
+            .to_string()
+            .contains("NON_CONSOLIDATING")
+    );
+    let roles: BTreeSet<_> = selected["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["basis"]["relation"].as_str())
+        .collect();
+    assert_eq!(
+        roles,
+        BTreeSet::from(["parent_of", "ultimate_parent_of", "successor_of"])
+    );
+    for entry in selected["evidence"].as_array().unwrap() {
+        let fact = &entry["basis"]["provider_fact"];
+        if entry["basis"]["relation"] == "parent_of"
+            || entry["basis"]["relation"] == "ultimate_parent_of"
+        {
+            assert_eq!(fact["end_source"], Value::Null);
+            assert!(
+                fact["start_source"]["field_path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/periods/0/startDate")
+            );
+        }
+    }
+    let mut local = source.clone();
+    local.as_object_mut().unwrap().remove("capture");
+    let snapshot = root.join("snapshot");
+    fs::create_dir(&snapshot).unwrap();
+    for name in ["l1.json", "l2.json", "exceptions.json"] {
+        let mut rows: Vec<Value> =
+            serde_json::from_slice(&fs::read(manifest.with_file_name(name)).unwrap()).unwrap();
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("_wire");
+        }
+        let bytes = serde_json::to_vec(&rows).unwrap();
+        local["files"][name] = json!(format!("blake3:{}", blake3::hash(&bytes)));
+        fs::write(snapshot.join(name), bytes).unwrap();
+    }
+    let equivalent = snapshot.join("local.json");
+    fs::write(&equivalent, local.to_string()).unwrap();
+    let local: Value = serde_json::from_slice(&evidence(&equivalent).stdout).unwrap();
+    assert_eq!(local["withheld"], selected["withheld"]);
+    assert_eq!(local["selected"], selected["selected"]);
+    for (left, right) in local["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(selected["matches"].as_array().unwrap())
+    {
+        assert_eq!(left["filing"], right["filing"]);
+        assert_eq!(left["reason"], right["reason"]);
+    }
+    for (i, id) in [a, b, c].into_iter().enumerate() {
+        let row = selected["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["keys"]["lei"] == *id)
+            .unwrap();
+        let locator = &row["source"]["raw_locator"];
+        assert_eq!(
+            locator["response_sha256"],
+            result["pages"][i]["response_sha256"]
+        );
+        assert_eq!(locator["request_url"], result["pages"][i]["start"]);
+        assert_eq!(locator["field_path"], "/data/0/attributes/lei");
+        assert_eq!(locator["record_ordinal"], 1);
+    }
+    let mut edited = source.clone();
+    edited["capture"]["wire"]["calls"] = json!(9);
+    fs::write(&manifest, edited.to_string()).unwrap();
+    assert_eq!(search(true).status.code(), Some(2));
+    fs::write(&manifest, source.to_string()).unwrap();
+    let first = result["pages"][0]["response_sha256"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap();
+    let path = manifest
+        .parent()
+        .unwrap()
+        .join("oci/blobs/sha256")
+        .join(first);
+    fs::write(path, b"tampered").unwrap();
+    assert_eq!(search(true).status.code(), Some(2));
+    assert_eq!(evidence(&manifest).status.code(), Some(2));
+    println!(
+        "GLEIF: 5 LEIs, 4 records, 1 missing, 2 parents, 1 exception, {} bytes, 8 cold requests, 0 replay",
+        result["bytes"]
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Twinning REST"]
+fn provider_twins_gleif_refuses_incomplete_pages_and_rate_limit_exhaustion() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("seed.csv"), "name\nExample\n").unwrap();
+    fs::write(root.join("profile.yml"),r#"{"version":"canon.gleif.match_profile.v1","grain":"organisation","scope":"group","as_of":"2026-03-01"}"#).unwrap();
+    let path = "/api/v1/lei-records";
+    let row = json!({"type":"lei-records","id":"5493001KJTIIGC8Y1R12","attributes":{"lei":"5493001KJTIIGC8Y1R12","entity":{"legalName":{"name":"Example"},"status":"ACTIVE"},"registration":{"status":"ISSUED"}}});
+    let page = |n: usize, next: Value| {
+        json!({"id":format!("page-{n}"),"method":"GET","path":path,"status":200,
+        "when":{"query-equals":{"filter[fulltext]":"Example","page[number]":n.to_string(),"page[size]":"1"}},
+        "body":{"data":[row],"meta":{"pagination":{"currentPage":n,"perPage":1,"total":2,"lastPage":2}},"links":{"next":next}}})
+    };
+    let next = json!(format!(
+        "{path}?filter%5Bfulltext%5D=Example&page%5Bnumber%5D=2&page%5Bsize%5D=1"
+    ));
+    let test = |revision: &str, first: Value, second: Value, chaos: &[&str], count: u64| {
+        let spec = json!({"openapi":"3.0.3","info":{"title":"GLEIF","version":"1"},"paths":{path:gleif_collection_route()},"x-twinning":{"response-stubs":[first,second]}});
+        let cmd = format!(
+            r#""{}" registry search --source gleif --seed seed.csv --seed-column name --cache cache --rate-limit-ms 1 --provider-config profile=profile.yml --provider-config query=fulltext --provider-config max_calls=2 --provider-config revision={revision} --provider-config page_size=1 --provider-config base_url="$TWIN_BASE_URL{path}" > refused.json; test $? -eq 2"#,
+            env!("CARGO_BIN_EXE_canon")
+        );
+        let report = twins::rest(root, &spec, &cmd, chaos);
+        assert_eq!(
+            report["session"]["request_count"], count,
+            "{revision} {report}"
+        );
+        let response: Value =
+            serde_json::from_slice(&fs::read(root.join("refused.json")).unwrap()).unwrap();
+        assert_eq!(response["outcome"], "REFUSAL");
+        assert!(
+            fs::read_dir(root.join("cache/gleif"))
+                .unwrap()
+                .all(|dir| !dir.unwrap().path().join("input.json").exists())
+        );
+    };
+    test(
+        "repeat",
+        page(1, next.clone()),
+        page(2, Value::Null),
+        &[],
+        2,
+    );
+    test(
+        "truncated",
+        page(1, Value::Null),
+        page(2, Value::Null),
+        &[],
+        1,
+    );
+    let mut forged = page(1, next.clone());
+    forged["body"]["data"][0]["_wire"] = json!({"source_digest":"other"});
+    test("forged", forged, page(2, Value::Null), &[], 1);
+    test(
+        "foreign",
+        page(1, json!("https://example.invalid/next")),
+        page(2, Value::Null),
+        &[],
+        1,
+    );
+    test(
+        "limited",
+        page(1, next),
+        page(2, Value::Null),
+        &["--chaos", "rate_limit=1.0"],
+        2,
+    );
+    let id = "5493001KJTIIGC8Y1R12";
+    let child_path = format!("{path}/{id}/direct-child-relationships");
+    let mut parent = row.clone();
+    parent["relationships"] =
+        json!({"direct-children":{"links":{"relationship-records":child_path}}});
+    let mut first = page(1, Value::Null);
+    first["body"]["data"] = json!([parent]);
+    first["body"]["meta"]["pagination"]["total"] = json!(1);
+    first["body"]["meta"]["pagination"]["lastPage"] = json!(1);
+    let relation = json!({"id":"rr","type":"relationship-records","attributes":{
+        "relationship":{"type":"IS_DIRECTLY_CONSOLIDATED_BY","status":"ACTIVE","startNode":{"id":"5299002HNCMIUBHOMK35","type":"LEI"},"endNode":{"id":id,"type":"LEI"}},
+        "registration":{"status":"PUBLISHED"}}});
+    let mut dropped = page(1, Value::Null);
+    dropped["id"] = json!("child");
+    dropped["path"] = json!(child_path);
+    dropped["when"]["query-equals"] = json!({"page[number]":"1","page[size]":"1"});
+    dropped["body"]["data"] = json!([relation]);
+    let spec = json!({"openapi":"3.0.3","info":{"title":"GLEIF","version":"1"},"paths":{path:gleif_collection_route(),(child_path):gleif_collection_route()},"x-twinning":{"response-stubs":[first,dropped]}});
+    let cmd = format!(
+        r#""{}" registry search --source gleif --seed seed.csv --seed-column name --cache cache --rate-limit-ms 1 --provider-config profile=profile.yml --provider-config query=fulltext --provider-config relationships=children --provider-config revision=child --provider-config page_size=1 --provider-config base_url="$TWIN_BASE_URL{path}" > refused.json; test $? -eq 2"#,
+        env!("CARGO_BIN_EXE_canon")
+    );
+    let report = twins::rest(root, &spec, &cmd, &[]);
+    assert_eq!(
+        report["session"]["response_stubs"],
+        json!({"page-1":1,"child":1})
+    );
+    let refusal: Value =
+        serde_json::from_slice(&fs::read(root.join("refused.json")).unwrap()).unwrap();
+    assert!(
+        refusal["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pagination")
+    );
+    assert!(
+        fs::read_dir(root.join("cache/gleif"))
+            .unwrap()
+            .all(|dir| !dir.unwrap().path().join("input.json").exists())
+    );
 }
 
 #[test]

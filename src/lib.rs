@@ -5574,25 +5574,51 @@ fn registry_provider(
 fn run_registry_search(search: &cli::RegistrySearchCli) -> Result<u8, Box<dyn Error>> {
     let result = (|| {
         let entry = registry_provider(&search.source, registry::Operation::Capture)?;
-        let registry::Adapter::Search(adapter) = entry.adapter else {
-            unreachable!("capture dispatch selects a search adapter")
-        };
         let config = parse_provider_config(&search.provider_config, &search.source)?;
-        let options = registry::SearchOptions::new(&config, search.rate_limit_ms, search.replay)
-            .map_err(|error| {
-                refusal::create_refusal(
-                    RefusalCode::EParse,
-                    error.to_string(),
-                    serde_json::json!({}),
-                    Some(format!("canon registry provider-schema {}", search.source)),
-                )
-            })?;
+        let invalid = |error: Box<dyn Error>| {
+            refusal::create_refusal(
+                RefusalCode::EParse,
+                error.to_string(),
+                serde_json::json!({"provider":search.source,"writes_performed":false}),
+                Some(format!("canon registry provider-schema {}", search.source)),
+            )
+        };
+        let options = match &entry.adapter {
+            registry::Adapter::Search(_) => Some(
+                registry::SearchOptions::new(&config, search.rate_limit_ms, search.replay)
+                    .map_err(invalid)?,
+            ),
+            _ => None,
+        };
         let values = input::parse_input(&search.seed, &search.seed_column, None, None)
             .map_err(create_input_refusal)?;
         let mut queries = values.values.into_keys().collect::<Vec<_>>();
         queries.sort();
-        (adapter.capture)(&queries, &options, &search.cache, search.replay)
-            .map_err(|error| create_io_refusal(std::io::Error::other(error.to_string())))
+        match (entry.adapter, options) {
+            (registry::Adapter::Search(adapter), Some(options)) => {
+                (adapter.capture)(&queries, &options, &search.cache, search.replay)
+                    .map_err(|error| create_io_refusal(std::io::Error::other(error.to_string())))
+            }
+            (
+                registry::Adapter::Offline {
+                    capture: Some(capture),
+                    ..
+                },
+                None,
+            ) => capture(
+                &queries,
+                &config,
+                &search.cache,
+                search.rate_limit_ms,
+                search.replay,
+            )
+            .map_err(|error| refusal::create_refusal(
+                RefusalCode::EParse, error.to_string(),
+                serde_json::json!({"provider":search.source,"publication":"withheld","checkpoint_possible":!search.replay}),
+                Some(format!("canon registry provider-schema {}", search.source)),
+            )),
+            _ => unreachable!("capture dispatch selects a registered adapter"),
+        }
     })();
     match result {
         Ok(output) => {

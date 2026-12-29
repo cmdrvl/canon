@@ -213,8 +213,17 @@ pub(crate) enum Adapter {
     Offline {
         schema: fn() -> ProviderSchema,
         interpret: OfflineInterpret,
+        capture: Option<OfflineCapture>,
     },
 }
+
+type OfflineCapture = fn(
+    &[String],
+    &BTreeMap<String, String>,
+    &std::path::Path,
+    Option<u64>,
+    bool,
+) -> Result<serde_json::Value, Box<dyn Error>>;
 
 type OfflineInterpret = fn(
     &std::path::Path,
@@ -244,7 +253,10 @@ impl Provider {
     pub(crate) fn operations(&self) -> &'static [&'static str] {
         match self.adapter {
             Adapter::Build(_) => &["build"],
-            Adapter::Search(_) => &["capture", "interpret"],
+            Adapter::Search(_)
+            | Adapter::Offline {
+                capture: Some(_), ..
+            } => &["capture", "interpret"],
             Adapter::Frozen | Adapter::Offline { .. } => &["interpret"],
         }
     }
@@ -267,6 +279,7 @@ fn providers() -> [Provider; 6] {
             adapter: Adapter::Offline {
                 schema: gleif::schema,
                 interpret: gleif::interpret,
+                capture: Some(gleif::capture),
             },
         },
         Provider {
@@ -298,6 +311,7 @@ fn providers() -> [Provider; 6] {
             adapter: Adapter::Offline {
                 schema: sec_edgar::schema,
                 interpret: sec_edgar::interpret,
+                capture: None,
             },
         },
     ]

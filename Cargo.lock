@@ -290,6 +290,7 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "ureq",
+ "url",
  "zip",
 ]
 
