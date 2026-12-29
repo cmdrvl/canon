@@ -184,6 +184,57 @@ export CANON_CONFORMANCE_BIN_SHA256=<trusted-executable-sha256>
 cargo test --locked --features integration --test provider_identity_conformance -- --nocapture
 ```
 
+### Import a bounded MCP result
+
+The standalone Rust example in `examples/provider_import` targets Canon 0.29.2
+with frozen intake. It reads an existing result using `edgar_data.fetch_result`
+over JSON HTTP with MCP 2025-03-26 or 2025-06-18 and admissibility 1.0. Only
+explicit acquisition requires access to a configured CMD+RVL server. Tests
+exercise Twinning 0.11.3 on loopback. Hosted availability is unverified.
+
+Use a private request JSON file containing the trusted HTTPS `endpoint`,
+opaque `handle`, expected Snowflake `query_id`, source `origin` and `revision`,
+the profile's `scope` and `as_of`, ordered `columns`, and integer `page_size`,
+`max_rows`, `max_calls` and `max_bytes`. The neutral template expects the
+string fields in its `source.jsonl` including stable record IDs and a text veto
+of `true` or `false`. Supply a private template with your own pinned profile,
+provider declaration and independent filings. The importer replaces its source
+files, pages and fact parts. Use a fresh output path for each cut.
+
+```bash
+cargo build --locked --manifest-path examples/provider_import/Cargo.toml
+importer=examples/provider_import/target/debug/canon-provider-import
+canon_bin=/absolute/path/to/canon
+"$importer" --canon "$canon_bin" --template portable --request request.json --output cut
+"$importer" --canon "$canon_bin" --template portable --request request.json --output cut --acquire
+"$importer" --canon "$canon_bin" --output cut --replay
+```
+
+The first command using the importer previews the plan offline. Acquisition
+sends MCP initialization, a tool listing and only `result_handle`, `offset`
+and `limit` for each page. Set `CANON_PROVIDER_IMPORT_TOKEN` privately for
+bearer authentication over HTTPS. The importer checks the execution reference,
+columns, continuation and cumulative budgets, then asks Canon to verify the
+staged evidence before publishing it. A refused run can leave a private
+pending directory. Replay needs only the cut and Canon. The receipt binds the
+wire response digests to normalized JSONL pages and the offline report.
+
+From inside `cut`, use the same offline command for either source.
+
+```bash
+canon registry search-evidence --source frozen --input-manifest input.json \
+  --profile profile.yaml --observations filings.jsonl --emit json
+```
+
+To exercise the complete local workflow, build the example as above and run
+the following in a loopback-only namespace with the pinned Twinning binary.
+
+```bash
+TWINNING_BIN=/absolute/path/to/twinning cargo test --locked --features integration \
+  --test cli_smoke --test provider_schema --test provider_identity_conformance \
+  -- provider_twins_ --ignored --nocapture --test-threads=1
+```
+
 ### Self-authored registries
 
 Self-authored registries are local operator conventions expressed as exact aliases. The maintenance commands keep `registry.json`, version bumps, and entry counts synchronized:

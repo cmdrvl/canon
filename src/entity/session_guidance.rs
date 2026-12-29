@@ -37,6 +37,8 @@ pub(crate) struct Input {
     #[serde(default)]
     pub(crate) attempts: Vec<Attempt>,
     #[serde(default)]
+    pub(crate) provider_returns: BTreeMap<String, std::path::PathBuf>,
+    #[serde(default)]
     scenarios: Vec<Scenario>,
     #[serde(default)]
     unranked: bool,
@@ -46,6 +48,10 @@ pub(crate) struct Input {
 #[serde(deny_unknown_fields)]
 struct Capability {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    origin_ids: BTreeSet<String>,
     kind: String,
     grain: String,
     authority: String,
@@ -82,6 +88,18 @@ pub(crate) struct Attempt {
     status: AttemptStatus,
     #[serde(default)]
     pub(crate) evidence_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) projection: Option<Projection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct Projection {
+    pub(crate) solve_hash: String,
+    pub(crate) report_blake3: String,
+    pub(crate) request: EvidenceRequest,
+    pub(crate) surfaces: [String; 2],
+    pub(crate) observation_id: String,
+    pub(crate) withheld: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -121,6 +139,8 @@ pub struct Guidance {
     ranked: Vec<Action>,
     plan: Vec<Choice>,
     attempts: Vec<Attempt>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    provider_results: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -223,6 +243,15 @@ impl Input {
                         .any(|s| s.trim().is_empty())
                         || c.from.iter().chain(&c.through).any(|s| !date(s))
                         || matches!((&c.from, &c.through), (Some(a),Some(b)) if a > b)
+                        || c.provider.as_ref().is_some_and(|name| {
+                            c.origin_ids.is_empty()
+                                || c.origin_ids.iter().any(|id| id.trim().is_empty())
+                                || c.scope.is_empty()
+                                || c.from.is_none()
+                                || c.through.is_none()
+                                || crate::registry::find_provider(name)
+                                    .is_none_or(|p| !p.supports_evidence(&c.grain, &c.kind))
+                        })
                 })
             {
                 return Err(invalid("Invalid or duplicate capability"));
@@ -234,6 +263,16 @@ impl Input {
             .is_some_and(|b| b.unit.trim().is_empty())
         {
             return Err(invalid("Budget requires a cost unit"));
+        }
+        if input.attempts.iter().any(|a| a.projection.is_some())
+            || input.provider_returns.keys().any(|id| {
+                !input
+                    .attempts
+                    .iter()
+                    .any(|a| &a.id == id && a.status == AttemptStatus::Returned)
+            })
+        {
+            return Err(invalid("Invalid provider return binding"));
         }
         input.validate_attempts()?;
         input
@@ -251,12 +290,36 @@ impl Input {
                     || a.request_id.is_empty()
                     || a.capability_id.is_empty()
                     || a.unit.is_empty()
-                    || (a.status == AttemptStatus::Returned) == a.evidence_ids.is_empty()
+                    || (a.status == AttemptStatus::Returned)
+                        != (!a.evidence_ids.is_empty() || self.provider_returns.contains_key(&a.id))
             })
         {
             return Err(invalid("Invalid or conflicting attempt"));
         }
         Ok(())
+    }
+
+    pub(crate) fn provider(
+        &self,
+        attempt: &Attempt,
+        request: &EvidenceRequest,
+    ) -> Result<(crate::registry::Provider, &BTreeSet<String>), Refusal> {
+        let cap = self
+            .capabilities
+            .as_ref()
+            .and_then(|options| options.iter().find(|c| c.id == attempt.capability_id))
+            .filter(|c| {
+                c.scope == request.scope
+                    && c.unit == attempt.unit
+                    && c.matches(request).exclusions.is_empty()
+            })
+            .ok_or_else(|| invalid("Provider return outside declared capability"))?;
+        let provider = cap
+            .provider
+            .as_deref()
+            .and_then(crate::registry::find_provider)
+            .ok_or_else(|| invalid("Missing provider declaration"))?;
+        Ok((provider, &cap.origin_ids))
     }
 
     pub(crate) fn evaluate(
@@ -542,7 +605,43 @@ impl Input {
         if frontier.work_items.is_empty() && reasons.is_empty() {
             reasons.insert("no_open_work".into());
         }
+        let mut provider_results = BTreeMap::new();
+        for attempt in &self.attempts {
+            let Some(projection) = &attempt.projection else {
+                continue;
+            };
+            let request = &projection.request;
+            let state = if request.rules_hash != solve.inputs.rules_hash
+                || request.registry_snapshot != solve.inputs.registry.snapshot_hash
+            {
+                "superseded"
+            } else if frontier.solve_hash == projection.solve_hash {
+                "attempted"
+            } else if solve.clusters.iter().any(|cluster| {
+                cluster.outcome == "accepted"
+                    && projection
+                        .surfaces
+                        .iter()
+                        .all(|s| cluster.surfaces.contains(s))
+                    && attempt
+                        .evidence_ids
+                        .iter()
+                        .all(|id| cluster.accepting_evidence_ids.contains(id))
+            }) {
+                "settled"
+            } else if ranked.iter().any(|a| {
+                a.request.request_id == attempt.request_id
+                    && a.reasons.contains("returned_insufficient")
+            }) {
+                "returned_insufficient"
+            } else {
+                "unverified_return"
+            };
+            provider_results.insert(attempt.id.clone(),json!({"request_id":attempt.request_id,"status":state,
+                "solve_hash":frontier.solve_hash,"evidence_count":attempt.evidence_ids.len(),"withheld":projection.withheld}));
+        }
         Ok(Guidance {
+            provider_results,
             inventory_hash: self.capabilities.map(|options| {
                 crate::witness::hash_bytes(
                     &serde_json::to_vec(&options).expect("inventory serializes"),

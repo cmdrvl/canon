@@ -25,6 +25,8 @@ use tempfile::tempdir;
 use tiny_http::{Header, Response, Server, StatusCode};
 
 mod common;
+#[path = "support/provider_twins.rs"]
+mod provider_twins;
 use common::{fixture_path, write_registry_metadata, write_seed_csv};
 
 const REGAB_FIRM_IDENTITY_PROFILE_FIXTURE: &str = "tests/fixtures/extensions/neutral-domain/time_forward/trials/entity_disjoint/source/profile/regab_firm_identity.yaml";
@@ -5717,6 +5719,135 @@ fn test_registry_build_openfigi_incremental_fetches_only_missing_identifiers() {
     let (request_body, _) = server_handle.join().unwrap();
     assert!(!request_body.contains("\"idValue\":\"037833100\""));
     assert!(request_body.contains("\"idValue\":\"594918104\""));
+}
+
+#[test]
+#[ignore = "requires the pinned Twinning REST binary"]
+fn provider_twins_openfigi_mapping_and_refusals() {
+    use serde_json::json;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_seed_csv(
+        &root.join("seed.csv"),
+        "cusip\n037833100\n594918104\n88160R101\n037833100\n",
+    );
+    let request = json!([
+        {"idType":"ID_CUSIP","idValue":"037833100","exchCode":"US"},
+        {"idType":"ID_CUSIP","idValue":"594918104","exchCode":"US"},
+        {"idType":"ID_CUSIP","idValue":"88160R101","exchCode":"US"}
+    ]);
+    let mut spec = json!({"openapi":"3.0.3","info":{"title":"OpenFIGI","version":"1"},
+        "paths":{"/v3/mapping":{"post":{"responses":{"200":{"description":"mapping"}}}}},
+        "x-twinning":{"response-stubs":[{"id":"mapping","path":"/v3/mapping","method":"POST","status":200,
+        "when":{"body-json-equals":request},"body":[{"data":[{"figi":"BBG000B9XRY4"}]},
+            {"data":[{"figi":"BBG000BPH459"},{"figi":"BBG000000999"}]},{"data":[]}] }] }});
+    let command = |out: &str| {
+        format!(
+            r#""{}" registry build --source openfigi --seed seed.csv --seed-column cusip --batch-size 3 --rate-limit-ms 1 --provider-config exchCode=US --provider-config api_key=stub-only-secret --provider-config base_url="$TWIN_BASE_URL/v3/mapping" --output {out} --version 2026.03.01 > {out}.json"#,
+            env!("CARGO_BIN_EXE_canon")
+        )
+    };
+    let report = provider_twins::rest(
+        root,
+        &spec,
+        &format!(
+            r#"echo "$TWIN_BASE_URL" > endpoint; {}"#,
+            command("registry")
+        ),
+        &[],
+    );
+    assert_eq!(report["session"]["request_count"], 1);
+    assert_eq!(report["session"]["response_stubs"], json!({"mapping":1}));
+    let raw = std::fs::read_to_string(root.join("registry.json")).unwrap();
+    assert!(!raw.contains("stub-only-secret"));
+    let build: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(build["summary"]["resolved_count"], 1);
+    assert_eq!(build["summary"]["failure_count"], 1);
+    assert_eq!(build["summary"]["unresolved_count"], 1);
+    assert_eq!(build["failures"][0]["kind"], "ambiguous_match");
+    let lookup = || {
+        Command::new(env!("CARGO_BIN_EXE_canon"))
+            .current_dir(root)
+            .args([
+                "seed.csv",
+                "--registry",
+                "registry",
+                "--column",
+                "cusip",
+                "--explicit",
+                "--plain-json-values",
+                "--no-witness",
+            ])
+            .output()
+            .unwrap()
+    };
+    let first = lookup();
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(first.stdout, lookup().stdout);
+    let result: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(
+        result["summary"],
+        json!({"resolved":1,"total":3,"unresolved":2})
+    );
+    assert_eq!(result["mappings"][0]["canonical_id"], "BBG000B9XRY4");
+    let stopped = std::fs::read_to_string(root.join("endpoint")).unwrap();
+    for (name, endpoint) in [
+        ("stopped", stopped.trim()),
+        ("foreign", "http://example.invalid"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .args([
+                "registry",
+                "build",
+                "--source",
+                "openfigi",
+                "--seed",
+                "seed.csv",
+                "--seed-column",
+                "cusip",
+                "--rate-limit-ms",
+                "1",
+                "--provider-config",
+                &format!("base_url={endpoint}/v3/mapping"),
+                "--output",
+                name,
+                "--version",
+                "2026.03.01",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!root.join(name).join("registry.json").exists());
+    }
+    #[cfg(unix)]
+    provider_twins::exercise_teardown(root);
+    for (name, status, count) in [
+        ("limited", 429, 3),
+        ("redirect", 307, 1),
+        ("denial", 403, 1),
+    ] {
+        let stub = &mut spec["x-twinning"]["response-stubs"][0];
+        stub["status"] = json!(status);
+        stub["headers"] = json!({"Retry-After":"0","Location":"https://example.invalid/escaped"});
+        stub["body"] = json!({"error":"stub-only-secret"});
+        let report = provider_twins::rest(
+            root,
+            &spec,
+            &format!("{}; test $? -eq 2", command(name)),
+            &[],
+        );
+        assert_eq!(report["session"]["request_count"], count);
+        assert_eq!(report["session"]["response_stubs"]["mapping"], count);
+        let text = std::fs::read_to_string(root.join(format!("{name}.json"))).unwrap();
+        assert!(!text.contains("stub-only-secret"));
+        assert!(!root.join(name).join("registry.json").exists());
+    }
+    println!(
+        "FIGI mapping: 1 exact, 1 ambiguous, 1 miss, 3 attempts at retry cap, 0 redirect follow-ups"
+    );
 }
 
 #[cfg(unix)]

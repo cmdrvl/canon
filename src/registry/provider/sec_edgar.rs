@@ -13,6 +13,8 @@ use crate::{
     witness::hash_bytes,
 };
 use chrono::NaiveDate;
+mod api;
+pub(super) use api::capture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -29,11 +31,11 @@ const MAX_INDEX: u64 = 256 * 1024 * 1024;
 const MAX_COHORT: usize = 10_000;
 
 pub(super) fn schema() -> ProviderSchema {
-    ProviderSchema {
+    let mut schema=ProviderSchema {
         id: "sec-edgar".into(),
         name: "SEC EDGAR".into(),
-        description: "Offline registrant evidence from a pinned submissions index or frozen input".into(),
-        seed_columns: vec!["cik".into()],
+        description: "Registrant evidence from an explicit SEC capture, pinned index or frozen input".into(),
+        seed_columns: vec!["cik".into(),"name".into(),"ticker".into()],
         id_types: vec!["cik".into()],
         id_type_inference: BTreeMap::from([("cik".into(), "cik".into())]),
         options: vec![ProviderOption {
@@ -50,7 +52,9 @@ pub(super) fn schema() -> ProviderSchema {
         mutual_exclusions: vec![],
         interval_encoding: Some("formerNames [from,to)".into()),
         examples: vec![],
-    }
+    };
+    api::options(&mut schema);
+    schema
 }
 
 fn invalid(message: &'static str) -> ProviderSdkError {
@@ -125,6 +129,8 @@ struct Local {
     ciks: Vec<String>,
     #[serde(default)]
     names: Vec<String>,
+    #[serde(default)]
+    capture: Option<api::Receipt>,
 }
 
 #[derive(Deserialize)]
@@ -362,6 +368,9 @@ pub(super) fn local_release(
     policy: &Path,
 ) -> ProviderSdkResult<Release> {
     let local: Local = serde_json::from_slice(raw).map_err(|_| invalid("invalid SEC snapshot"))?;
+    if let Some(receipt) = &local.capture {
+        api::verify(manifest, raw, receipt).map_err(|_| invalid("invalid SEC capture receipt"))?;
+    }
     let (profile, profile_digest) = profile(policy)?;
     if local.version != SNAPSHOT_VERSION
         || local.profile_blake3 != profile_digest
@@ -395,7 +404,10 @@ pub(super) fn local_release(
             .ok_or_else(|| invalid("unknown shortlisted name"))?;
         selected.extend(candidates.iter().cloned());
     }
-    if selected.is_empty() || selected.len() > MAX_COHORT || !selected.is_subset(&index.ids) {
+    if (selected.is_empty() && local.capture.is_none())
+        || selected.len() > MAX_COHORT
+        || !selected.is_subset(&index.ids)
+    {
         return Err(invalid("invalid or incomplete SEC shortlist"));
     }
     let mut paths = BTreeSet::from([company, lookup]);
@@ -436,6 +448,19 @@ pub(super) fn local_release(
             serde_json::from_slice(&bytes).map_err(|_| invalid("invalid entity JSON"))?;
         *names.entry(entity.name.trim().to_owned()).or_default() += 1;
         let mut fact = fact(entity, &key, &path, ordinal, &local.files[&path], &index)?;
+        if let Some(receipt) = &local.capture {
+            let page = receipt
+                .submission(&member)
+                .ok_or_else(|| invalid("missing SEC submissions receipt"))?;
+            fact.fields
+                .insert("response_sha256".into(), page.response_sha256.clone());
+            fact.fields.insert(
+                "request_url".into(),
+                page.start
+                    .clone()
+                    .ok_or_else(|| invalid("missing SEC request URL"))?,
+            );
+        }
         fact.fields.insert("member".into(), member);
         fact.fields
             .insert("member_blake3".into(), hash_bytes(&bytes));
@@ -696,7 +721,14 @@ pub(super) fn interpret(
             (snapshot, Some(reader), BTreeMap::new())
         }
         (None, Some(manifest)) if options.is_empty() => {
-            let release = portable(manifest, path, &policy)?;
+            let raw = frozen::bounded_bytes(manifest)?;
+            let header: Value =
+                serde_json::from_slice(&raw).map_err(|_| invalid("invalid SEC input"))?;
+            let release = if header["version"] == SNAPSHOT_VERSION {
+                local_release(manifest, &raw, path)?
+            } else {
+                portable(manifest, path, &policy)?
+            };
             if release.result.profile_digest != profile_digest {
                 return Err(invalid("profile changed during verification"));
             }
@@ -838,11 +870,15 @@ pub(super) fn interpret(
                 "sec-edgar:{}",
                 hash_bytes(format!("{}:{key}", snapshot.snapshot).as_bytes())
             );
-            let source = json!({"channel":"frozen","id":"sec-edgar","lineage":"sec-edgar",
+            let mut source = json!({"channel":"frozen","id":"sec-edgar","lineage":"sec-edgar",
                 "ancestry":{"status":"known","origin_source_ids":origins},
                 "locator":format!("{}#{}:/cik",fact.locator.source_path,fact.locator.record_ordinal),
                 "content_hash":fact.source_digest,"raw_locator":fact.locator,"member":fact.fields.get("member"),
                 "snapshot":snapshot.snapshot,"profile_blake3":profile_digest});
+            if let Some(digest) = fact.fields.get("response_sha256") {
+                source["response_sha256"] = json!(digest);
+                source["request_url"] = json!(fact.fields["request_url"]);
+            }
             let obs = json!({"obs_id":obs_id,"entity_type":policy.grain,"surface":surface,"keys":{"cik":key},
                 "attrs":{"as_of":policy.as_of},"context":{"scope":policy.scope},"source":source});
             if rows.contains_key(&obs_id)

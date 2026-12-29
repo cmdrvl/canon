@@ -1573,7 +1573,7 @@ impl RuntimeHarness {
                 .assert_eq("providers.3.id", json!("openfigi"))
                 .assert_eq("providers.4.id", json!("openfigi-search"))
                 .assert_eq("providers.5.id", json!("sec-edgar"))
-                .assert_eq("providers.5.seed_columns", json!(["cik"]))
+                .assert_eq("providers.5.seed_columns", json!(["cik","name","ticker"]))
                 .assert_array_non_empty("providers.2.seed_columns")
                 .with_stderr(StderrExpectation::Empty),
             },

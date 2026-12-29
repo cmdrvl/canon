@@ -148,6 +148,18 @@ canon entity profile list [--emit json|summary]
 canon entity profile init <PROFILE> --output <PATH>
 ```
 
+Provider-backed guidance uses `canon.session.guidance.v1`. A capability can include
+`provider` and `origin_ids` alongside its kind, grain, authority, scope, dates, unit and cost.
+Use an exact scope and explicit `from` and `through` dates. The inventory describes the caller's access.
+For a returned attempt, supply `provider_returns` in the record input, keyed by attempt ID.
+Each value is a directory relative to the guidance file containing `input.json`, `profile.yaml`,
+`filings.jsonl`, the cited source files and facts, and `report.json`, `observations.jsonl`
+and `evidence.jsonl` from the three `registry search-evidence` emit modes. Use one admitted
+pair per request. Canon computes its evidence ID and verifies the complete report including
+withheld alternatives. Record against the current claim before running `session ingest` on
+the observations and `session assert` on the evidence. Run `session solve` again and inspect
+`guidance.provider_results` for the original request and fresh solve hash.
+
 Entity profiles may declare their candidate retrieval in `blocking.operators`:
 exact views, anchors, composite keys, and similarity restricted by shared
 attributes. Retrieval does not authorize a merge. Strategies control budgets;
@@ -507,6 +519,7 @@ On first default witness use, `canon` copy-migrates an existing legacy `~/.epist
 | `registry provider-schema <PROVIDER> [--emit json\|summary]` | Emit one provider's machine-readable `--provider-config` option contract — keys, types, enum values, secret flags, env fallbacks, defaults, mutual exclusions, interval encoding, and examples. Deterministic and offline; never contacts the provider. |
 | `registry search [--source <SOURCE>] --seed <PATH> --seed-column <COLUMN> --cache <DIR>` | Collect OpenFIGI candidates or a GLEIF snapshot. Use `--replay` for verified cache-only execution. See `registry provider-schema <SOURCE>` for options. |
 | `registry search --source gleif` | Supply `--provider-config profile=gleif.yaml --provider-config revision=2026-03-01` and a column of LEIs. Set `query=individual`, `query=legal_name` or `query=fulltext` for other queries. Pass the returned `manifest` to `registry search-evidence --source gleif --input-manifest` with the same profile. |
+| `registry search --source sec-edgar` | Supply `--provider-config profile=sec.yaml --provider-config revision=2026-03-01` and set `SEC_EDGAR_USER_AGENT` to your organisation and contact email. Use a column containing CIKs, exact names or tickers. The resulting manifest works with `registry search-evidence --source sec-edgar --input-manifest` and the same profile. |
 | `registry provider-index --database <PATH>` | Refresh from `--input-manifest` and `--profile`, or read the pinned `--snapshot` by `--key` or `--candidate`. The default fanout limit is 100. |
 | `registry search-evidence --source sec-edgar` | Use `--observations filings.jsonl --profile sec.yaml --cache index.sqlite --provider-config snapshot=blake3:…` after indexing a local SEC snapshot. For a portable cut supply `--input-manifest input.json` in place of the cache and snapshot options. The report includes dated former names and field citations. Only a shared CIK can support a current spelling. |
 | `registry search-evidence --source gleif` | Use `--observations filings.jsonl --profile gleif.yaml --cache index.sqlite --provider-config snapshot=blake3:…` or `--input-manifest input.json` for a portable cut. Compare LEIs and inspect parent, successor and exception evidence. |

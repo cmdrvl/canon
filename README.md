@@ -520,7 +520,7 @@ and statistical adequacy on canonical keys, turning canon's `unresolved` and
 |----------|--------|
 | [docs/ENTITY_WORKBENCH_AGENT_GUIDE.md](docs/ENTITY_WORKBENCH_AGENT_GUIDE.md) | Running sessions step by step: evidence types, rules, corrections, places |
 | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Every command and flag, exit codes, refusal codes, JSON output |
-| [docs/LOOKUP_AND_REGISTRIES.md](docs/LOOKUP_AND_REGISTRIES.md) | Outcomes, registry patterns, providers and output modes in detail |
+| [docs/LOOKUP_AND_REGISTRIES.md](docs/LOOKUP_AND_REGISTRIES.md) | Outcomes, registry patterns, providers, offline evidence and optional MCP import |
 | [docs/IDENTITY_ARCHITECTURE.md](docs/IDENTITY_ARCHITECTURE.md) | Why lookup is exact and where judgement is allowed |
 | [docs/PLAN_CANON.md](docs/PLAN_CANON.md) | The lookup specification |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each release |

@@ -2178,7 +2178,7 @@
       "usage": "canon registry provider-schema <PROVIDER> [--emit json|summary | --json]"
     },
     {
-      "description": "Capture OpenFIGI instrument candidates or GLEIF organisation evidence with SHA-256 receipts. Replay cached responses offline",
+      "description": "Capture OpenFIGI instrument candidates, GLEIF organisation evidence or SEC EDGAR submissions with SHA-256 receipts. Replay cached responses offline",
       "exit_codes": {
         "0": {
           "domain": "positive",
@@ -2241,7 +2241,7 @@
         }
       ],
       "output_mode": "json",
-      "output_schema": "canon.openfigi.search_candidates.v1 | canon.gleif.api.v1",
+      "output_schema": "canon.openfigi.search_candidates.v1 | canon.gleif.api.v1 | canon.sec_edgar.api.v1",
       "read_only": false,
       "recovery": {
         "next_command": "canon registry provider-schema openfigi-search",
@@ -3741,7 +3741,7 @@
           "type": "boolean"
         },
         {
-          "description": "Read a local canon.session.guidance.v1 JSON inventory, budget and conditional scenarios. Limit applies to ranked requests.",
+          "description": "Read a local canon.session.guidance.v1 JSON inventory, budget and conditional scenarios. Provider capabilities declare origin_ids. Provider results are verified against a fresh solve. Limit applies to ranked requests.",
           "flag": "--guidance",
           "name": "guidance",
           "type": "file_path"
@@ -3897,7 +3897,7 @@
           "type": "directory_path"
         },
         {
-          "description": "Guidance JSON with scoped attempts",
+          "description": "Guidance JSON with scoped attempts and optional provider_returns keyed by attempt ID. Verify the admitted projection offline before recording the attempt.",
           "flag": "--guidance",
           "name": "guidance",
           "required": true,
@@ -4474,11 +4474,13 @@
       ]
     },
     {
-      "description": "Offline registrant evidence from a pinned submissions index or frozen input",
+      "description": "Registrant evidence from an explicit SEC capture, pinned index or frozen input",
       "id": "sec-edgar",
       "name": "SEC EDGAR",
       "seed_columns": [
-        "cik"
+        "cik",
+        "name",
+        "ticker"
       ]
     }
   ],

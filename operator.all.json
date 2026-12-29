@@ -6158,9 +6158,9 @@
     {
       "name": "registry search",
       "usage": "canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]",
-      "description": "Capture OpenFIGI instrument candidates or GLEIF organisation evidence with SHA-256 receipts. Replay cached responses offline",
+      "description": "Capture OpenFIGI instrument candidates, GLEIF organisation evidence or SEC EDGAR submissions with SHA-256 receipts. Replay cached responses offline",
       "output_mode": "json",
-      "output_schema": "canon.openfigi.search_candidates.v1 | canon.gleif.api.v1",
+      "output_schema": "canon.openfigi.search_candidates.v1 | canon.gleif.api.v1 | canon.sec_edgar.api.v1",
       "exit_codes": {
         "0": {"meaning": "Candidate sets emitted, including explicit incomplete pagination", "domain": "positive"},
         "2": {"meaning": "REFUSAL / invalid input, missing or invalid replay receipt, or provider failure", "domain": "error"}
@@ -8703,7 +8703,7 @@
           "name": "guidance",
           "flag": "--guidance",
           "type": "file_path",
-          "description": "Read a local canon.session.guidance.v1 JSON inventory, budget and conditional scenarios. Limit applies to ranked requests."
+          "description": "Read a local canon.session.guidance.v1 JSON inventory, budget and conditional scenarios. Provider capabilities declare origin_ids. Provider results are verified against a fresh solve. Limit applies to ranked requests."
         },
         {
           "name": "emit",
@@ -8841,7 +8841,7 @@
       },
       "options": [
         {"name": "session", "type": "directory_path", "required": true, "position": 0, "description": "Session work directory"},
-        {"name": "guidance", "flag": "--guidance", "type": "file_path", "required": true, "description": "Guidance JSON with scoped attempts"}
+        {"name": "guidance", "flag": "--guidance", "type": "file_path", "required": true, "description": "Guidance JSON with scoped attempts and optional provider_returns keyed by attempt ID. Verify the admitted projection offline before recording the attempt."}
       ],
       "next_command": "canon session frontier <SESSION> --guidance <FILE>",
       "recovery": {"next_command": "Check the active claim and the attempt IDs", "refusal_exit_code": 2}
@@ -10946,8 +10946,8 @@
     {
       "id": "sec-edgar",
       "name": "SEC EDGAR",
-      "description": "Offline registrant evidence from a pinned submissions index or frozen input",
-      "seed_columns": ["cik"]
+      "description": "Registrant evidence from an explicit SEC capture, pinned index or frozen input",
+      "seed_columns": ["cik", "name", "ticker"]
     }
   ],
   "exit_codes": {

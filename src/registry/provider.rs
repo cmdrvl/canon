@@ -311,7 +311,7 @@ fn providers() -> [Provider; 6] {
             adapter: Adapter::Offline {
                 schema: sec_edgar::schema,
                 interpret: sec_edgar::interpret,
-                capture: None,
+                capture: Some(sec_edgar::capture),
             },
         },
     ]
@@ -334,6 +334,46 @@ pub(crate) fn resolve(source: &str, operation: Operation) -> Result<Provider, se
         return Err(detail);
     }
     Ok(entry)
+}
+
+impl Provider {
+    /// An inventory describes the caller's access to an adapter. Discovering
+    /// an adapter alone confers neither access nor authority over a claim.
+    pub(crate) fn supports_evidence(&self, grain: &str, kind: &str) -> bool {
+        self.operations().contains(&"interpret")
+            && (self.grain == "profile" || self.grain == grain)
+            && matches!(kind, "same_key" | "attribute_agreement")
+    }
+
+    pub(crate) fn verify_return(
+        &self,
+        root: &std::path::Path,
+    ) -> Result<serde_json::Value, &'static str> {
+        let read = |name: &str| {
+            frozen::bounded_bytes(&root.join(name))
+                .map_err(|_| "Missing or oversized provider return")
+        };
+        let report = read("report.json")?;
+        projection::verify(
+            &root.join("input.json"),
+            &root.join("profile.yaml"),
+            &root.join("filings.jsonl"),
+            &report,
+            &read("observations.jsonl")?,
+            &read("evidence.jsonl")?,
+        )
+        .map_err(|_| "Provider return differs from the admitted projection")?;
+        let result: serde_json::Value =
+            serde_json::from_slice(&report).map_err(|_| "Invalid provider report")?;
+        if self.id != "frozen"
+            && result["observations"]
+                .as_array()
+                .is_none_or(|rows| rows.iter().any(|row| row["source"]["id"] != self.id))
+        {
+            return Err("Provider return has a different source");
+        }
+        Ok(result)
+    }
 }
 
 pub fn available_sources() -> Vec<&'static str> {
@@ -489,6 +529,7 @@ impl RegistryProvider for OpenFigiProvider {
         }
         openfigi_id_type(seed_column, options)?;
         openfigi_mapping_filters(options)?;
+        openfigi_base_url(options)?;
         Ok(())
     }
 
@@ -506,7 +547,7 @@ impl RegistryProvider for OpenFigiProvider {
         config: &ProviderConfig,
     ) -> Result<ProviderFetchResult, Box<dyn Error>> {
         let id_type = openfigi_id_type(&config.seed_column, &config.provider_options)?;
-        let base_url = openfigi_base_url(&config.provider_options);
+        let base_url = openfigi_base_url(&config.provider_options)?;
         let auth_header_value = openfigi_auth_header_value(&config.provider_options);
         let mapping_filters = openfigi_mapping_filters(&config.provider_options)?;
         let jobs = identifiers
@@ -519,7 +560,7 @@ impl RegistryProvider for OpenFigiProvider {
             .collect::<Vec<_>>();
 
         let (responses, api_calls) = execute_openfigi_request(
-            &base_url,
+            base_url,
             auth_header_value.as_deref(),
             &jobs,
             self.rate_limit(config),
@@ -978,13 +1019,26 @@ fn openfigi_id_type(
     }
 }
 
-fn openfigi_base_url(provider_options: &BTreeMap<String, String>) -> String {
-    provider_options
+fn openfigi_base_url(provider_options: &BTreeMap<String, String>) -> Result<&str, Box<dyn Error>> {
+    let endpoint = provider_options
         .get("base_url")
-        .map(String::as_str)
-        .and_then(|value| normalize_nonempty(Some(value)))
-        .unwrap_or(OPENFIGI_API_URL)
-        .to_string()
+        .map_or(OPENFIGI_API_URL, |url| url.trim());
+    validate_openfigi_endpoint(endpoint)?;
+    Ok(endpoint)
+}
+
+fn validate_openfigi_endpoint(endpoint: &str) -> Result<(), Box<dyn Error>> {
+    let url = url::Url::parse(endpoint).map_err(|_| "Invalid OpenFIGI base_url")?;
+    let local = url.scheme() == "http"
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(local || url.scheme() == "https")
+        || url.host_str().is_none()
+        || endpoint.contains(['@', '?', '#', '\\'])
+        || endpoint.chars().any(char::is_whitespace)
+    {
+        return Err("OpenFIGI base_url must be HTTPS or loopback HTTP, without credentials, query, or fragment".into());
+    }
+    Ok(())
 }
 
 fn openfigi_auth_header_value(provider_options: &BTreeMap<String, String>) -> Option<String> {
@@ -1176,17 +1230,33 @@ fn execute_openfigi_request(
         rate_limit,
     )
     .map_err(|error| -> Box<dyn Error> {
-        if let ureq::Error::Status(status, response) = *error {
-            let body = response.into_string().unwrap_or_default();
-            return format!("OpenFIGI request failed with status {status}: {body}").into();
+        if let ureq::Error::Status(status, _) = *error {
+            return format!("OpenFIGI request failed with status {status}").into();
         }
-        error
+        "OpenFIGI mapping transport failed".into()
     })?;
-    Ok((response.into_json()?, calls))
+    if response.status() != 200 {
+        return Err(format!("OpenFIGI request failed with status {}", response.status()).into());
+    }
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    response
+        .into_reader()
+        .take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("OpenFIGI mapping response exceeds the byte limit".into());
+    }
+    capture::ensure_no_credential(&bytes, auth_header_value)?;
+    Ok((
+        serde_json::from_slice(&bytes).map_err(|_| "invalid OpenFIGI mapping response")?,
+        calls,
+    ))
 }
 
 fn openfigi_agent_builder() -> ureq::AgentBuilder {
     ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(30))
         .timeout_write(Duration::from_secs(30))

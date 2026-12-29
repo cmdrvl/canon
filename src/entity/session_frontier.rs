@@ -25,8 +25,8 @@ use crate::{
             SessionSolveArtifact, SessionSolveCluster, read_evidence_as,
         },
         session_explain::{
-            ObservationView, explain_refusal, extension_value, open_stream, read_observations,
-            read_solve_hashed, stale_reasons,
+            ObservationView, explain_refusal, extension_value, open_stream, read_manifest,
+            read_observations, read_solve_hashed, stale_reasons,
         },
     },
     session::{
@@ -453,6 +453,13 @@ pub fn guided_frontier(
     path: &Path,
 ) -> Result<SessionFrontierOutput, Refusal> {
     let mut input = super::session_guidance::Input::read(path)?;
+    if !input.provider_returns.is_empty() {
+        return Err(explain_refusal(
+            "Record provider returns through the active claim",
+            json!({"writes_performed":false}),
+            "Use canon session frontier record",
+        ));
+    }
     let session = absolute(&request.session)?;
     let mut output = frontier_partitioned(request, shard, None)?;
     let (solve, hash) = read_solve_hashed(&session)?;
@@ -755,8 +762,13 @@ pub fn record_attempts(session: &Path, guidance: &Path) -> Result<usize, Refusal
                 })
                 .flatten()
                 .find(|entry| entry.id == attempt.id);
+            let mut bound = attempt.clone();
+            if let Some(root) = input.provider_returns.get(&attempt.id) {
+                let dir = guidance.parent().unwrap_or(Path::new(".")).join(root);
+                bind_provider_return(&session, &input, &mut bound, &dir, prior)?;
+            }
             if let Some(prior) = prior {
-                if prior != attempt {
+                if prior != &bound {
                     return Err(reject("Attempt ID already has a different result"));
                 }
                 continue;
@@ -772,7 +784,15 @@ pub fn record_attempts(session: &Path, guidance: &Path) -> Result<usize, Refusal
             if !authorized {
                 return Err(reject("Attempt is outside the active worker claim"));
             }
-            new.push(attempt.clone());
+            if let Some(projection) = &bound.projection {
+                let claim_pinned = log.events.iter().any(|event|matches!(event,
+                    FrontierClaimEvent::Claim {claim_id,solve_hash,..}
+                    if bound.claim_id.as_ref()==Some(claim_id) && solve_hash==&projection.solve_hash));
+                if !claim_pinned {
+                    return Err(reject("Provider return superseded by a new solve"));
+                }
+            }
+            new.push(bound);
         }
         let count = new.len();
         if count == 0 {
@@ -801,6 +821,133 @@ pub fn record_attempts(session: &Path, guidance: &Path) -> Result<usize, Refusal
         }
     }
     Err(reject("Concurrent updates prevented recording attempts"))
+}
+
+fn bind_provider_return(
+    session: &Path,
+    input: &super::session_guidance::Input,
+    attempt: &mut super::session_guidance::Attempt,
+    dir: &Path,
+    prior: Option<&super::session_guidance::Attempt>,
+) -> Result<(), Refusal> {
+    use super::session_guidance::Projection;
+    let reject = |message: &str| {
+        explain_refusal(
+            message,
+            json!({"writes_performed":false}),
+            "Verify the provider cut against the claimed request",
+        )
+    };
+    let (request, solve_hash, surfaces) = if let Some(prior) = prior {
+        let pin = prior
+            .projection
+            .as_ref()
+            .ok_or_else(|| reject("Attempt already has a different result"))?;
+        (
+            pin.request.clone(),
+            pin.solve_hash.clone(),
+            pin.surfaces.clone(),
+        )
+    } else {
+        let current = frontier(SessionFrontierRequest {
+            session: session.to_owned(),
+            seed_entity: None,
+            include_candidates: true,
+        })?;
+        let request = current
+            .work_items
+            .iter()
+            .flat_map(|item| &item.requests)
+            .chain(
+                current
+                    .discovery
+                    .iter()
+                    .flat_map(|d| &d.candidates)
+                    .flat_map(|item| &item.requests),
+            )
+            .find(|request| request.request_id == attempt.request_id)
+            .ok_or_else(|| reject("Provider request is stale"))?;
+        let snapshot = open_stream(session, SESSION_OBSERVATIONS_STREAM_ID)?;
+        let rows = read_observations(&snapshot)?;
+        let surface = |side: usize| {
+            let mut names = rows
+                .iter()
+                .filter(|row| request.endpoints[side].contains(&row.obs_id))
+                .map(|row| row.surface.clone())
+                .collect::<BTreeSet<_>>();
+            if names.len() != 1 {
+                return Err(reject("Expected one surface per provider endpoint"));
+            }
+            Ok(names.pop_first().unwrap())
+        };
+        (
+            request.clone(),
+            current.solve_hash.clone(),
+            [surface(0)?, surface(1)?],
+        )
+    };
+    let (provider, origins) = input.provider(attempt, &request)?;
+    let report = provider.verify_return(dir).map_err(reject)?;
+    let rows = report["observations"]
+        .as_array()
+        .ok_or_else(|| reject("Missing observations"))?;
+    let evidence = report["evidence"]
+        .as_array()
+        .ok_or_else(|| reject("Missing evidence"))?;
+    let ([row], [claim]) = (rows.as_slice(), evidence.as_slice()) else {
+        return Err(reject(
+            "Provider return must contain a single admitted pair",
+        ));
+    };
+    let id = row["obs_id"]
+        .as_str()
+        .ok_or_else(|| reject("Missing observation ID"))?;
+    let left = claim["left"]
+        .as_str()
+        .ok_or_else(|| reject("Missing filing ID"))?;
+    let side = request
+        .endpoints
+        .iter()
+        .position(|ids| ids.iter().any(|s| s == left))
+        .ok_or_else(|| reject("Unrelated filing"))?;
+    if claim["right"] != id
+        || claim["type"] != request.kind
+        || row["surface"] != surfaces[1 - side]
+        || row["entity_type"] != request.grain
+        || row["context"] != json!(request.scope)
+        || row["attrs"]["as_of"] != json!(request.before)
+        || row["source"]["ancestry"]["origin_source_ids"] != json!(origins)
+        || request.kind == "same_key"
+            && !request
+                .authoritative_keys
+                .iter()
+                .any(|key| row["keys"].get(key).is_some())
+    {
+        return Err(reject(
+            "Provider return does not satisfy the requested scope, date, origin or pair",
+        ));
+    }
+    let record =
+        crate::session::preview_record(claim, &read_manifest(session)?.evidence_vocabulary_hash)
+            .ok_or_else(|| reject("Invalid provider evidence"))?;
+    let ids = vec![record.evidence_id];
+    if !attempt.evidence_ids.is_empty() && attempt.evidence_ids != ids {
+        return Err(reject("Provider evidence IDs differ"));
+    }
+    attempt.evidence_ids = ids;
+    attempt.projection = Some(Projection {
+        solve_hash,
+        request,
+        surfaces,
+        observation_id: id.into(),
+        report_blake3: crate::witness::hash_bytes(
+            &serde_json::to_vec(&report).expect("report serializes"),
+        ),
+        withheld: report["matches"]
+            .as_array()
+            .map_or(0, |m| m.len().saturating_sub(1)),
+    });
+    Ok(())
 }
 
 pub fn release_frontier_claim(

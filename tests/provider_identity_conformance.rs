@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/provider_twins.rs"]
+mod twins;
+
 #[path = "../src/provider_sdk.rs"]
 mod provider_sdk;
 
@@ -2046,6 +2049,197 @@ mod portable {
         println!(
             "mixed replay: 9 filings, 6 minted, 4 relations, 3 unresolved, 0 duplicate mints, elapsed_ms={}",
             start.elapsed().as_millis()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires pinned Twinning MCP and the separately built importer"]
+    fn provider_twins_mcp_import_and_offline_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let template = repo.join("tests/fixtures/providers/neutral-identity/portable");
+        let importer = repo.join("examples/provider_import/target/debug/canon-provider-import");
+        let binary = PathBuf::from(env!("CARGO_BIN_EXE_canon"));
+        let query_id = "01234567-89ab-cdef-0123-456789abcdef";
+        let columns = [
+            "record_id",
+            "record_kind",
+            "cohort",
+            "entity_key",
+            "primary_name",
+            "identifier_namespace",
+            "identifier_value",
+            "as_of",
+            "veto",
+        ];
+        let rows: Vec<Value> = fs::read_to_string(template.join("source.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                Value::Array(columns.iter().map(|column| row[*column].clone()).collect())
+            })
+            .collect();
+        let request = json!({"endpoint":"ENDPOINT/mcp","query_id":query_id,"handle":"sample","revision":"wire-r1","origin":"source:1",
+            "scope":"subset-a","as_of":"2026-03-01","columns":columns,"page_size":2,"max_rows":3,"max_calls":5,"max_bytes":65536});
+        let tool = "edgar_data.fetch_result";
+        let stub = |offset: usize, end: usize| {
+            json!({
+                "id":format!("page-{offset}"),"tool":tool,
+                "arguments_equals":{"result_handle":"sample","offset":offset,"limit":if offset==0 {2}else{1}},
+                "content":[{"type":"text","text":"synthetic"}],
+                "_meta":{"cmdrvl.com/admissibility":{"sources":[{"ref":format!("snowflake:query_id={query_id}")}]}},
+                "structuredContent":{"admissibility":{"standard_version":"1.0"},"result":{
+                    "ok":true,"columns":columns,"rows":rows[offset..end],"row_count":end-offset,"complete":end==3,
+                    "page":{"offset":offset,"total_rows":3,"next_offset":if end==3{Value::Null}else{json!(end)}}}}
+            })
+        };
+        let manifest = json!({"protocolVersion":"2025-06-18","serverInfo":{"name":"synthetic","version":"1"},"capabilities":{"tools":{}},
+            "tools":[{"name":tool,"outputSchema":{"type":"object"},"inputSchema":{"type":"object","properties":{"result_handle":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"}},"required":["result_handle","limit","offset"],"additionalProperties":false}}],
+            "response_stubs":[stub(0,2),stub(2,3)]});
+        let replay = || {
+            Command::new(&importer)
+                .env_clear()
+                .current_dir(root)
+                .args([
+                    "--canon",
+                    binary.to_str().unwrap(),
+                    "--output",
+                    "cut",
+                    "--replay",
+                ])
+                .output()
+                .unwrap()
+        };
+        for (case, calls) in [
+            ("complete", 5),
+            ("denial", 5),
+            ("drift", 5),
+            ("duplicate", 5),
+            ("truncated", 5),
+            ("foreign", 5),
+            ("revision", 5),
+            ("missing", 5),
+            ("calls", 4),
+            ("rows", 4),
+            ("bytes", 4),
+            ("unsupported", 3),
+        ] {
+            let dir = root.join(case);
+            fs::create_dir(&dir).unwrap();
+            let mut spec = manifest.clone();
+            let mut plan = request.clone();
+            let final_page = &mut spec["response_stubs"][1];
+            match case {
+                "denial" => final_page["isError"] = json!(true),
+                "drift" => {
+                    final_page["structuredContent"]["result"]["columns"][0] = json!("unexpected")
+                }
+                "duplicate" => {
+                    final_page["structuredContent"]["result"]["rows"][0] = rows[0].clone()
+                }
+                "truncated" => final_page["structuredContent"]["result"]["truncated"] = json!(true),
+                "revision" => {
+                    final_page["structuredContent"]["result"]["revision"] = json!("wire-r2")
+                }
+                "foreign" => {
+                    final_page["_meta"]["cmdrvl.com/admissibility"]["sources"][0]["ref"] =
+                        json!("snowflake:query_id=other")
+                }
+                "missing" => {
+                    spec["response_stubs"].as_array_mut().unwrap().pop();
+                }
+                "rows" => plan["max_rows"] = json!(2),
+                "calls" => plan["max_calls"] = json!(4),
+                "bytes" => plan["max_bytes"] = json!(1200),
+                "unsupported" => {
+                    spec["tools"][0]["inputSchema"]["properties"]["offset"]["type"] =
+                        json!("string")
+                }
+                _ => {}
+            }
+            fs::write(dir.join("plan.json"), plan.to_string()).unwrap();
+            let prefix = format!(
+                r#""{}" --canon "{}" --template "{}" --output cut"#,
+                importer.display(),
+                binary.display(),
+                template.display()
+            );
+            let expected = if case == "complete" { 0 } else { 2 };
+            let child = format!(
+                r#"sed "s|ENDPOINT|$MCP_BASE_URL|" plan.json > request.json &&
+                {prefix} --acquire 2> absent; test $? -eq 2 &&
+                "{}" registry providers --emit json > providers.json &&
+                {prefix} --request request.json > preview.json &&
+                {prefix} --request request.json --acquire > result.json 2> log; test $? -eq {expected}"#,
+                binary.display()
+            );
+            let report = super::twins::mcp(&dir, &spec, &child);
+            let session = &report["session"];
+            assert_eq!(session["request_count"], calls, "{case} {session}");
+            assert_eq!(session["argument_refusals"], 0);
+            assert_eq!(session["method_counts"]["initialize"], 1);
+            assert_eq!(session["method_counts"]["tools/list"], 1);
+            assert_eq!(
+                session["method_counts"]["tools/call"].as_u64().unwrap_or(0),
+                calls - 3
+            );
+            assert!(
+                !fs::read_to_string(dir.join("log"))
+                    .unwrap()
+                    .contains("sample")
+            );
+            if case == "complete" {
+                assert_eq!(session["response_stubs"], json!({"page-0":1,"page-2":1}));
+                assert_eq!(session["refusal_count"], 0);
+                fs::rename(dir.join("cut"), root.join("cut")).unwrap();
+            } else {
+                assert!(!dir.join("cut").exists(), "{case}");
+            }
+            let offline = replay();
+            assert!(
+                offline.status.success(),
+                "{}",
+                String::from_utf8_lossy(&offline.stderr)
+            );
+            let result: Value = serde_json::from_slice(&offline.stdout).unwrap();
+            assert_eq!(result["calls"], 0);
+            assert_eq!(result["selected"], 1);
+        }
+        let receipt_path = root.join("cut/receipt.json");
+        let mut receipt: Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(receipt["rows"], 3);
+        assert_eq!(receipt["calls"], 5);
+        let mut expected: Value =
+            serde_json::from_slice(&fs::read(template.join("expected.json")).unwrap()).unwrap();
+        let local = Runner {
+            binary: binary.clone(),
+            cwd: root.join("local"),
+            home: root.into(),
+            bundle: template,
+            proxy: None,
+        };
+        let remote = Runner {
+            binary: binary.clone(),
+            cwd: root.join("remote"),
+            home: root.into(),
+            bundle: root.join("cut"),
+            proxy: None,
+        };
+        for dir in [&local.cwd, &remote.cwd] {
+            fs::create_dir(dir).unwrap();
+        }
+        let (_, _, lookup) = local.replay(&expected);
+        expected["locator"]["source_path"] = json!("page-1.jsonl");
+        let (_, _, imported_lookup) = remote.replay(&expected);
+        assert_eq!(imported_lookup, lookup);
+        receipt["pages"][0]["response_sha256"] = json!("tampered");
+        fs::write(receipt_path, receipt.to_string()).unwrap();
+        assert_eq!(replay().status.code(), Some(2));
+        println!(
+            "MCP: 5 calls, 2 matched pages, 3 rows, 1 published identity, 0 replay calls, {} bytes",
+            receipt["bytes"]
         );
     }
 

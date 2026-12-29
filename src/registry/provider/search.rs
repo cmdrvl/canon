@@ -150,24 +150,7 @@ impl SearchOptions {
             }
         }
         let endpoint = config.get("base_url").map_or(SEARCH_URL, |url| url.trim());
-        let https = endpoint.strip_prefix("https://");
-        let http = endpoint.strip_prefix("http://");
-        let local_http = http.is_some_and(|rest| {
-            let authority = rest.split('/').next().unwrap_or_default();
-            ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
-                authority == *host
-                    || authority
-                        .strip_prefix(host)
-                        .and_then(|rest| rest.strip_prefix(':'))
-                        .is_some_and(|port| port.parse::<u16>().is_ok())
-            })
-        });
-        if (!https.is_some_and(|rest| !rest.starts_with('/') && !rest.is_empty()) && !local_http)
-            || endpoint.contains(['@', '?', '#', '\\'])
-            || endpoint.chars().any(char::is_whitespace)
-        {
-            return Err("OpenFIGI search base_url must be HTTPS or loopback HTTP, without credentials, query, or fragment".into());
-        }
+        super::validate_openfigi_endpoint(endpoint)?;
         let max_pages = config
             .get("max_pages")
             .map_or(Ok(DEFAULT_MAX_PAGES), |value| value.trim().parse::<usize>())

@@ -32,6 +32,8 @@ pub(super) struct Page {
     pub validator: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revalidated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,7 +261,14 @@ impl<'a> Capture<'a> {
         page_cap: u64,
         credential: Option<&str>,
     ) -> Result<Vec<u8>> {
-        self.read_resource(send, page_cap, credential, !self.progress.pages.is_empty())
+        self.read_resource(
+            send,
+            page_cap,
+            credential,
+            !self.progress.pages.is_empty(),
+            None,
+        )?
+        .ok_or_else(|| "unexpected HTTP 304".into())
     }
 
     fn read_resource(
@@ -268,7 +277,8 @@ impl<'a> Capture<'a> {
         page_cap: u64,
         credential: Option<&str>,
         continuation: bool,
-    ) -> Result<Vec<u8>> {
+        revalidate: Option<&str>,
+    ) -> Result<Option<Vec<u8>>> {
         for attempt in 0..3 {
             if self.progress.calls >= self.progress.limits.max_calls
                 || self.progress.pages.len() >= self.progress.limits.max_pages
@@ -309,6 +319,16 @@ impl<'a> Capture<'a> {
             }
             drop(guard);
             let validator = response.header("ETag").map(str::to_owned);
+            if code == 304 {
+                let prior = revalidate.ok_or("unexpected HTTP 304")?;
+                if validator.as_deref().is_some_and(|tag| tag != prior)
+                    || (self.clock.now)() > self.progress.expires_ms
+                {
+                    return Err("invalid conditional capture response".into());
+                }
+                self.progress.validator = Some(prior.to_owned());
+                return Ok(None);
+            }
             let declared = if response.header("Transfer-Encoding").is_none()
                 && response.header("Content-Encoding").is_none()
             {
@@ -340,7 +360,7 @@ impl<'a> Capture<'a> {
                 return Err("capture validator changed".into());
             }
             self.progress.validator = validator;
-            return Ok(bytes);
+            return Ok(Some(bytes));
         }
         Err("capture retry limit".into())
     }
@@ -376,6 +396,15 @@ impl<'a> Capture<'a> {
     }
 
     pub fn accept(&mut self, start: Option<String>, bytes: &[u8]) -> Result<()> {
+        self.accept_page(start, bytes, false)
+    }
+
+    fn accept_page(
+        &mut self,
+        start: Option<String>,
+        bytes: &[u8],
+        revalidated: bool,
+    ) -> Result<()> {
         let response_sha256 = sha256_digest(bytes);
         self.cache.put_blob(&response_sha256, bytes)?;
         self.progress.pages.push(Page {
@@ -383,7 +412,8 @@ impl<'a> Capture<'a> {
             queried_utc: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             response_sha256,
             validator: self.progress.validator.clone(),
-            response_bytes: Some(bytes.len() as u64),
+            response_bytes: Some(if revalidated { 0 } else { bytes.len() as u64 }),
+            revalidated,
         });
         self.save()
     }
@@ -405,6 +435,7 @@ pub(super) struct Get<'a> {
     live: Option<Capture<'a>>,
     receipt: GetReceipt,
     index: usize,
+    revalidated: bool,
 }
 
 impl<'a> Get<'a> {
@@ -429,6 +460,7 @@ impl<'a> Get<'a> {
             live: Some(live),
             receipt,
             index: 0,
+            revalidated: false,
         })
     }
 
@@ -456,6 +488,7 @@ impl<'a> Get<'a> {
             live: None,
             receipt: receipt.clone(),
             index: 0,
+            revalidated: false,
         })
     }
 
@@ -466,7 +499,29 @@ impl<'a> Get<'a> {
         cap: u64,
         agent: Option<&str>,
     ) -> Result<Vec<u8>> {
+        self.fetch(url, continuation, cap, agent, None)
+    }
+
+    pub fn directory(
+        &mut self,
+        url: &url::Url,
+        cap: u64,
+        agent: Option<&str>,
+        prior: Option<(&Path, &Page)>,
+    ) -> Result<Vec<u8>> {
+        self.fetch(url, false, cap, agent, prior)
+    }
+
+    fn fetch(
+        &mut self,
+        url: &url::Url,
+        continuation: bool,
+        cap: u64,
+        agent: Option<&str>,
+        prior: Option<(&Path, &Page)>,
+    ) -> Result<Vec<u8>> {
         let address = url.as_str();
+        self.revalidated = false;
         if let Some(page) = self.receipt.pages.get(self.index) {
             if page.start.as_deref() != Some(address)
                 || !page.response_sha256.starts_with("sha256:")
@@ -481,12 +536,23 @@ impl<'a> Get<'a> {
                 .cache
                 .get_blob(&page.response_sha256)?
                 .ok_or("missing GET response")?;
-            if bytes.len() as u64 > cap || page.response_bytes != Some(bytes.len() as u64) {
+            let length = if page.revalidated {
+                0
+            } else {
+                bytes.len() as u64
+            };
+            if bytes.len() as u64 > cap
+                || page.response_bytes != Some(length)
+                || page.revalidated && (continuation || page.validator.is_none())
+            {
                 return Err("invalid GET response length".into());
             }
             return Ok(bytes);
         }
         let live = self.live.as_mut().ok_or("incomplete GET receipt")?;
+        let previous = prior
+            .filter(|(_, page)| page.start.as_deref() == Some(address) && page.validator.is_some());
+        let tag = previous.and_then(|(_, page)| page.validator.as_deref());
         let bytes = live.read_resource(
             |timeout| {
                 let client = ureq::AgentBuilder::new()
@@ -497,12 +563,27 @@ impl<'a> Get<'a> {
                 if let Some(agent) = agent {
                     request = request.set("User-Agent", agent);
                 }
+                if let Some(etag) = tag {
+                    request = request.set("If-None-Match", etag);
+                }
                 request.call().map_err(Box::new)
             },
             cap,
             agent,
             continuation,
+            tag,
         )?;
+        let Some(bytes) = bytes else {
+            let (root, page) = previous.ok_or("missing prior index")?;
+            let data = ContentCache::read_only(root)
+                .get_blob(&page.response_sha256)?
+                .ok_or("missing previous index")?;
+            if data.len() as u64 > cap || data.is_empty() {
+                return Err("invalid previous index".into());
+            }
+            self.revalidated = true;
+            return Ok(data);
+        };
         ensure_no_credential(&bytes, agent)?;
         Ok(bytes)
     }
@@ -516,7 +597,7 @@ impl<'a> Get<'a> {
             return Ok(page);
         }
         let live = self.live.as_mut().ok_or("missing GET page")?;
-        live.accept(Some(url.as_str().to_owned()), bytes)?;
+        live.accept_page(Some(url.as_str().to_owned()), bytes, self.revalidated)?;
         Ok(&live.pages()[i])
     }
 

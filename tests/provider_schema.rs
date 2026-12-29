@@ -43,14 +43,391 @@ fn registry_providers_lists_implemented_providers() {
 }
 
 #[test]
-fn sec_schema_declares_offline_interpretation_and_a_pinned_index() {
+fn sec_schema_declares_explicit_capture_and_offline_interpretation() {
     let (code, schema) = run_json(&["registry", "provider-schema", "sec-edgar"]);
     assert_eq!(code, 0);
-    assert_eq!(schema["operations"], json!(["interpret"]));
+    assert_eq!(schema["operations"], json!(["capture", "interpret"]));
     assert_eq!(schema["grain"], "organisation");
     assert_eq!(schema["options"][0]["key"], "snapshot");
     assert_eq!(schema["interval_encoding"], "formerNames [from,to)");
-    assert_eq!(schema["seed_columns"], json!(["cik"]));
+    assert_eq!(schema["seed_columns"], json!(["cik", "name", "ticker"]));
+    let agent = schema["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["key"] == "user_agent")
+        .unwrap();
+    assert_eq!(agent["env_fallback"], "SEC_EDGAR_USER_AGENT");
+    assert_eq!(agent["secret"], true);
+}
+
+#[test]
+fn sec_refresh_revalidates_each_index_and_refuses_incomplete_shortlists() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("profile.yml"),r#"{"version":"canon.sec_edgar.match_profile.v1","grain":"organisation","scope":"group","as_of":"2026-03-01"}"#).unwrap();
+    fs::write(root.join("seed.csv"), "name\nReference\n").unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("base_url=http://{}", server.server_addr());
+    let worker = thread::spawn(move || {
+        let mut total = 0;
+        for phase in 0..4 {
+            let mut accept =
+                |url: &str, body: String, status: u16, etag: &str, conditional: Option<&str>| {
+                    let req = server
+                        .recv_timeout(Duration::from_secs(20))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(req.url(), url);
+                    let header = |name: &str| {
+                        req.headers()
+                            .iter()
+                            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+                            .map(|h| h.value.as_str())
+                    };
+                    assert_eq!(
+                        header("User-Agent"),
+                        Some("Example Research contact@example.invalid")
+                    );
+                    assert_eq!(header("If-None-Match"), conditional);
+                    let mut response =
+                        tiny_http::Response::from_string(body).with_status_code(status);
+                    if !etag.is_empty() {
+                        response.add_header(tiny_http::Header::from_bytes("ETag", etag).unwrap());
+                    }
+                    req.respond(response).unwrap();
+                    total += 1;
+                };
+            let response = json!({"fields":["cik","name","ticker","exchange"],"data":[[123,"Reference","R","NYSE"],[456,if phase==0{"Other"}else{"Reference"},"X","NYSE"]]});
+            accept(
+                "/files/company_tickers_exchange.json",
+                response.to_string(),
+                200,
+                if phase == 0 {
+                    "\"first\""
+                } else {
+                    "\"second\""
+                },
+                (phase == 1).then_some("\"first\""),
+            );
+            if phase == 3 {
+                continue;
+            }
+            accept(
+                "/Archives/edgar/cik-lookup-data.txt",
+                if phase == 1 {
+                    String::new()
+                } else {
+                    "Reference:0000000123:\nOther:0000000456:\n".into()
+                },
+                if phase == 1 { 304 } else { 200 },
+                "\"lookup\"",
+                (phase == 1).then_some("\"lookup\""),
+            );
+            if phase == 2 {
+                continue;
+            }
+            accept(
+                "/submissions/CIK0000000123.json",
+                json!({"cik":"123","name":"Reference"}).to_string(),
+                200,
+                "",
+                None,
+            );
+            if phase == 1 {
+                accept(
+                    "/submissions/CIK0000000456.json",
+                    json!({"cik":"456","name":"Reference"}).to_string(),
+                    200,
+                    "",
+                    None,
+                );
+            }
+        }
+        total
+    });
+    let run = |revision: &str, options: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env(
+                "SEC_EDGAR_USER_AGENT",
+                "Example Research contact@example.invalid",
+            )
+            .args([
+                "registry",
+                "search",
+                "--source",
+                "sec-edgar",
+                "--seed",
+                "seed.csv",
+                "--seed-column",
+                "name",
+                "--cache",
+                "cache",
+                "--provider-config",
+                &endpoint,
+                "--provider-config",
+                "profile=profile.yml",
+                "--provider-config",
+                &format!("revision={revision}"),
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        )
+    };
+    let first = run("first", &[]);
+    assert_eq!(first.0, Some(0), "{first:?}");
+    assert_eq!(first.1["calls"], 3);
+    let previous = format!("previous={}", first.1["manifest"].as_str().unwrap());
+    let updated = run("second", &["--provider-config", &previous]);
+    assert_eq!(updated.0, Some(0), "{updated:?}");
+    assert_eq!(updated.1["calls"], 4);
+    assert_eq!(updated.1["pages"][1]["revalidated"], true);
+    assert_eq!(updated.1["pages"][1]["response_bytes"], 0);
+    assert_eq!(
+        updated.1["pages"][1]["response_sha256"],
+        first.1["pages"][1]["response_sha256"]
+    );
+    assert_ne!(
+        updated.1["pages"][0]["response_sha256"],
+        first.1["pages"][0]["response_sha256"]
+    );
+    assert_eq!(updated.1["coverage"][0]["ciks"], json!(["123", "456"]));
+    let limited = run("limited", &["--provider-config", "max_candidates=1"]);
+    assert_eq!(limited.0, Some(2));
+    assert!(
+        limited.1["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("shortlist truncated")
+    );
+    let invalid = run("invalid", &["--provider-config", "max_calls=1"]);
+    assert_eq!(invalid.0, Some(2));
+    assert_eq!(worker.join().unwrap(), 10);
+    assert_eq!(run("first", &["--replay"]), first);
+    assert_eq!(
+        run("second", &["--provider-config", &previous, "--replay"]),
+        updated
+    );
+    let path = root
+        .join(first.1["manifest"].as_str().unwrap())
+        .parent()
+        .unwrap()
+        .join("index/cik-lookup-data.txt");
+    fs::write(path, b"corrupt").unwrap();
+    assert_eq!(run("changed", &["--provider-config", &previous]).0, Some(2));
+    assert_eq!(
+        run("second", &["--provider-config", &previous, "--replay"]),
+        updated
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Twinning REST"]
+fn provider_twins_sec_edgar_shortlist_and_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("seed.csv"),
+        "query\n123\n0000000123\nCommon Name\nONE\nMissing\n",
+    )
+    .unwrap();
+    fs::write(root.join("profile.yml"),r#"{"version":"canon.sec_edgar.match_profile.v1","grain":"organisation","scope":"group","as_of":"2026-03-01"}"#).unwrap();
+    let company = "/files/company_tickers_exchange.json";
+    let lookup = "/Archives/edgar/cik-lookup-data.txt";
+    let one = "/submissions/CIK0000000123.json";
+    let two = "/submissions/CIK0000000456.json";
+    let stub = |id: &str, path: &str, body: Value| json!({"id":id,"method":"GET","path":path,"status":200,"headers":{"ETag":format!("\"{id}\"")},"body":body});
+    let stubs = vec![
+        stub(
+            "directory",
+            company,
+            json!({"fields":["cik","name","ticker","exchange"],"data":[[123,"First Firm","ONE","NYSE"],[456,"Second Firm","TWO","NYSE"]]}),
+        ),
+        json!({"id":"lookup","method":"GET","path":lookup,"status":200,"headers":{"ETag":"\"lookup\""},"body-text":"First Firm:0000000123:\nCommon Name:0000000123:\nCommon Name:0000000456:\n"}),
+        stub(
+            "one",
+            one,
+            json!({"cik":"0000000123","name":"First Firm","formerNames":[{"name":"Older Firm","from":"2020-01-01","to":"2021-01-01"}]}),
+        ),
+        stub("two", two, json!({"cik":"456","name":"Second Firm"})),
+    ];
+    let paths: std::collections::BTreeMap<_, _> = [company, lookup, one, two]
+        .into_iter()
+        .map(|path| {
+            (
+                path,
+                json!({"get":{"responses":{"200":{"description":"fixture"}}}}),
+            )
+        })
+        .collect();
+    let spec = json!({"openapi":"3.0.3","info":{"title":"SEC","version":"1"},"paths":paths,"x-twinning":{"response-stubs":stubs}});
+    let prefix = format!(
+        r#""{}" registry search --source sec-edgar --seed seed.csv --seed-column query --cache cache --provider-config revision=wire --provider-config profile=profile.yml --provider-config base_url="$TWIN_BASE_URL""#,
+        env!("CARGO_BIN_EXE_canon")
+    );
+    let contact = "Fixture Research synthetic@example.invalid";
+    let command = format!(
+        r#"{prefix} > missing.json; test $? -eq 2 && {prefix} --provider-config "user_agent={contact}" > result.json"#
+    );
+    let report = twins::rest(root, &spec, &command, &[]);
+    assert_eq!(report["session"]["request_count"], 4);
+    assert_eq!(
+        report["session"]["response_stubs"],
+        json!({"directory":1,"lookup":1,"one":1,"two":1})
+    );
+    let missing: Value =
+        serde_json::from_slice(&fs::read(root.join("missing.json")).unwrap()).unwrap();
+    assert_eq!(missing["outcome"], "REFUSAL");
+    let raw = fs::read(root.join("result.json")).unwrap();
+    let captured: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(captured["calls"], 4);
+    assert_eq!(captured["coverage"][1]["ciks"], json!(["123", "456"]));
+    let path = root.join(captured["manifest"].as_str().unwrap());
+    let bytes = fs::read(&path).unwrap();
+    let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(manifest["ciks"], json!(["123", "456"]));
+    let endpoint = format!(
+        "base_url={}",
+        manifest["capture"]["request"]["directory"]
+            .as_str()
+            .unwrap()
+    );
+    let replay = || {
+        Command::new(env!("CARGO_BIN_EXE_canon"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .args([
+                "registry",
+                "search",
+                "--source",
+                "sec-edgar",
+                "--seed",
+                "seed.csv",
+                "--seed-column",
+                "query",
+                "--cache",
+                "cache",
+                "--provider-config",
+                "revision=wire",
+                "--provider-config",
+                "profile=profile.yml",
+                "--provider-config",
+                &endpoint,
+                "--replay",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(replay().stdout, raw);
+    assert!(!String::from_utf8_lossy(&bytes).contains(contact));
+    let filing = json!({"obs_id":"registrant","entity_type":"organisation","surface":"Filing Name","keys":{"cik":"123"},"context":{"scope":"group"},"attrs":{"as_of":"2026-03-01"},"source":{"channel":"filing","id":"origin","lineage":"origin","ancestry":{"status":"known","origin_source_ids":["filing:1"]}}});
+    let mut historical = filing.clone();
+    historical["obs_id"] = json!("former");
+    historical["surface"] = json!("Older Firm");
+    fs::write(
+        root.join("filings.jsonl"),
+        format!("{filing}\n{historical}\n"),
+    )
+    .unwrap();
+    let evidence = |input: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_canon"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .args([
+                "registry",
+                "search-evidence",
+                "--source",
+                "sec-edgar",
+                "--profile",
+                "profile.yml",
+                "--observations",
+                "filings.jsonl",
+                "--input-manifest",
+            ])
+            .arg(input)
+            .output()
+            .unwrap()
+    };
+    let projected: Value = serde_json::from_slice(&evidence(&path).stdout).unwrap();
+    assert_eq!(projected["selected"], 1);
+    assert_eq!(
+        projected["withheld"]["historical_or_non_identity_surface"],
+        1
+    );
+    assert!(
+        projected["matches"]
+            .to_string()
+            .contains("historical_or_non_identity_surface")
+    );
+    assert!(projected["matches"].to_string().contains("Older Firm"));
+    assert_eq!(projected["observations"][0]["keys"]["cik"], "123");
+    assert_eq!(
+        projected["observations"][0]["source"]["response_sha256"],
+        captured["pages"][2]["response_sha256"]
+    );
+    let mut offline = manifest.clone();
+    offline.as_object_mut().unwrap().remove("capture");
+    let snapshot = path.with_file_name("offline.json");
+    fs::write(&snapshot, offline.to_string()).unwrap();
+    let local: Value = serde_json::from_slice(&evidence(&snapshot).stdout).unwrap();
+    assert_eq!(local["selected"], projected["selected"]);
+    assert_eq!(local["withheld"], projected["withheld"]);
+    for key in ["keys", "surface", "attrs", "context"] {
+        assert_eq!(
+            local["observations"][0][key],
+            projected["observations"][0][key]
+        );
+    }
+    assert_ne!(
+        local["bindings"]["input_manifest"],
+        projected["bindings"]["input_manifest"]
+    );
+    for (status, calls) in [(403, 4), (429, 6)] {
+        let mut refused = spec.clone();
+        let failing = &mut refused["x-twinning"]["response-stubs"][3];
+        failing["status"] = json!(status);
+        failing["headers"] = json!({"Retry-After":"0"});
+        let cmd = format!(
+            r#"{prefix} --provider-config "user_agent={contact}" > refused.json; test $? -eq 2"#
+        );
+        let report = twins::rest(root, &refused, &cmd, &[]);
+        assert_eq!(report["session"]["request_count"], calls);
+        assert_eq!(report["session"]["response_stubs"]["two"], calls - 3);
+        assert_eq!(report["session"]["response_stubs"]["one"], 1);
+        let error = fs::read_to_string(root.join("refused.json")).unwrap();
+        assert!(!error.contains(contact));
+        assert!(error.contains(&format!("HTTP status {status}")), "{error}");
+        assert!(
+            fs::read_dir(root.join("cache/sec-edgar"))
+                .unwrap()
+                .all(|dir| {
+                    let candidate = dir.unwrap().path().join("input.json");
+                    candidate == path || !candidate.exists()
+                })
+        );
+    }
+    fs::write(
+        path.parent()
+            .unwrap()
+            .join("submissions/CIK0000000123.json"),
+        "{}",
+    )
+    .unwrap();
+    assert_eq!(replay().status.code(), Some(2));
+    assert_eq!(evidence(&path).status.code(), Some(2));
+    println!(
+        "SEC EDGAR: 4 distinct seeds, 2 submitted CIKs, 4 cold calls, 0 replay, {} bytes",
+        captured["bytes"]
+    );
 }
 
 #[test]
@@ -485,6 +862,197 @@ fn provider_twins_openfigi_capture_replays_without_reissuing_a_complete_chain() 
         );
     }
     println!("Twinning REST calls=2 warm=0 replay=0");
+}
+
+#[test]
+#[ignore = "requires pinned Twinning REST"]
+fn provider_twins_openfigi_search_to_exact_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let issuer = "Twin Issuer";
+    let row = |figi: &str, kind: &str| json!({"figi":figi,"name":issuer,"ticker":"TWIN 04/12/30","marketSector":"Mtge","securityType":kind,"securityDescription":format!("{kind} USD")});
+    let exact = row("BBG000000001", "CLASS A");
+    let alternative = row("BBG000000002", "CLASS A");
+    let first = json!({"data":[exact],"next":"next"});
+    let stub = |id: &str, query: Value, body: Value| json!({"id":id,"method":"POST","path":"/v3/search","status":200,"when":{"body-json-equals":query},"body":body});
+    let spec = json!({"openapi":"3.0.3","info":{"title":"Search","version":"1"},"paths":{"/v3/search":{"post":{"responses":{"200":{"description":"page"}}}}},
+        "x-twinning":{"response-stubs":[stub("first",json!({"query":issuer}),first),stub("next",json!({"query":issuer,"start":"next"}),json!({"data":[row("BBG000000003","CLASS B")]})),
+        stub("split",json!({"query":"Split"}),json!({"data":[exact,alternative]})),stub("broken",json!({"query":"Broken"}),json!({"data":[{}]}))]}});
+    let filing = json!({"obs_id":"instrument","entity_type":"instrument","surface":"Twin Issuer: CLASS A","keys":{"figi":"BBG000000001"},"attrs":{"issuer":issuer,"currency":"USD","subtype":"CLASS A","maturity":"2030-04-12"},"source":{"channel":"filing","id":"test","lineage":"test"}});
+    fs::write(
+        root.join("profile.yml"),
+        "version: canon.openfigi.match_profile.v1\n",
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_canon");
+    let cli = |args: &[&str], code: i32| {
+        let output = Command::new(binary)
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        output.stdout
+    };
+    let mut full = None;
+    for (query, pages, status, calls) in [
+        (issuer, 2, "matched", 2),
+        (issuer, 1, "incomplete_pagination", 1),
+        ("Split", 2, "ambiguous", 1),
+        ("Broken", 2, "refused", 1),
+    ] {
+        fs::write(root.join("seed.csv"), format!("name\n{query}\n")).unwrap();
+        let mut input = filing.clone();
+        input["attrs"]["openfigi_query"] = json!(query);
+        if query == "Split" {
+            input.as_object_mut().unwrap().remove("keys");
+        }
+        fs::write(root.join("filings.jsonl"), format!("{input}\n")).unwrap();
+        let code = if status == "refused" { 2 } else { 0 };
+        let child = format!(
+            r#""{binary}" registry search --seed seed.csv --seed-column name --cache cache --rate-limit-ms 1 --provider-config base_url="$TWIN_BASE_URL/v3/search" --provider-config max_pages={pages} --provider-config revision={status} > result.json; test $? -eq {code}"#
+        );
+        let report = twins::rest(root, &spec, &child, &[]);
+        assert_eq!(report["session"]["request_count"], calls);
+        let bytes = fs::read(root.join("result.json")).unwrap();
+        let capture: Value = serde_json::from_slice(&bytes).unwrap();
+        if code == 2 {
+            assert_eq!(capture["outcome"], "REFUSAL");
+            continue;
+        }
+        let set = &capture["candidate_sets"][0];
+        let pin = set["request_sha256"].as_str().unwrap();
+        let receipt: Value = serde_json::from_slice(
+            &fs::read(
+                root.join("cache/openfigi-search")
+                    .join(format!("{}.json", &pin[7..])),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let endpoint = format!(
+            "base_url={}",
+            receipt["request"]["endpoint"].as_str().unwrap()
+        );
+        let limit = format!("max_pages={pages}");
+        let revision = format!("revision={status}");
+        let options = [
+            "--cache",
+            "cache",
+            "--provider-config",
+            &endpoint,
+            "--provider-config",
+            &limit,
+            "--provider-config",
+            &revision,
+        ];
+        let mut replay = vec![
+            "registry",
+            "search",
+            "--seed",
+            "seed.csv",
+            "--seed-column",
+            "name",
+            "--replay",
+        ];
+        replay.extend(options);
+        assert_eq!(cli(&replay, 0), bytes);
+        let mut args = vec![
+            "registry",
+            "search-evidence",
+            "--observations",
+            "filings.jsonl",
+            "--profile",
+            "profile.yml",
+            "--emit",
+            "json",
+        ];
+        args.extend(options);
+        let projected: Value = serde_json::from_slice(&cli(&args, 0)).unwrap();
+        assert_eq!(projected["matches"][0]["status"], status, "{projected}");
+        println!(
+            "FIGI {status} calls={calls} plan={pin} source={}",
+            set["page_receipts"][0]["response_sha256"]
+        );
+        if status == "matched" {
+            assert_eq!(projected["observations"][0]["keys"]["figi"], "BBG000000001");
+            for name in ["observations", "evidence"] {
+                args[7] = name;
+                fs::write(root.join(format!("{name}.jsonl")), cli(&args, 0)).unwrap();
+            }
+            fs::write(root.join("original.jsonl"), format!("{input}\n")).unwrap();
+            full = Some(
+                set["page_receipts"][0]["response_sha256"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        } else {
+            assert_eq!(projected["observations"], json!([]));
+            assert_eq!(projected["evidence"], json!([]));
+            if pages == 1 {
+                assert_eq!(projected["matches"][0]["candidates"][0]["verdict"], "exact");
+            }
+        }
+        let digest = set["page_receipts"][0]["response_sha256"].as_str().unwrap();
+        if status == "ambiguous" {
+            fs::write(
+                root.join("cache/oci/blobs/sha256").join(&digest[7..]),
+                b"damaged",
+            )
+            .unwrap();
+            cli(&replay, 2);
+            cli(&args, 2);
+        }
+    }
+    assert!(full.is_some());
+    fs::write(root.join("registries.yml"),"version: canon.session.registries.v1\nkinds:\n  instrument:\n    registry: registry\n    registry_id: instruments\n    canonical_type: instrument\n    prefix: INS\n    zero_pad: 4\n    alias_file: aliases.json\n").unwrap();
+    fs::write(root.join("rules.yml"),"version: canon.entity.session.rules.v1\nkeys:\n  authoritative: [figi]\ntier_a:\n  evidence_types: [same_key]\ntier_b:\n  eligible_evidence_types: [attribute_agreement]\n  min_distinct_evidence_types: 1\n  min_distinct_lineages: 1\n").unwrap();
+    cli(
+        &[
+            "session",
+            "init",
+            "--goal",
+            "FIGI replay",
+            "--work-dir",
+            "work",
+            "--registries",
+            "registries.yml",
+        ],
+        0,
+    );
+    cli(&["session", "ingest", "work", "original.jsonl"], 0);
+    cli(&["session", "ingest", "work", "observations.jsonl"], 0);
+    cli(&["session", "assert", "work", "evidence.jsonl"], 0);
+    cli(&["session", "solve", "work", "--rules", "rules.yml"], 0);
+    cli(&["session", "commit", "work", "--bump", "patch"], 0);
+    fs::write(root.join("tape.csv"), "name\nTwin Issuer: CLASS A\n").unwrap();
+    let lookup = || {
+        cli(
+            &[
+                "tape.csv",
+                "--registry",
+                "registry",
+                "--column",
+                "name",
+                "--no-witness",
+            ],
+            0,
+        )
+    };
+    let first = lookup();
+    assert_eq!(first, lookup());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first).unwrap()["summary"]["resolved"],
+        1
+    );
 }
 
 #[test]
@@ -992,13 +1560,10 @@ fn provider_twins_gleif_refuses_incomplete_pages_and_rate_limit_exhaustion() {
         &[],
         1,
     );
-    test(
-        "limited",
-        page(1, next),
-        page(2, Value::Null),
-        &["--chaos", "rate_limit=1.0"],
-        2,
-    );
+    let mut throttled = page(1, next);
+    throttled["status"] = json!(429);
+    throttled["headers"] = json!({"Retry-After":"0"});
+    test("limited", throttled, page(2, Value::Null), &[], 2);
     let id = "5493001KJTIIGC8Y1R12";
     let child_path = format!("{path}/{id}/direct-child-relationships");
     let mut parent = row.clone();
@@ -2769,6 +3334,181 @@ mod frozen {
         assert_eq!(collision["withheld"]["surface_conflict"], 2);
         assert_eq!(collision["observations"], json!([]));
         assert_eq!(collision["evidence"], json!([]));
+    }
+
+    #[test]
+    fn frozen_frontier_correlates_only_admitted_evidence_with_the_claimed_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root, json!(["archive"]), true);
+        let run = |args: &[&str], code: i32| {
+            let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+                .current_dir(root)
+                .env_clear()
+                .env("HOME", root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{args:?} {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        let first = filing("attribute", json!(["one"]));
+        let mut second = filing("holder", json!(["two"]));
+        second["surface"] = json!("Attribute");
+        let alternative = filing("ambiguous", json!(["three"]));
+        fs::write(root.join("original.jsonl"), jsonl(&[first.clone(), second])).unwrap();
+        fs::write(root.join("filings.jsonl"), jsonl(&[first, alternative])).unwrap();
+        let seed = json!({"type":"name_equivalent","left":"attribute","right":"holder","basis":{"method":"manual"},"asserted_by":"human:test","source":{"channel":"filing","id":"four","lineage":"four","ancestry":{"status":"known","origin_source_ids":["four"]}}});
+        fs::write(root.join("seed.jsonl"), format!("{seed}\n")).unwrap();
+        fs::write(root.join("registries.yml"),"version: canon.session.registries.v1\nkinds:\n  organisation:\n    registry: registry\n    registry_id: firms\n    canonical_type: firm\n    prefix: ORG\n    zero_pad: 4\n    alias_file: aliases.json\n").unwrap();
+        fs::write(root.join("rules.yml"),"version: canon.entity.session.rules.v1\nkeys:\n  cik: {authoritative: true, single_valued: true}\ntier_a:\n  evidence_types: [same_key]\ntier_b:\n  eligible_evidence_types: [name_equivalent, attribute_agreement]\n  min_distinct_evidence_types: 2\n  min_distinct_lineages: 2\nstandalone:\n  mint_when_authoritative_key: false\n").unwrap();
+        run(
+            &[
+                "session",
+                "init",
+                "--goal",
+                "Evidence request",
+                "--work-dir",
+                "work",
+                "--registries",
+                "registries.yml",
+            ],
+            0,
+        );
+        run(&["session", "ingest", "work", "original.jsonl"], 0);
+        run(&["session", "assert", "work", "seed.jsonl"], 0);
+        let solve = || run(&["session", "solve", "work", "--rules", "rules.yml"], 0);
+        assert_eq!(solve()["summary"]["review"], 1);
+        let cap = json!({"id":"eligible","provider":"frozen","origin_ids":["archive"],"kind":"attribute_agreement","grain":"organisation","authority":"sourced","scope":{"scope":"subset-a"},"from":"2026-03-01","through":"2026-03-01","unit":"credits","cost":2});
+        let mut wrong = cap.clone();
+        wrong["id"] = json!("wrong-scope");
+        wrong["scope"]["scope"] = json!("private");
+        let mut guide = json!({"version":"canon.session.guidance.v1","capabilities":[cap,wrong],"budget":{"total":5,"unit":"credits","reviews":1,"work":2}});
+        let guided = |input: &Value| {
+            fs::write(root.join("guide.json"), input.to_string()).unwrap();
+            run(
+                &["session", "frontier", "work", "--guidance", "guide.json"],
+                0,
+            )["guidance"]
+                .clone()
+        };
+        let initial = guided(&guide);
+        guide["capabilities"].as_array_mut().unwrap().reverse();
+        let reversed = guided(&guide);
+        assert_eq!(reversed["inventory_hash"], initial["inventory_hash"]);
+        assert_eq!(reversed["ranked"], initial["ranked"]);
+        let item = initial["ranked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["request"]["kind"] == "attribute_agreement")
+            .unwrap();
+        assert_eq!(item["options"][0]["exclusions"], json!([]));
+        assert_eq!(item["options"][1]["exclusions"], json!(["scope"]));
+        assert_eq!(initial["requests"], 2);
+        let claim = run(
+            &[
+                "session",
+                "frontier",
+                "claim",
+                "work",
+                "--worker",
+                "agent",
+                "--limit",
+                "1",
+                "--ttl-secs",
+                "120",
+            ],
+            0,
+        );
+        let mut returned = guide.clone();
+        returned["attempts"] = json!([{"id":"answer","request_id":item["request"]["request_id"],"worker":"agent","claim_id":claim["claim_id"],"capability_id":"eligible","unit":"credits","spent":2,"status":"returned"}]);
+        returned["provider_returns"] = json!({"answer":"."});
+        let record = |input: &Value, code| {
+            fs::write(root.join("record.json"), input.to_string()).unwrap();
+            run(
+                &[
+                    "session",
+                    "frontier",
+                    "record",
+                    "work",
+                    "--guidance",
+                    "record.json",
+                ],
+                code,
+            )
+        };
+        for emit in ["json", "observations", "evidence"] {
+            let path = if emit == "json" {
+                "report.json".into()
+            } else {
+                format!("{emit}.jsonl")
+            };
+            fs::write(root.join(path), replay(root, emit)).unwrap();
+        }
+        let report: Value =
+            serde_json::from_slice(&fs::read(root.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["selected"], 1);
+        assert_eq!(report["withheld"]["ambiguous"], 1);
+        let mut stale = returned.clone();
+        stale["attempts"][0]["request_id"] = json!("request:stale");
+        record(&stale, 2);
+        let mut mismatch = returned.clone();
+        mismatch["attempts"][0]["capability_id"] = json!("wrong-scope");
+        record(&mismatch, 2);
+        let original = fs::read(root.join("observations.jsonl")).unwrap();
+        let mut extra = report["observations"][0].clone();
+        extra["obs_id"] = json!("alternative");
+        extra["keys"] = json!({"cik":"456"});
+        fs::write(
+            root.join("observations.jsonl"),
+            jsonl(&[report["observations"][0].clone(), extra]),
+        )
+        .unwrap();
+        record(&returned, 2);
+        fs::write(root.join("observations.jsonl"), original).unwrap();
+        assert_eq!(record(&returned, 0)["recorded"], 1);
+        assert_eq!(record(&returned, 0)["recorded"], 0);
+        let pending = guided(&guide);
+        assert_eq!(pending["remaining"], 3);
+        assert_eq!(pending["provider_results"]["answer"]["status"], "attempted");
+        assert_eq!(pending["provider_results"]["answer"]["withheld"], 1);
+        assert_eq!(
+            run(&["session", "ingest", "work", "observations.jsonl"], 0)["accepted"],
+            1
+        );
+        assert_eq!(solve()["summary"]["review"], 1);
+        assert_ne!(
+            guided(&guide)["provider_results"]["answer"]["status"],
+            "settled"
+        );
+        assert_eq!(
+            run(&["session", "assert", "work", "evidence.jsonl"], 0)["accepted"],
+            1
+        );
+        let solved = solve();
+        assert_eq!(solved["summary"]["accepted_tier_b"], 1);
+        assert_eq!(solved["clusters"][0]["keys"], json!({}));
+        let final_state = guided(&guide);
+        assert_eq!(final_state["remaining"], 3);
+        assert_eq!(
+            final_state["provider_results"]["answer"]["status"],
+            "settled"
+        );
+        assert_eq!(final_state["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(record(&returned, 0)["recorded"], 0);
+        let mut old = returned.clone();
+        old["attempts"][0]["id"] = json!("late");
+        old["provider_returns"] = json!({"late":"."});
+        record(&old, 2);
+        println!(
+            "Provider return: 2 requests, 1 admitted, 1 ambiguous, spent 2 of 5, 1 settled on fresh solve"
+        );
     }
 
     #[test]
