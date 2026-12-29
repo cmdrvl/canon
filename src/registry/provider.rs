@@ -12,6 +12,7 @@ pub mod index;
 pub mod projection;
 pub(crate) mod search;
 pub(crate) mod search_evidence;
+pub mod sec_edgar;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryMaterializedEntry {
@@ -207,7 +208,19 @@ pub(crate) enum Adapter {
     Build(&'static dyn RegistryProvider),
     Search(SearchAdapter),
     Frozen,
+    Offline {
+        schema: fn() -> ProviderSchema,
+        interpret: OfflineInterpret,
+    },
 }
+
+type OfflineInterpret = fn(
+    &std::path::Path,
+    &std::path::Path,
+    Option<&std::path::Path>,
+    Option<&std::path::Path>,
+    &BTreeMap<String, String>,
+) -> crate::provider_sdk::ProviderSdkResult<projection::Report>;
 
 pub(crate) struct Provider {
     id: &'static str,
@@ -222,6 +235,7 @@ impl Provider {
             Adapter::Build(provider) => provider.schema(),
             Adapter::Search(search) => (search.schema)(),
             Adapter::Frozen => projection::schema(),
+            Adapter::Offline { schema, .. } => schema(),
         }
     }
 
@@ -229,14 +243,14 @@ impl Provider {
         match self.adapter {
             Adapter::Build(_) => &["build"],
             Adapter::Search(_) => &["capture", "interpret"],
-            Adapter::Frozen => &["interpret"],
+            Adapter::Frozen | Adapter::Offline { .. } => &["interpret"],
         }
     }
 }
 
 // The order is part of the discovery contract. Each registration binds its
 // schema and entry points to the same source, independently of credentials.
-fn providers() -> [Provider; 4] {
+fn providers() -> [Provider; 5] {
     [
         Provider {
             id: "frozen",
@@ -265,6 +279,15 @@ fn providers() -> [Provider; 4] {
                 capture: search::search,
                 interpret: search_evidence::search_evidence,
             }),
+        },
+        Provider {
+            id: "sec-edgar",
+            grain: "organisation",
+            offline: "index and interpret",
+            adapter: Adapter::Offline {
+                schema: sec_edgar::schema,
+                interpret: sec_edgar::interpret,
+            },
         },
     ]
 }
@@ -1245,6 +1268,11 @@ mod tests {
                         search::SearchOptions::new(&options, None, true).unwrap();
                     }
                     Adapter::Frozen => assert!(options.is_empty()),
+                    Adapter::Offline { .. } => assert!(
+                        options
+                            .keys()
+                            .all(|key| schema.options.iter().any(|option| &option.key == key))
+                    ),
                 }
             }
         }

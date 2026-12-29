@@ -5678,6 +5678,23 @@ fn run_registry_search_evidence(
             )
         };
         match (entry.adapter, &args.cache, &args.input_manifest) {
+            (registry::Adapter::Offline { interpret, .. }, cache, manifest) => {
+                let config = parse_provider_config(&args.provider_config, &args.source)?;
+                interpret(
+                    &args.observations,
+                    &args.profile,
+                    cache.as_deref(),
+                    manifest.as_deref(),
+                    &config,
+                )
+                .map(Report::Frozen)
+                .map_err(|error| {
+                    refuse(
+                        "Offline evidence verification failed".to_owned(),
+                        serde_json::json!(error.code),
+                    )
+                })
+            }
             (registry::Adapter::Frozen, None, Some(manifest))
                 if args.provider_config.is_empty() =>
             {

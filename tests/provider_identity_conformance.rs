@@ -43,17 +43,19 @@ mod portable {
         cwd: PathBuf,
         home: PathBuf,
         bundle: PathBuf,
+        proxy: Option<String>,
     }
 
     impl Runner {
         fn command(&self, args: &[&str], code: i32) -> Vec<u8> {
-            let out = Command::new(&self.binary)
-                .env_clear()
-                .env("HOME", &self.home)
-                .current_dir(&self.cwd)
-                .args(args)
-                .output()
-                .unwrap();
+            let mut command = Command::new(&self.binary);
+            command.env_clear().env("HOME", &self.home);
+            if let Some(proxy) = &self.proxy {
+                for variable in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                    command.env(variable, proxy);
+                }
+            }
+            let out = command.current_dir(&self.cwd).args(args).output().unwrap();
             assert_eq!(
                 out.status.code(),
                 Some(code),
@@ -256,6 +258,610 @@ mod portable {
     }
 
     #[test]
+    fn sec_edgar_shortlist_replays_only_current_grounded_names() {
+        use std::io::Write;
+        let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let runner = Runner {
+            binary: env!("CARGO_BIN_EXE_canon").into(),
+            cwd: root.to_owned(),
+            home: root.join("empty home"),
+            bundle: root.to_owned(),
+            proxy: Some(format!("http://{}", proxy.server_addr())),
+        };
+        fs::create_dir(&runner.home).unwrap();
+        fs::create_dir(root.join("index")).unwrap();
+        let pin = |data: &[u8]| format!("blake3:{}", blake3::hash(data));
+        let companies = json!({"fields":["cik","name","ticker","exchange"],"data":[
+            [123,"First Firm","ZZZ","NYSE"], [456,"Second Firm","ZZZ","NYSE"],
+            [777,"Shared","A","NYSE"], [888,"Shared","B","NYSE"], [999,"Other","C","NYSE"]
+        ]})
+        .to_string();
+        let lookup = b"First Firm:0000000123:\nSecond Firm:0000000456:\nShared:0000000777:\nShared:0000000888:\nOther:0000000999:\nCaf\xe9:0000000999:\n";
+        fs::write(root.join("index/company_tickers_exchange.json"), &companies).unwrap();
+        fs::write(root.join("index/cik-lookup-data.txt"), lookup).unwrap();
+        let entity = |key: &str, name: &str, state: &str, from: &str, to: &str| {
+            json!({
+                "cik":key,"name":name,"stateOfIncorporation":state,"entityType":"operating",
+                "sic":"1234","sicDescription":"Goods","ein":"ID-98765",
+                "formerNames":[{"name":"Historic","from":from,"to":to}],
+                "tickers":["ZZZ"],"exchanges":["NYSE"],"filings":{"recent":{"private":"excluded"}},"xbrl":"excluded"
+            })
+        };
+        let first = entity("0000000123", "First Firm", "DE", "2020-01-01", "2021-01-01");
+        let mut second = entity(
+            "456",
+            "Second Firm",
+            "DE",
+            "2022-01-01T00:00:00.000Z",
+            "2023-01-01T00:00:00.000Z",
+        );
+        second["ein"] = Value::Null;
+        second["exchanges"] = json!([null]);
+        second["formerNames"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"Erroneous","from":"2022-01-01","to":"2022-01-01"}));
+        second["formerNames"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"Second Firm","from":"2019-01-01","to":"2022-01-01"}));
+        let mut entries = vec![
+            ("CIK0000000123.json", first.clone()),
+            ("CIK0000000456.json", second.clone()),
+            (
+                "CIK0000000777.json",
+                entity("777", "Shared", "DE", "2020-01-01", "2021-01-01"),
+            ),
+            (
+                "CIK0000000888.json",
+                entity("888", "Shared", "DE", "2020-01-01", "2021-01-01"),
+            ),
+            (
+                "CIK0000000999.json",
+                entity("999", "Other", "NY", "2020-01-01", "2021-01-01"),
+            ),
+            ("CIK0000000111.json", json!("unselected")),
+        ];
+        let zip = |entries: &[(&str, Value)]| {
+            let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, row) in entries {
+                archive
+                    .start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                archive.write_all(row.to_string().as_bytes()).unwrap();
+            }
+            archive.finish().unwrap().into_inner()
+        };
+        let raw = zip(&entries);
+        let local = |day: &str, archive: &[u8]| {
+            let profile =
+                json!({"version":"canon.sec_edgar.match_profile.v1","grain":"organisation",
+                "scope":"cohort","as_of":day,"jurisdictions":["DE"],"sic":["1234"]})
+                .to_string();
+            let manifest = json!({"version":"canon.sec_edgar.snapshot.v1","scope":"cohort","as_of":day,
+                "profile_blake3":pin(profile.as_bytes()),"origin_ids":["submissions"],"index_dir":"index",
+                "submissions_zip":"submissions.zip","ciks":["123","0000000456","999"],"names":["Shared"],
+                "files":{"index/company_tickers_exchange.json":pin(companies.as_bytes()),
+                    "index/cik-lookup-data.txt":pin(lookup),"submissions.zip":pin(archive)}});
+            fs::write(root.join("submissions.zip"), archive).unwrap();
+            fs::write(root.join("profile.yaml"), profile).unwrap();
+            fs::write(root.join("input.json"), manifest.to_string()).unwrap();
+        };
+        let refresh = |db: &str, exit| {
+            serde_json::from_slice::<Value>(&runner.command(
+                &[
+                    "registry",
+                    "provider-index",
+                    "--database",
+                    db,
+                    "--input-manifest",
+                    "input.json",
+                    "--profile",
+                    "profile.yaml",
+                ],
+                exit,
+            ))
+            .unwrap()
+        };
+        let filing = |id: &str, key: &str, day: &str, origin: &str| {
+            json!({
+                "obs_id":id,"entity_type":"organisation","surface":format!("Filing {id}"),"keys":{"cik":key},
+                "attrs":{"as_of":day},"context":{"scope":"cohort"},
+                "source":{"channel":"filing","id":origin,"ancestry":{"status":"known","origin_source_ids":[origin]}}
+            })
+        };
+        let search = |db: &str, pin: &str, mode: &str, exit| {
+            runner.command(
+                &[
+                    "registry",
+                    "search-evidence",
+                    "--source",
+                    "sec-edgar",
+                    "--profile",
+                    "profile.yaml",
+                    "--cache",
+                    db,
+                    "--provider-config",
+                    &format!("snapshot={pin}"),
+                    "--observations",
+                    "filings.jsonl",
+                    "--emit",
+                    mode,
+                ],
+                exit,
+            )
+        };
+        for (day, expected) in [
+            ("2019-12-31", false),
+            ("2020-01-01", true),
+            ("2020-12-31", true),
+            ("2021-01-01", false),
+            ("2021-01-02", false),
+            ("2022-01-01", false),
+            ("2022-12-31", false),
+            ("2023-01-01", false),
+            ("2023-01-02", false),
+        ] {
+            local(day, &raw);
+            let db = format!("{day}.sqlite");
+            let snapshot = refresh(&db, 0);
+            assert_eq!(snapshot["changed_records"], 5);
+            let snapshot_id = snapshot["snapshot"].as_str().unwrap();
+            let rows = [
+                filing("a", "0000000123", day, "independent"),
+                filing("b", "456", day, "independent"),
+                filing("c", "777", day, "independent"),
+                filing("d", "999", day, "independent"),
+                filing("e", "123", day, "submissions"),
+                filing("f", "123", "2010-01-01", "independent"),
+                filing("g", "0000000000", day, "independent"),
+            ];
+            let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            fs::write(root.join("filings.jsonl"), lines).unwrap();
+            let bytes = search(&db, snapshot_id, "json", 0);
+            assert_eq!(bytes, search(&db, snapshot_id, "json", 0));
+            let report: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(report["selected"], 2);
+            assert_eq!(
+                report["withheld"],
+                json!({"ambiguous_name":1,"jurisdiction_mismatch":1,"shared_origin":1,"stale":1,"invalid_cik":1})
+            );
+            let alternative = &report["matches"][0]["alternatives"][0];
+            assert_eq!(alternative["cik"], "123");
+            assert_eq!(alternative["wire_cik"], "0000000123");
+            assert_eq!(alternative["formerNames"][0]["active"], expected);
+            assert_eq!(
+                alternative["formerNames"][0]["name_source"]["field_path"],
+                "/formerNames/0/name"
+            );
+            assert_eq!(alternative["source"]["member"], "CIK0000000123.json");
+            assert_eq!(alternative["source"]["record_ordinal"], 1);
+            assert_eq!(alternative["source"]["source_digest"], pin(&raw));
+            assert_eq!(alternative["fields"]["sicDescription"]["value"], "Goods");
+            assert_eq!(alternative["tickers"][0]["exchange"], "NYSE");
+            assert_eq!(alternative["reused_ticker"], true);
+            let other = &report["matches"][1]["alternatives"][0];
+            assert_eq!(other["formerNames"][1]["active"], false);
+            assert_eq!(other["formerNames"][1]["reason"], "invalid_period");
+            assert!(other["tickers"][0]["exchange"].is_null());
+            assert!(other["fields"]["ein"].is_null());
+            assert_eq!(
+                report["matches"][1]["alternatives"][0]["formerNames"][0]["active"],
+                ("2022-01-01".."2023-01-01").contains(&day)
+            );
+            assert!(!report.to_string().contains("excluded"));
+            if day != "2022-01-01" {
+                continue;
+            }
+            fs::rename(root.join("submissions.zip"), root.join("offline.zip")).unwrap();
+            assert_eq!(search(&db, snapshot_id, "json", 0), bytes);
+            let selected: String = rows[..2].iter().map(|r| format!("{r}\n")).collect();
+            fs::write(root.join("filings.jsonl"), selected).unwrap();
+            for mode in ["observations", "evidence"] {
+                fs::write(
+                    root.join(format!("{mode}.jsonl")),
+                    search(&db, snapshot_id, mode, 0),
+                )
+                .unwrap();
+            }
+            fs::write(root.join("rules.yml"),"version: canon.entity.session.rules.v1\nkeys:\n  authoritative: [cik]\ntier_a:\n  evidence_types: [same_key, asserted_alias]\ntier_b:\n  eligible_evidence_types: [attribute_agreement]\n  min_distinct_evidence_types: 2\n  min_distinct_lineages: 2\nstandalone:\n  mint_when_authoritative_key: true\n").unwrap();
+            fs::write(
+                root.join("tape.csv"),
+                "name\nFirst Firm\nSecond Firm\nFiling a\nFiling b\nHistoric\nZZZ\nID-98765\n",
+            )
+            .unwrap();
+            let lookup = || {
+                runner.command(
+                    &[
+                        "tape.csv",
+                        "--registry",
+                        "registry",
+                        "--column",
+                        "name",
+                        "--explicit",
+                        "--plain-json-values",
+                        "--no-witness",
+                    ],
+                    1,
+                )
+            };
+            let mut original = None;
+            for work in ["today", "tomorrow"] {
+                if work == "today" {
+                    runner.command(
+                        &[
+                            "session",
+                            "init",
+                            "--goal",
+                            "SEC identity",
+                            "--work-dir",
+                            work,
+                            "--registry",
+                            "registry",
+                            "--registry-id",
+                            "firms",
+                            "--prefix",
+                            "ORG",
+                            "--zero-pad",
+                            "3",
+                        ],
+                        0,
+                    );
+                } else {
+                    runner.command(
+                        &[
+                            "session",
+                            "init",
+                            "--goal",
+                            "SEC identity",
+                            "--work-dir",
+                            work,
+                            "--registry",
+                            "registry",
+                            "--registry-id",
+                            "firms",
+                        ],
+                        0,
+                    );
+                }
+                for (verb, file) in [
+                    ("ingest", "filings.jsonl"),
+                    ("ingest", "observations.jsonl"),
+                    ("assert", "evidence.jsonl"),
+                ] {
+                    runner.command(&["session", verb, work, file], 0);
+                }
+                runner.command(&["session", "solve", work, "--rules", "rules.yml"], 0);
+                runner.command(
+                    &["session", "commit", work, "--bump", "patch"],
+                    i32::from(work == "tomorrow"),
+                );
+                if work == "today" {
+                    runner.command(
+                        &[
+                            "session",
+                            "export",
+                            work,
+                            "--format",
+                            "evidence-closure",
+                            "--out",
+                            "closures",
+                        ],
+                        0,
+                    );
+                }
+                let mapping: Value = serde_json::from_slice(&lookup()).unwrap();
+                assert_eq!(
+                    mapping["summary"],
+                    json!({"resolved":4,"unresolved":3,"total":7})
+                );
+                let ids: std::collections::BTreeMap<_, _> = mapping["mappings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| {
+                        (
+                            m["input"].as_str().unwrap().to_owned(),
+                            m["canonical_id"].clone(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(ids["First Firm"], ids["Filing a"]);
+                assert_eq!(ids["Second Firm"], ids["Filing b"]);
+                assert_ne!(ids["First Firm"], ids["Second Firm"]);
+                let unresolved: std::collections::BTreeSet<_> = mapping["unresolved"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["input"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    unresolved,
+                    std::collections::BTreeSet::from(["Historic", "ZZZ", "ID-98765"])
+                );
+                if let Some(first) = &original {
+                    assert_eq!(&ids, first);
+                }
+                original = Some(ids);
+            }
+            println!(
+                "sec-edgar entities={} filings={} selected={} withheld={} published={} failures=0",
+                snapshot["changed_records"],
+                rows.len(),
+                report["selected"],
+                report["withheld"],
+                original
+                    .as_ref()
+                    .unwrap()
+                    .values()
+                    .map(|id| id.as_str().unwrap())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            );
+        }
+        local("2022-01-01", &raw);
+        let matching = [
+            filing("a", "0000000123", "2022-01-01", "independent"),
+            filing("b", "456", "2022-01-01", "independent"),
+        ];
+        fs::write(
+            root.join("filings.jsonl"),
+            matching
+                .iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let mut local_manifest: Value =
+            serde_json::from_slice(&fs::read(root.join("input.json")).unwrap()).unwrap();
+        local_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("submissions_zip");
+        local_manifest["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("submissions.zip");
+        local_manifest["submissions_dir"] = json!("entities");
+        fs::create_dir(root.join("entities")).unwrap();
+        for (name, entity) in &entries[..5] {
+            let path = format!("entities/{name}");
+            let bytes = entity.to_string();
+            fs::write(root.join(&path), &bytes).unwrap();
+            local_manifest["files"][path] = json!(pin(bytes.as_bytes()));
+        }
+        fs::write(root.join("input.json"), local_manifest.to_string()).unwrap();
+        let directory = refresh("directory.sqlite", 0);
+        let snapshot = directory["snapshot"].as_str().unwrap();
+        let from_files = search("directory.sqlite", snapshot, "json", 0);
+        let report: Value = serde_json::from_slice(&from_files).unwrap();
+        assert_eq!(report["selected"], 2);
+        let mut historic = filing("historical", "123", "2022-01-01", "independent");
+        historic["surface"] = json!("Historic");
+        let mut current = filing("current", "456", "2022-01-01", "independent");
+        current["surface"] = json!("Second Firm");
+        let mut missing = filing("missing", "123", "2022-01-01", "independent");
+        missing["keys"] = json!({});
+        missing["surface"] = json!("Shared");
+        let before = fs::read(root.join("filings.jsonl")).unwrap();
+        fs::write(
+            root.join("filings.jsonl"),
+            format!("{historic}\n{current}\n{missing}\n"),
+        )
+        .unwrap();
+        let names: Value =
+            serde_json::from_slice(&search("directory.sqlite", snapshot, "json", 0)).unwrap();
+        assert_eq!(names["selected"], 1);
+        assert_eq!(names["matches"][0]["filing"], "current");
+        assert_eq!(
+            names["matches"][2]["alternatives"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            names["withheld"],
+            json!({"historical_or_non_identity_surface":1,"ambiguous_name":1})
+        );
+        fs::write(root.join("filings.jsonl"), before).unwrap();
+        assert_eq!(
+            report["matches"][0]["alternatives"][0]["source"]["source_path"],
+            "entities/CIK0000000123.json"
+        );
+        let profile = fs::read_to_string(root.join("profile.yaml")).unwrap();
+        fs::write(root.join("profile.yaml"), profile.replace("DE", "NY")).unwrap();
+        assert!(
+            !String::from_utf8(search("directory.sqlite", snapshot, "json", 2))
+                .unwrap()
+                .contains("ID-98765")
+        );
+        fs::write(root.join("profile.yaml"), profile).unwrap();
+        fs::write(root.join("entities/CIK0000000123.json"), b"{}").unwrap();
+        refresh("directory.sqlite", 2);
+        assert_eq!(search("directory.sqlite", snapshot, "json", 0), from_files);
+
+        // Feed identical source rows through the portable fact envelope.
+        let mut input: Value = serde_json::from_str(include_str!(
+            "fixtures/providers/neutral-identity/portable/input.json"
+        ))
+        .unwrap();
+        let mut profile: Value = serde_json::from_str(include_str!(
+            "fixtures/providers/neutral-identity/portable/profile.yaml"
+        ))
+        .unwrap();
+        profile["version"] = json!("canon.sec_edgar.match_profile.v1");
+        profile["scope"] = json!("cohort");
+        profile["as_of"] = json!("2022-01-01");
+        profile["projection"] =
+            json!({"namespace":"cik","match_field":"cik","surface_field":"name"});
+        profile["jurisdictions"] = json!(["DE"]);
+        profile["sic"] = json!(["1234"]);
+        let policy = profile.to_string();
+        input["scope"] = profile["scope"].clone();
+        input["as_of"] = profile["as_of"].clone();
+        input["profile_version"] = profile["version"].clone();
+        input["profile_blake3"] = json!(pin(policy.as_bytes()));
+        input["origin_ids"] = json!(["submissions"]);
+        input["provider_manifest"]["provider_id"] = json!("pkg.sec_offline");
+        input["provider_manifest"]["mapping"]["fact_schema"] = json!("canon.sec_edgar.entity.v1");
+        let mut source = String::new();
+        let mut facts = Vec::new();
+        for (i, (_, entity)) in entries[..2].iter().enumerate() {
+            let mut raw = entity.clone();
+            raw["identifier_namespace"] = json!("cik");
+            raw["as_of"] = profile["as_of"].clone();
+            raw["veto"] = json!("false");
+            source.push_str(&format!("{raw}\n"));
+            let mut fields = json!({"cik":raw["cik"],"name":raw["name"],"as_of":raw["as_of"],
+                "identifier_namespace":"cik","veto":"false","value":raw["cik"]});
+            fields["record_id"] = json!(format!("firm-{i}"));
+            facts.push(json!({"fact_key":fields["record_id"],"fact_schema":"canon.sec_edgar.entity.v1","fields":fields,
+                "locator":{"source_path":"source.jsonl","record_ordinal":i+1,"line_number":i+1,"field_path":"cik"}}));
+        }
+        let source_pin = pin(source.as_bytes());
+        let mut part = String::new();
+        for mut fact in facts {
+            fact["source_digest"] = json!(source_pin);
+            part.push_str(&format!("{fact}\n"));
+        }
+        input["source_manifest"]["files"][0]["bytes"] = json!(source.len());
+        input["source_manifest"]["files"][0]["content_digest"] = json!(source_pin);
+        input["parts"] = json!([{"path":"facts.jsonl","records":2,"bytes":part.len(),"content_digest":pin(part.as_bytes())}]);
+        for (path, content) in [
+            ("input.json", input.to_string()),
+            ("source.jsonl", source),
+            ("facts.jsonl", part),
+            ("profile.yaml", policy),
+        ] {
+            fs::write(root.join(path), content).unwrap();
+        }
+        let portable = |exit| {
+            runner.command(
+                &[
+                    "registry",
+                    "search-evidence",
+                    "--source",
+                    "sec-edgar",
+                    "--profile",
+                    "profile.yaml",
+                    "--input-manifest",
+                    "input.json",
+                    "--observations",
+                    "filings.jsonl",
+                ],
+                exit,
+            )
+        };
+        let report: Value = serde_json::from_slice(&portable(0)).unwrap();
+        assert_eq!(report["selected"], 2);
+        let generic = runner.command(
+            &[
+                "registry",
+                "search-evidence",
+                "--source",
+                "frozen",
+                "--input-manifest",
+                "input.json",
+                "--observations",
+                "filings.jsonl",
+                "--profile",
+                "profile.yaml",
+            ],
+            0,
+        );
+        assert_eq!(generic, portable(0));
+        let mut restricted: Value =
+            serde_json::from_slice(&fs::read(root.join("profile.yaml")).unwrap()).unwrap();
+        restricted["jurisdictions"] = json!(["NY"]);
+        let policy = restricted.to_string();
+        let mut altered = input.clone();
+        altered["profile_blake3"] = json!(pin(policy.as_bytes()));
+        fs::write(root.join("input.json"), altered.to_string()).unwrap();
+        fs::write(root.join("profile.yaml"), policy).unwrap();
+        let bad: Value = serde_json::from_slice(&runner.command(
+            &[
+                "registry",
+                "search-evidence",
+                "--source",
+                "frozen",
+                "--input-manifest",
+                "input.json",
+                "--observations",
+                "filings.jsonl",
+                "--profile",
+                "profile.yaml",
+            ],
+            0,
+        ))
+        .unwrap();
+        assert_eq!(bad["withheld"]["jurisdiction_mismatch"], 2);
+        assert_eq!(bad["selected"], 0);
+        fs::write(root.join("input.json"), input.to_string()).unwrap();
+        fs::write(root.join("profile.yaml"), profile.to_string()).unwrap();
+        assert_eq!(
+            report["matches"][1]["alternatives"][0]["formerNames"][0]["active"],
+            true
+        );
+        let indexed = refresh("portable.sqlite", 0);
+        let cached: Value = serde_json::from_slice(&search(
+            "portable.sqlite",
+            indexed["snapshot"].as_str().unwrap(),
+            "json",
+            0,
+        ))
+        .unwrap();
+        assert_eq!(report["matches"], cached["matches"]);
+        let part = fs::read_to_string(root.join("facts.jsonl")).unwrap();
+        fs::write(
+            root.join("facts.jsonl"),
+            part.replace("First Firm", "Stale Firm"),
+        )
+        .unwrap();
+        portable(2);
+        fs::write(root.join("facts.jsonl"), part).unwrap();
+        input["complete"] = json!(false);
+        fs::write(root.join("input.json"), input.to_string()).unwrap();
+        assert!(!String::from_utf8(portable(2)).unwrap().contains("ID-98765"));
+
+        let fail = |bytes: &[u8]| {
+            local("2026-01-01", bytes);
+            let error = refresh("rejected.sqlite", 2);
+            assert!(!error.to_string().contains("ID-98765"));
+        };
+        entries[0].1["cik"] = json!("456");
+        fail(&zip(&entries));
+        entries[0].1["cik"] = json!("0000000000");
+        fail(&zip(&entries));
+        entries[0].1 = first;
+        entries[0].1["name"] = json!(" Second Firm ");
+        local("2022-01-01", &zip(&entries));
+        let ambiguous = refresh("ambiguous.sqlite", 0);
+        let review: Value = serde_json::from_slice(&search(
+            "ambiguous.sqlite",
+            ambiguous["snapshot"].as_str().unwrap(),
+            "json",
+            0,
+        ))
+        .unwrap();
+        assert_eq!(review["selected"], 0);
+        assert_eq!(review["withheld"]["ambiguous_name"], 2);
+        entries[0].1["name"] = json!("First Firm");
+        entries[1].0 = "CIK0000000457.json";
+        fail(&zip(&entries));
+        let mut duplicate = raw.clone();
+        for i in 0..duplicate.len() - 18 {
+            if &duplicate[i..i + 18] == b"CIK0000000456.json" {
+                duplicate[i..i + 18].copy_from_slice(b"CIK0000000123.json");
+            }
+        }
+        fail(&duplicate);
+        assert!(proxy.try_recv().unwrap().is_none());
+    }
+
+    #[test]
     fn external_binary_frozen_intake() {
         let selection = (
             env::var_os("CANON_CONFORMANCE_BIN"),
@@ -307,6 +913,7 @@ mod portable {
                 cwd: base.join("unrelated"),
                 home: base.join("empty home"),
                 bundle: base.join("bundle"),
+                proxy: None,
             };
             for folder in [&runner.home, &runner.cwd, &runner.bundle] {
                 fs::create_dir_all(folder).unwrap();

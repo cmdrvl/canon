@@ -36,6 +36,18 @@ fn registry_providers_lists_implemented_providers() {
     assert!(ids.contains(&"mock"));
     assert!(ids.contains(&"openfigi"));
     assert!(ids.contains(&"openfigi-search"));
+    assert!(ids.contains(&"sec-edgar"));
+}
+
+#[test]
+fn sec_schema_declares_offline_interpretation_and_a_pinned_index() {
+    let (code, schema) = run_json(&["registry", "provider-schema", "sec-edgar"]);
+    assert_eq!(code, 0);
+    assert_eq!(schema["operations"], json!(["interpret"]));
+    assert_eq!(schema["grain"], "organisation");
+    assert_eq!(schema["options"][0]["key"], "snapshot");
+    assert_eq!(schema["interval_encoding"], "formerNames [from,to)");
+    assert_eq!(schema["seed_columns"], json!(["cik"]));
 }
 
 #[test]
@@ -1616,7 +1628,7 @@ fn provider_dispatch_refuses_before_reading_inputs_or_exposing_credentials() {
         if source == "unknown" {
             assert_eq!(
                 refusal["detail"]["available_providers"],
-                json!(["frozen", "mock", "openfigi", "openfigi-search"])
+                json!(["frozen", "mock", "openfigi", "openfigi-search", "sec-edgar"])
             );
             assert_eq!(
                 refusal["next_command"],

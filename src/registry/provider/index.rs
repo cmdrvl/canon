@@ -1,6 +1,6 @@
 //! Offline, versioned candidate postings. Only a verified package can
 //! advance a head. A reader pins the SQLite snapshot before its first lookup.
-use super::frozen::{self, Outcome, VerifiedPackage};
+use super::frozen::{self, Outcome};
 use crate::{
     keys::KeyNamespace,
     provider_sdk::{
@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS joins (
     PRIMARY KEY(kind,selector,cap)
 );";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub snapshot: String,
     pub revision: String,
@@ -59,6 +59,8 @@ pub struct Snapshot {
     pub profile_digest: String,
     pub namespace: String,
     pub candidate_field: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origin_ids: Vec<String>,
     pub sequence: u64,
     pub changed_records: usize,
     pub tombstones: usize,
@@ -183,6 +185,19 @@ fn postings(
 /// Install a verified full release or the next declared delta. SQLite's
 /// immediate transaction serializes writers, including the predecessor check.
 pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkResult<Snapshot> {
+    let raw = frozen::bounded_bytes(manifest)?;
+    let input: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|_| invalid("invalid input manifest"))?;
+    if input["version"] == super::sec_edgar::SNAPSHOT_VERSION {
+        let release = super::sec_edgar::local_release(manifest, &raw, profile)?;
+        return install(database, release);
+    }
+    if input["profile_version"] == super::sec_edgar::PROFILE_VERSION {
+        return install(
+            database,
+            super::sec_edgar::portable_release(manifest, profile)?,
+        );
+    }
     let Outcome::Complete(package) = frozen::read_indexed(manifest, profile)? else {
         return Err(invalid("interrupted provider input"));
     };
@@ -207,6 +222,53 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
         "origins":input.origin_ids,"bindings":input.package_bindings,
         "namespace":mapping.namespace,"candidate":mapping.match_field
     }))?;
+    let result = Snapshot {
+        revision: source.source_revision.clone(),
+        source: source.source_id.clone(),
+        scope: input.scope.clone(),
+        as_of: input.as_of.clone(),
+        profile_digest: input.profile_blake3.clone(),
+        namespace: mapping.namespace.clone(),
+        candidate_field: mapping.match_field.clone(),
+        origin_ids: input.origin_ids.clone(),
+        sequence: input.delta.as_ref().map_or(0, |d| d.sequence),
+        peak_buffered_records: package.peak_buffered_records,
+        ..Snapshot::default()
+    };
+    install(
+        database,
+        Release {
+            result,
+            lineage,
+            manifest_digest: package.manifest_digest,
+            content_digest: package.package.content_digest,
+            delta: package.input.delta,
+            parts: package.input.parts,
+            facts: package.package.facts,
+        },
+    )
+}
+
+pub(super) struct Release {
+    pub result: Snapshot,
+    pub lineage: String,
+    pub manifest_digest: String,
+    pub content_digest: String,
+    pub delta: Option<frozen::Delta>,
+    pub parts: Vec<frozen::Part>,
+    pub facts: Vec<ProviderFactRecord>,
+}
+
+fn install(database: &Path, release: Release) -> ProviderSdkResult<Snapshot> {
+    let Release {
+        mut result,
+        lineage,
+        manifest_digest,
+        content_digest,
+        delta,
+        parts: supplied,
+        facts,
+    } = release;
     if std::fs::symlink_metadata(database).is_ok_and(|m| !m.is_file()) {
         return Err(invalid("index must be a regular file"));
     }
@@ -229,7 +291,7 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
         if old.lineage != lineage {
             return Err(invalid("source, parser, selector or scope changed"));
         }
-        if old.manifest == package.manifest_digest {
+        if old.manifest == manifest_digest {
             // A verified replay can also install a missing cache table.
             tx.commit().map_err(db)?;
             return Ok(Snapshot {
@@ -240,11 +302,11 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
                 ..old.snapshot.clone()
             });
         }
-        if date(&input.as_of)? < date(&old.snapshot.as_of)? {
+        if date(&result.as_of)? < date(&old.snapshot.as_of)? {
             return Err(invalid("stale release"));
         }
     }
-    let delta = input.delta.as_ref();
+    let delta = delta.as_ref();
     if let Some(delta) = delta {
         let old = previous
             .as_ref()
@@ -258,27 +320,11 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
         }
     }
     let generation = previous.as_ref().map_or(1, |old| old.generation + 1);
-    let snapshot = canonical_digest(&json!({
-        "version":1,"lineage":lineage,"manifest":package.manifest_digest,
-        "package":package.package.content_digest,
+    result.snapshot = canonical_digest(&json!({
+        "version":1,"lineage":lineage,"manifest":manifest_digest,
+        "package":content_digest,
         "previous":previous.as_ref().map(|old| &old.snapshot.snapshot)
     }))?;
-    let mut result = Snapshot {
-        snapshot,
-        revision: source.source_revision.clone(),
-        source: source.source_id.clone(),
-        scope: input.scope.clone(),
-        as_of: input.as_of.clone(),
-        profile_digest: input.profile_blake3.clone(),
-        namespace: mapping.namespace.clone(),
-        candidate_field: mapping.match_field.clone(),
-        sequence: delta.map_or(0, |d| d.sequence),
-        changed_records: 0,
-        tombstones: 0,
-        changed_parts: 0,
-        peak_buffered_records: package.peak_buffered_records,
-        cache_hit: false,
-    };
     let mut parts = BTreeMap::new();
     if let Some(old) = &previous {
         let mut stmt = tx
@@ -292,7 +338,7 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
             .collect::<Result<_, _>>()
             .map_err(db)?;
     }
-    for part in &input.parts {
+    for part in &supplied {
         if parts.remove(&part.path).as_ref() != Some(&part.content_digest) {
             result.changed_parts += 1;
         }
@@ -313,7 +359,7 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
             .map_err(db)?;
         }
     }
-    apply(&tx, &package, generation, &mut result)?;
+    apply(&tx, &facts, delta.is_some(), generation, &mut result)?;
     if previous
         .as_ref()
         .is_some_and(|old| old.snapshot.profile_digest != result.profile_digest)
@@ -342,7 +388,7 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
             result.snapshot,
             result.revision,
             lineage,
-            package.manifest_digest,
+            manifest_digest,
             metadata
         ],
     )
@@ -359,11 +405,11 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
 
 fn apply(
     tx: &Connection,
-    package: &VerifiedPackage,
+    facts: &[ProviderFactRecord],
+    delta: bool,
     generation: i64,
     result: &mut Snapshot,
 ) -> ProviderSdkResult<()> {
-    let delta = package.input.delta.is_some();
     let mut existing = tx
         .prepare("SELECT digest,key_value FROM records WHERE id=? AND stop IS NULL")
         .map_err(db)?;
@@ -377,7 +423,7 @@ fn apply(
         tx.execute("CREATE TEMP TABLE supplied(id TEXT PRIMARY KEY)", [])
             .map_err(db)?;
     }
-    for fact in &package.package.facts {
+    for fact in facts {
         let id = &fact.fact_key;
         let (key, candidate) = postings(fact, &result.namespace, &result.candidate_field, delta)?;
         let start = fact

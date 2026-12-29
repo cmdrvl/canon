@@ -138,6 +138,12 @@ impl Side {
             return Err(invalid());
         };
         let manifest = &package.input;
+        if manifest.profile_version == super::sec_edgar::PROFILE_VERSION {
+            return Err(ProviderSdkError::new(
+                Code::CompatibilityPolicy,
+                "SEC cuts require profile admission before reconciliation",
+            ));
+        }
         let profile = package.projection.as_ref().ok_or_else(invalid)?;
         if !manifest.complete
             || manifest.delta.is_some()
@@ -543,6 +549,13 @@ pub(super) fn origins(row: &Value) -> Origins {
 }
 
 pub(super) fn read_filings(bytes: &[u8]) -> ProviderSdkResult<BTreeMap<String, Value>> {
+    read_filings_for_namespace(bytes, None).map(|(rows, _)| rows)
+}
+
+pub(super) fn read_filings_for_namespace(
+    bytes: &[u8],
+    namespace: Option<&str>,
+) -> ProviderSdkResult<(BTreeMap<String, Value>, BTreeSet<String>)> {
     let invalid = || {
         ProviderSdkError::new(
             Code::ArtifactContract,
@@ -550,6 +563,7 @@ pub(super) fn read_filings(bytes: &[u8]) -> ProviderSdkResult<BTreeMap<String, V
         )
     };
     let mut rows = BTreeMap::new();
+    let mut bad_keys = BTreeSet::new();
     for (i, line) in std::str::from_utf8(bytes)
         .map_err(|_| invalid())?
         .lines()
@@ -558,13 +572,20 @@ pub(super) fn read_filings(bytes: &[u8]) -> ProviderSdkResult<BTreeMap<String, V
         if line.trim().is_empty() {
             continue;
         }
-        let row = provider_observation(line, i + 1).ok_or_else(invalid)?;
+        let (row, warnings) =
+            crate::session::provider_observation_with_warnings(line, i + 1).ok_or_else(invalid)?;
         let id = row["obs_id"].as_str().ok_or_else(invalid)?.to_owned();
+        for warning in warnings {
+            if Some(warning.namespace.as_str()) != namespace {
+                return Err(invalid());
+            }
+            bad_keys.insert(id.clone());
+        }
         if rows.insert(id, row).is_some() {
             return Err(invalid());
         }
     }
-    Ok(rows)
+    Ok((rows, bad_keys))
 }
 
 struct Cut<'a> {
@@ -682,6 +703,17 @@ pub(crate) fn project(
             Code::CheckpointConflict,
             "a delta requires its pinned base snapshot",
         ));
+    }
+    // A domain profile must retain its admission rules even when a caller
+    // uses the generic frozen entry point or verifies staged streams.
+    if package.input.profile_version == super::sec_edgar::PROFILE_VERSION {
+        return super::sec_edgar::interpret(
+            filings,
+            profile,
+            None,
+            Some(manifest),
+            &BTreeMap::new(),
+        );
     }
     let mapping = package
         .projection

@@ -6217,7 +6217,7 @@
       },
       "options": [
         {"name":"database","flag":"--database","type":"path","required":true,"description":"Dedicated SQLite provider index"},
-        {"name":"input_manifest","flag":"--input-manifest","type":"path","description":"Verified full input or ordered delta"},
+        {"name":"input_manifest","flag":"--input-manifest","type":"path","description":"Verified full input, ordered delta or pinned SEC submissions snapshot"},
         {"name":"profile","flag":"--profile","type":"path","description":"Profile pinned by the input manifest"},
         {"name":"snapshot","flag":"--snapshot","type":"string","description":"Expected snapshot digest for a lookup"},
         {"name":"key","flag":"--key","type":"string","description":"Identifier in the declared namespace"},
@@ -6269,9 +6269,9 @@
         {"name": "source", "flag": "--source", "type": "string", "default": "openfigi-search", "description": "Installed provider for offline evidence interpretation"},
         {"name": "observations", "flag": "--observations", "type": "path", "required": true, "description": "Filing observations in Canon session JSONL format"},
         {"name": "profile", "flag": "--profile", "type": "path", "required": true, "description": "YAML matching profile for the selected source"},
-        {"name": "cache", "flag": "--cache", "type": "path", "description": "Required for openfigi-search. Existing verified search receipts and response content"},
-        {"name": "input_manifest", "flag": "--input-manifest", "type": "path", "description": "Required for frozen. Local input manifest used without --cache or --provider-config"},
-        {"name": "provider_config", "flag": "--provider-config", "type": "string", "description": "Repeatable options used by the original search capture"},
+        {"name": "cache", "flag": "--cache", "type": "path", "description": "Verified OpenFIGI cache directory or offline identity SQLite index"},
+        {"name": "input_manifest", "flag": "--input-manifest", "type": "path", "description": "Local frozen input manifest used without --cache or --provider-config"},
+        {"name": "provider_config", "flag": "--provider-config", "type": "string", "description": "OpenFIGI capture options or snapshot=DIGEST for a pinned offline index"},
         {"name": "emit", "flag": "--emit", "type": "string", "default": "json", "enum": ["json", "observations", "evidence"], "description": "Match report or JSONL inputs for session ingest and assert"}
       ],
       "status": "implemented",
@@ -10936,6 +10936,12 @@
       "name": "OpenFIGI Search",
       "description": "Collect and replay instrument candidates with canon registry search; produces no mappings",
       "seed_columns": ["query"]
+    },
+    {
+      "id": "sec-edgar",
+      "name": "SEC EDGAR",
+      "description": "Offline registrant evidence from a pinned submissions index or frozen input",
+      "seed_columns": ["cik"]
     }
   ],
   "exit_codes": {

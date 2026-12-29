@@ -96,6 +96,7 @@ pub use provider::index as provider_index;
 pub use provider::projection;
 pub(crate) use provider::search::SearchOptions;
 pub(crate) use provider::search_evidence::SearchEvidenceReport;
+pub use provider::sec_edgar;
 pub(crate) use provider::{
     Adapter, Operation, Provider, find_provider, resolve as resolve_provider,
 };

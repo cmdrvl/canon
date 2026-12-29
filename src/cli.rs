@@ -2590,15 +2590,15 @@ pub struct RegistrySearchEvidenceCli {
     #[arg(long)]
     pub profile: PathBuf,
 
-    /// Required for openfigi-search. Directory of verified search captures
+    /// OpenFIGI search cache directory or a pinned offline provider index
     #[arg(long)]
     pub cache: Option<PathBuf>,
 
-    /// Local provider input manifest for --source frozen
+    /// Local provider input manifest for frozen or an offline identity provider
     #[arg(long)]
     pub input_manifest: Option<PathBuf>,
 
-    /// Same search option used at capture, such as currency=USD or max_pages=3
+    /// Capture options for OpenFIGI or snapshot=DIGEST for a pinned index
     #[arg(long, value_name = "KEY=VALUE")]
     pub provider_config: Vec<String>,
 

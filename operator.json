@@ -2303,7 +2303,7 @@
           "type": "path"
         },
         {
-          "description": "Verified full input or ordered delta",
+          "description": "Verified full input, ordered delta or pinned SEC submissions snapshot",
           "flag": "--input-manifest",
           "name": "input_manifest",
           "type": "path"
@@ -2415,19 +2415,19 @@
           "type": "path"
         },
         {
-          "description": "Required for openfigi-search. Existing verified search receipts and response content",
+          "description": "Verified OpenFIGI cache directory or offline identity SQLite index",
           "flag": "--cache",
           "name": "cache",
           "type": "path"
         },
         {
-          "description": "Required for frozen. Local input manifest used without --cache or --provider-config",
+          "description": "Local frozen input manifest used without --cache or --provider-config",
           "flag": "--input-manifest",
           "name": "input_manifest",
           "type": "path"
         },
         {
-          "description": "Repeatable options used by the original search capture",
+          "description": "OpenFIGI capture options or snapshot=DIGEST for a pinned offline index",
           "flag": "--provider-config",
           "name": "provider_config",
           "type": "string"
@@ -4461,6 +4461,14 @@
       "name": "OpenFIGI Search",
       "seed_columns": [
         "query"
+      ]
+    },
+    {
+      "description": "Offline registrant evidence from a pinned submissions index or frozen input",
+      "id": "sec-edgar",
+      "name": "SEC EDGAR",
+      "seed_columns": [
+        "cik"
       ]
     }
   ],

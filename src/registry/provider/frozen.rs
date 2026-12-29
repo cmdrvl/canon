@@ -139,7 +139,7 @@ fn digest(value: &str, algorithm: &str) -> ProviderSdkResult<()> {
     Ok(())
 }
 
-fn open(root: &Path, name: &str) -> ProviderSdkResult<File> {
+pub(super) fn open(root: &Path, name: &str) -> ProviderSdkResult<File> {
     let path = resolve_workspace_path(root, "provider input", Path::new(name), PlannedAccess::Read)
         .map_err(|_| error(Code::ArtifactContract, "invalid input path"))?;
     if !path.exists {
@@ -342,6 +342,7 @@ fn verify_locators(
     facts: &[ProviderFactRecord],
     projection: Option<&Projection>,
     indexing: bool,
+    mut cited_rows: Option<&mut BTreeMap<String, Value>>,
 ) -> ProviderSdkResult<()> {
     let mut locators = BTreeMap::<(&str, u64), Vec<&ProviderFactRecord>>::new();
     for fact in facts {
@@ -376,6 +377,9 @@ fn verify_locators(
                 let row: Value = serde_json::from_slice(line)
                     .map_err(|_| error(Code::ArtifactContract, "invalid cited row"))?;
                 for fact in cited {
+                    if let Some(rows) = &mut cited_rows {
+                        rows.insert(fact.fact_key.clone(), row.clone());
+                    }
                     if (indexing || input.delta.is_some())
                         && (row["record_id"] != fact.fact_key
                             || fact.fields.get("record_id") != Some(&fact.fact_key)
@@ -468,11 +472,31 @@ pub fn read(
     checkpoint: Option<&Checkpoint>,
     stop_after: Option<usize>,
 ) -> ProviderSdkResult<Outcome> {
-    read_inner(manifest_path, profile_path, checkpoint, stop_after, false)
+    read_inner(
+        manifest_path,
+        profile_path,
+        checkpoint,
+        stop_after,
+        false,
+        None,
+    )
 }
 
 pub(super) fn read_indexed(manifest: &Path, profile: &Path) -> ProviderSdkResult<Outcome> {
-    read_inner(manifest, profile, None, None, true)
+    read_inner(manifest, profile, None, None, true, None)
+}
+
+pub(super) fn read_cited(
+    manifest: &Path,
+    profile: &Path,
+) -> ProviderSdkResult<(Box<VerifiedPackage>, BTreeMap<String, Value>)> {
+    let mut rows = BTreeMap::new();
+    let Outcome::Complete(package) =
+        read_inner(manifest, profile, None, None, false, Some(&mut rows))?
+    else {
+        return Err(error(Code::CheckpointConflict, "incomplete cited input"));
+    };
+    Ok((package, rows))
 }
 
 fn read_inner(
@@ -481,6 +505,7 @@ fn read_inner(
     checkpoint: Option<&Checkpoint>,
     stop_after: Option<usize>,
     indexing: bool,
+    cited_rows: Option<&mut BTreeMap<String, Value>>,
 ) -> ProviderSdkResult<Outcome> {
     let raw = bounded_bytes(manifest_path)?;
     let mut input: Input = serde_json::from_slice(&raw)
@@ -584,7 +609,14 @@ fn read_inner(
             return Ok(Outcome::Interrupted(state));
         }
     }
-    verify_locators(root, &input, &facts, projection.as_ref(), indexing)?;
+    verify_locators(
+        root,
+        &input,
+        &facts,
+        projection.as_ref(),
+        indexing,
+        cited_rows,
+    )?;
     let package = finalize_verified_materialization(
         &input.provider_manifest,
         &input.source_manifest,
