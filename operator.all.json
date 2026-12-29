@@ -6217,7 +6217,7 @@
       },
       "options": [
         {"name":"database","flag":"--database","type":"path","required":true,"description":"Dedicated SQLite provider index"},
-        {"name":"input_manifest","flag":"--input-manifest","type":"path","description":"Verified full input, ordered delta or pinned SEC submissions snapshot"},
+        {"name":"input_manifest","flag":"--input-manifest","type":"path","description":"Verified full input, ordered delta or pinned SEC or GLEIF snapshot"},
         {"name":"profile","flag":"--profile","type":"path","description":"Profile pinned by the input manifest"},
         {"name":"snapshot","flag":"--snapshot","type":"string","description":"Expected snapshot digest for a lookup"},
         {"name":"key","flag":"--key","type":"string","description":"Identifier in the declared namespace"},
@@ -10912,6 +10912,12 @@
       "name": "Frozen evidence",
       "description": "Interpret verified local provider facts against filing observations",
       "seed_columns": []
+    },
+    {
+      "id": "gleif",
+      "name": "GLEIF",
+      "description": "Offline LEI identity, accounting consolidation and reporting exceptions",
+      "seed_columns": ["lei"]
     },
     {
       "id": "mock",

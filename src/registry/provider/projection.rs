@@ -138,10 +138,13 @@ impl Side {
             return Err(invalid());
         };
         let manifest = &package.input;
-        if manifest.profile_version == super::sec_edgar::PROFILE_VERSION {
+        if matches!(
+            manifest.profile_version.as_str(),
+            super::sec_edgar::PROFILE_VERSION | super::gleif::PROFILE_VERSION
+        ) {
             return Err(ProviderSdkError::new(
                 Code::CompatibilityPolicy,
-                "SEC cuts require profile admission before reconciliation",
+                "identity cuts require profile admission before reconciliation",
             ));
         }
         let profile = package.projection.as_ref().ok_or_else(invalid)?;
@@ -714,6 +717,9 @@ pub(crate) fn project(
             Some(manifest),
             &BTreeMap::new(),
         );
+    }
+    if package.input.profile_version == super::gleif::PROFILE_VERSION {
+        return super::gleif::interpret(filings, profile, None, Some(manifest), &BTreeMap::new());
     }
     let mapping = package
         .projection

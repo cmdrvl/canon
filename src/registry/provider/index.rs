@@ -198,6 +198,15 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
             super::sec_edgar::portable_release(manifest, profile)?,
         );
     }
+    if input["version"] == super::gleif::SNAPSHOT_VERSION {
+        return install(
+            database,
+            super::gleif::local_release(manifest, &raw, profile)?,
+        );
+    }
+    if input["profile_version"] == super::gleif::PROFILE_VERSION {
+        return install(database, super::gleif::portable_release(manifest, profile)?);
+    }
     let Outcome::Complete(package) = frozen::read_indexed(manifest, profile)? else {
         return Err(invalid("interrupted provider input"));
     };

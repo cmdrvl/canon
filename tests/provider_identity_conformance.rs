@@ -862,6 +862,661 @@ mod portable {
     }
 
     #[test]
+    fn gleif_hierarchy_and_succession_preserve_independent_identity() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let runner = Runner {
+            binary: env!("CARGO_BIN_EXE_canon").into(),
+            cwd: root.to_owned(),
+            home: root.join("empty home"),
+            bundle: root.to_owned(),
+            proxy: Some(format!("http://{}", proxy.server_addr())),
+        };
+        fs::create_dir(&runner.home).unwrap();
+        let digest = |bytes: &[u8]| format!("blake3:{}", blake3::hash(bytes));
+        let make_lei = |index: u32| {
+            let body = format!("123400{index:012}");
+            let check = 98 - format!("{body}00").parse::<u128>().unwrap() % 97;
+            format!("{body}{check:02}")
+        };
+        let ids: Vec<_> = (1..=11).map(make_lei).collect();
+        let names = [
+            "Child",
+            "Direct",
+            "Ultimate",
+            "Former",
+            "Successor",
+            "Excluded",
+            "Conflict",
+            "Unreported",
+            "Foreign",
+            "Lapsed",
+            "Missing parent",
+        ];
+        let mut entities: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                json!({
+                    "lei":ids[i],"legal_name":name,"entity_status":"ACTIVE",
+                    "registration_status":"ISSUED","jurisdiction":"US","recorded_at":"2026-02-01",
+                    "valid_from":"2019-01-01"
+                })
+            })
+            .collect();
+        entities[0]["other_names"] = json!(["Trading alias", "Shared"]);
+        entities[0]["former_names"] =
+            json!([{"name":"Earlier name","from":"2011-01-01","to":"2018-01-01"}]);
+        entities[1]["other_names"] = json!(["Shared"]);
+        entities[1]["former_names"] = json!(["Shared"]);
+        entities[5]["successor_name_1"] = json!("Unresolved successor");
+        entities[3]["entity_status"] = json!("INACTIVE");
+        entities[3]["registration_status"] = json!("RETIRED");
+        entities[3]["successors"] =
+            json!([{"lei":ids[4],"effective_date":"2025-04-01","recorded_at":"2025-05-01"}]);
+        entities[8]["jurisdiction"] = json!("GB");
+        entities[9]["registration_status"] = json!("LAPSED");
+        let direct = "IS_DIRECTLY_CONSOLIDATED_BY";
+        let ultimate = "IS_ULTIMATELY_CONSOLIDATED_BY";
+        let edge = |child: usize, parent: usize, role: &str, start: &str| {
+            json!({
+                "start_node_id":ids[child],"end_node_id":ids[parent],"relationship_type":role,
+                "relationship_status":"ACTIVE","valid_from":start,"valid_to":"2027-01-01","recorded_at":"2026-01-04"
+            })
+        };
+        let mut level2 = vec![
+            edge(0, 1, direct, "2024-01-01"),
+            edge(0, 2, ultimate, "2022-01-01"),
+            edge(5, 1, direct, "2020-01-01"),
+            edge(6, 1, direct, "2020-01-01"),
+            edge(6, 2, direct, "2020-01-01"),
+            edge(7, 1, ultimate, ""),
+            edge(10, 9, direct, "2020-01-01"),
+        ];
+        let exceptions = vec![
+            json!({"lei":ids[5],"exception_category":"DIRECT_ACCOUNTING_CONSOLIDATION_PARENT",
+            "exception_reason1":"NON_CONSOLIDATING"}),
+            json!({"lei":ids[7],"exception_category":"DIRECT_ACCOUNTING_CONSOLIDATION_PARENT",
+            "exception_reason1":"NO_KNOWN_PERSON"}),
+        ];
+        let policy =
+            json!({"version":"canon.gleif.match_profile.v1","scope":"group","grain":"organisation",
+            "as_of":"2026-03-01","jurisdictions":["US"]})
+            .to_string();
+        fs::write(root.join("profile.yaml"), &policy).unwrap();
+        let local = |rows: &[Value], relations: &[Value], exc: &[Value]| {
+            let mut files = BTreeMap::new();
+            for (path, records) in [
+                ("l1.json", rows),
+                ("l2.json", relations),
+                ("exceptions.json", exc),
+            ] {
+                let raw = serde_json::to_vec(records).unwrap();
+                fs::write(root.join(path), &raw).unwrap();
+                files.insert(path, digest(&raw));
+            }
+            let input = json!({"version":"canon.gleif.snapshot.v1","profile_blake3":digest(policy.as_bytes()),
+                "scope":"group","as_of":"2026-03-01","origin_ids":["gleif"],"level1":["l1.json"],
+                "level2":["l2.json"],"exceptions":["exceptions.json"],"files":files});
+            fs::write(root.join("input.json"), input.to_string()).unwrap();
+        };
+        let filing = |i: usize| {
+            json!({"obs_id":format!("f{i:02}"),"surface":format!("Filing {i}"),
+            "keys":{"lei":ids[i]},"entity_type":"organisation","context":{"scope":"group"},"attrs":{"as_of":"2026-03-01"},
+            "source":{"channel":"filing","id":"filings","ancestry":{"status":"known","origin_source_ids":["filing-source"]}}})
+        };
+        let mut filings: Vec<_> = (0..ids.len()).map(filing).collect();
+        let mut missing = filing(0);
+        missing["obs_id"] = json!("named");
+        missing["surface"] = json!("Shared");
+        missing["keys"] = json!({});
+        filings.push(missing);
+        let write = |path: &str, rows: &[Value]| {
+            fs::write(
+                root.join(path),
+                rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+            )
+            .unwrap()
+        };
+        write("filings.jsonl", &filings);
+        let refresh = |db: &str, code| {
+            let out = runner.command(
+                &[
+                    "registry",
+                    "provider-index",
+                    "--database",
+                    db,
+                    "--input-manifest",
+                    "input.json",
+                    "--profile",
+                    "profile.yaml",
+                ],
+                code,
+            );
+            serde_json::from_slice::<Value>(&out).unwrap()
+        };
+        let search = |db: &str, snapshot: &str, mode: &str| {
+            runner.command(
+                &[
+                    "registry",
+                    "search-evidence",
+                    "--source",
+                    "gleif",
+                    "--cache",
+                    db,
+                    "--provider-config",
+                    &format!("snapshot={snapshot}"),
+                    "--profile",
+                    "profile.yaml",
+                    "--observations",
+                    "filings.jsonl",
+                    "--emit",
+                    mode,
+                ],
+                0,
+            )
+        };
+        let report = |db: &str| {
+            let info = refresh(db, 0);
+            let pin = info["snapshot"].as_str().unwrap();
+            let first = search(db, pin, "json");
+            assert_eq!(first, search(db, pin, "json"));
+            (info, serde_json::from_slice::<Value>(&first).unwrap())
+        };
+        local(&entities, &level2, &exceptions);
+        let (snapshot, first) = report("base.sqlite");
+        let admitted = first["evidence"].as_array().unwrap();
+        assert_eq!(first["selected"], 8);
+        assert_eq!(
+            first["withheld"],
+            json!({"ambiguous_name":1,"inactive_entity":1,"jurisdiction_mismatch":1,"registration_status":1,
+            "reporting_exception":1,"conflicting_parents":2,"unsupported_relationship":1,"ungrounded_endpoint":1})
+        );
+        let roles: BTreeMap<_, _> = admitted
+            .iter()
+            .filter(|e| e["type"] == "related")
+            .map(|e| (e["basis"]["relation"].as_str().unwrap(), e))
+            .collect();
+        assert_eq!(roles.len(), 3);
+        let obs: BTreeMap<_, _> = first["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| (o["surface"].as_str().unwrap(), &o["obs_id"]))
+            .collect();
+        for (role, parent, begin) in [
+            ("parent_of", "Direct", "2024-01-01T00:00:00Z"),
+            ("ultimate_parent_of", "Ultimate", "2022-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(&roles[role]["left"], obs[parent]);
+            assert_eq!(&roles[role]["right"], obs["Child"]);
+            assert_eq!(roles[role]["basis"]["valid_time"]["start_at"], begin);
+            assert_eq!(roles[role]["basis"]["valid_time"]["end_bound"], "exclusive");
+            assert_eq!(
+                roles[role]["basis"]["provider_fact"]["parent_source"]["field_path"],
+                "end_node_id"
+            );
+        }
+        assert_eq!(&roles["successor_of"]["left"], obs["Successor"]);
+        assert_eq!(roles["successor_of"]["right"], "f03");
+        assert_eq!(
+            roles["successor_of"]["basis"]["valid_time"]["start_at"],
+            "2025-04-01T00:00:00Z"
+        );
+        let aliases = first["matches"][11]["alternatives"].as_array().unwrap();
+        assert_eq!(aliases.len(), 3);
+        assert_eq!(
+            aliases
+                .iter()
+                .map(|a| a["lei"].as_str().unwrap())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([ids[0].as_str(), ids[1].as_str()])
+        );
+        assert!(
+            first["matches"][5]
+                .to_string()
+                .contains("NON_CONSOLIDATING")
+        );
+        assert!(first["matches"][0].to_string().contains("Earlier name"));
+        let pin = snapshot["snapshot"].as_str().unwrap();
+        for mode in ["observations", "evidence"] {
+            fs::write(
+                root.join(format!("{mode}.jsonl")),
+                search("base.sqlite", pin, mode),
+            )
+            .unwrap();
+        }
+        fs::write(root.join("rules.yml"),"version: canon.entity.session.rules.v1\nkeys:\n  authoritative: [lei]\ntier_a:\n  evidence_types: [same_key, asserted_alias]\ntier_b:\n  eligible_evidence_types: [attribute_agreement]\n  min_distinct_evidence_types: 2\n  min_distinct_lineages: 2\nstandalone:\n  mint_when_authoritative_key: true\n").unwrap();
+        let run = |registry: &str, work: &str, relations: bool| {
+            runner.command(
+                &[
+                    "session",
+                    "init",
+                    "--goal",
+                    "Accounting consolidation",
+                    "--registry",
+                    registry,
+                    "--registry-id",
+                    "firms",
+                    "--prefix",
+                    "ORG",
+                    "--zero-pad",
+                    "3",
+                    "--work-dir",
+                    work,
+                ],
+                0,
+            );
+            for (verb, file) in [
+                ("ingest", "filings.jsonl"),
+                ("ingest", "observations.jsonl"),
+                ("assert", "evidence.jsonl"),
+            ] {
+                runner.command(&["session", verb, work, file], 0);
+            }
+            let solved: Value = serde_json::from_slice(
+                &runner.command(&["session", "solve", work, "--rules", "rules.yml"], 0),
+            )
+            .unwrap();
+            assert_eq!(
+                solved["summary"]["relations"],
+                if relations { 3 } else { 0 }
+            );
+            let commit: Value = serde_json::from_slice(
+                &runner.command(&["session", "commit", work, "--next-version", "0.1.0"], 0),
+            )
+            .unwrap();
+            assert_eq!(commit["relations_written"], if relations { 3 } else { 0 });
+            runner.command(
+                &[
+                    "session",
+                    "export",
+                    work,
+                    "--format",
+                    "evidence-closure",
+                    "--out",
+                    &format!("{work}-closure"),
+                ],
+                0,
+            );
+            let output = runner.command(
+                &[
+                    "tape.csv",
+                    "--registry",
+                    registry,
+                    "--column",
+                    "name",
+                    "--explicit",
+                    "--plain-json-values",
+                    "--no-witness",
+                ],
+                1,
+            );
+            (
+                serde_json::from_slice::<Value>(&output).unwrap(),
+                commit["minted"].as_array().unwrap().len(),
+            )
+        };
+        fs::write(root.join("tape.csv"),"name\nChild\nDirect\nUltimate\nFiling 3\nSuccessor\nTrading alias\nEarlier name\nShared\nFormer\n").unwrap();
+        write("filings.jsonl", &filings[..11]);
+        let (published, minted) = run("registry", "joint", true);
+        let ids_by_name: BTreeMap<_, _> = published["mappings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["input"].as_str().unwrap(),
+                    row["canonical_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(ids_by_name.len(), 5);
+        assert_eq!(ids_by_name.values().collect::<BTreeSet<_>>().len(), 5);
+        let facts = fs::read_to_string(root.join("registry/relations.jsonl")).unwrap();
+        let facts: Vec<Value> = facts
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(facts.len(), 3);
+        for fact in &facts {
+            let (subject, object) = match fact["relation"]["value"].as_str().unwrap() {
+                "parent_of" => ("Direct", "Child"),
+                "ultimate_parent_of" => ("Ultimate", "Child"),
+                "successor_of" => ("Successor", "Filing 3"),
+                _ => panic!("unexpected role"),
+            };
+            assert_eq!(fact["subject"]["identity_id"], ids_by_name[subject]);
+            assert_eq!(fact["object"]["identity_id"], ids_by_name[object]);
+            assert_eq!(
+                fact["valid_time"],
+                roles[fact["relation"]["value"].as_str().unwrap()]["basis"]["valid_time"]
+            );
+        }
+        write(
+            "evidence.jsonl",
+            &admitted
+                .iter()
+                .filter(|e| e["type"] == "same_key")
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let (control, control_minted) = run("control", "identities", false);
+        assert_eq!(minted, control_minted);
+        let keys = |registry: &str| {
+            fs::write(root.join("keys.csv"), format!("lei\n{}\n", ids.join("\n"))).unwrap();
+            let result: Value = serde_json::from_slice(&runner.command(
+                &[
+                    "keys.csv",
+                    "--registry",
+                    registry,
+                    "--column",
+                    "lei",
+                    "--explicit",
+                    "--plain-json-values",
+                    "--no-witness",
+                ],
+                0,
+            ))
+            .unwrap();
+            result["mappings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["input"].as_str().unwrap().to_owned(),
+                        row["canonical_id"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let accepted = keys("registry");
+        assert_eq!(accepted, keys("control"));
+        assert_eq!(accepted[&ids[3]], ids_by_name["Filing 3"]);
+        assert_eq!(accepted[&ids[4]], ids_by_name["Successor"]);
+        assert_eq!(control["mappings"], published["mappings"]);
+        assert_eq!(control["unresolved"], published["unresolved"]);
+        write("filings.jsonl", &filings);
+        let mut input: Value = serde_json::from_str(include_str!(
+            "fixtures/providers/neutral-identity/portable/input.json"
+        ))
+        .unwrap();
+        let mut portable: Value = serde_json::from_str(&policy).unwrap();
+        portable["package_bindings"] = input["package_bindings"].clone();
+        portable["projection"] =
+            json!({"namespace":"lei","match_field":"lei","surface_field":"legal_name"});
+        let profile = portable.to_string();
+        input["profile_version"] = portable["version"].clone();
+        input["profile_blake3"] = json!(digest(profile.as_bytes()));
+        input["as_of"] = portable["as_of"].clone();
+        input["scope"] = portable["scope"].clone();
+        input["origin_ids"] = json!(["gleif"]);
+        input["provider_manifest"]["provider_id"] = json!("pkg.gleif_offline");
+        input["provider_manifest"]["mapping"]["fact_schema"] = json!("canon.gleif.fact.v1");
+        let mut source = String::new();
+        let mut records = Vec::new();
+        for (role, items, field) in [
+            ("entity", &entities, "lei"),
+            ("relationship", &level2, "start_node_id"),
+            ("exception", &exceptions, "lei"),
+        ] {
+            for item in items {
+                let mut row = item.clone();
+                row["source_role"] = json!(role);
+                row["as_of"] = portable["as_of"].clone();
+                row["identifier_namespace"] = json!("lei");
+                row["veto"] = json!("false");
+                source.push_str(&format!("{row}\n"));
+                let mut fields = json!({"as_of":row["as_of"],"value":row[field],"identifier_namespace":"lei","veto":"false"});
+                fields[field] = row[field].clone();
+                if role == "entity" {
+                    fields["legal_name"] = row["legal_name"].clone();
+                }
+                let ordinal = records.len() + 1;
+                records.push(json!({"fact_key":format!("record-{ordinal}"),"fact_schema":"canon.gleif.fact.v1",
+                    "fields":fields,"locator":{"source_path":"source.jsonl","line_number":ordinal,"record_ordinal":ordinal,"field_path":field}}));
+            }
+        }
+        let source_pin = digest(source.as_bytes());
+        let mut part = String::new();
+        for row in &mut records {
+            row["source_digest"] = json!(source_pin);
+            part.push_str(&format!("{row}\n"));
+        }
+        input["source_manifest"]["files"][0]["bytes"] = json!(source.len());
+        input["source_manifest"]["files"][0]["content_digest"] = json!(source_pin);
+        input["parts"] = json!([{"path":"facts.jsonl","records":records.len(),"bytes":part.len(),"content_digest":digest(part.as_bytes())}]);
+        for (name, bytes) in [
+            ("input.json", input.to_string()),
+            ("source.jsonl", source),
+            ("facts.jsonl", part),
+            ("profile.yaml", profile),
+        ] {
+            fs::write(root.join(name), bytes).unwrap();
+        }
+        let frozen = |provider: &str| {
+            runner.command(
+                &[
+                    "registry",
+                    "search-evidence",
+                    "--source",
+                    provider,
+                    "--profile",
+                    "profile.yaml",
+                    "--input-manifest",
+                    "input.json",
+                    "--observations",
+                    "filings.jsonl",
+                ],
+                0,
+            )
+        };
+        let direct_bytes = frozen("gleif");
+        assert_eq!(direct_bytes, frozen("frozen"));
+        let portable: Value = serde_json::from_slice(&direct_bytes).unwrap();
+        let (_, cached) = report("portable.sqlite");
+        assert_eq!(portable["matches"], cached["matches"]);
+        assert_eq!(portable["withheld"], first["withheld"]);
+        assert_eq!(portable["selected"], first["selected"]);
+        fs::write(root.join("profile.yaml"), &policy).unwrap();
+        fs::create_dir(root.join("golden")).unwrap();
+        let mut files = BTreeMap::new();
+        let mut csv = csv::Writer::from_writer(Vec::new());
+        csv.write_record([
+            "LEI",
+            "Entity.LegalName",
+            "Entity.EntityStatus",
+            "Registration.RegistrationStatus",
+            "Entity.LegalJurisdiction",
+            "Registration.LastUpdateDate",
+        ])
+        .unwrap();
+        for (key, name) in ids.iter().zip(names).take(3) {
+            csv.write_record([key.as_str(), name, "ACTIVE", "ISSUED", "US", "2026-01-01"])
+                .unwrap();
+        }
+        let lei2 = csv.into_inner().unwrap();
+        let rr = format!(
+            "Relationship.StartNode.NodeID,Relationship.EndNode.NodeID,Relationship.RelationshipType,Relationship.RelationshipStatus,Relationship.RelationshipPeriods.RelationshipPeriod.1.periodType,Relationship.RelationshipPeriods.RelationshipPeriod.1.startDate,Relationship.RelationshipPeriods.RelationshipPeriod.2.periodType,Relationship.RelationshipPeriods.RelationshipPeriod.2.startDate,Relationship.RelationshipPeriods.RelationshipPeriod.2.endDate,Registration.LastUpdateDate\n{},{},{direct},ACTIVE,ACCOUNTING_PERIOD,2020-01-01,RELATIONSHIP_PERIOD,2024-01-01,2027-01-01,2026-01-01\n",
+            ids[0], ids[1]
+        );
+        let re = format!(
+            "LEI,ExceptionCategory,ExceptionReason.1\n{},ULTIMATE_ACCOUNTING_CONSOLIDATION_PARENT,NO_KNOWN_PERSON\n",
+            ids[0]
+        );
+        for (name, raw) in [
+            ("golden/lei2.csv", lei2.as_slice()),
+            ("golden/rr.csv", rr.as_bytes()),
+            ("golden/re.csv", re.as_bytes()),
+        ] {
+            fs::write(root.join(name), raw).unwrap();
+            files.insert(name, digest(raw));
+        }
+        let golden = json!({"version":"canon.gleif.snapshot.v1","profile_blake3":digest(policy.as_bytes()),
+            "scope":"group","as_of":"2026-03-01","origin_ids":["gleif"],"golden_copy_dir":"golden","files":files});
+        fs::write(root.join("input.json"), golden.to_string()).unwrap();
+        let (_, csv) = report("golden.sqlite");
+        assert_eq!(csv["selected"], 3);
+        assert_eq!(csv["evidence"].as_array().unwrap().len(), 4);
+        assert!(csv["matches"][0].to_string().contains("NO_KNOWN_PERSON"));
+        let relation = csv["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["type"] == "related")
+            .unwrap();
+        assert_eq!(relation["basis"]["relation"], "parent_of");
+        assert_eq!(
+            relation["basis"]["provider_fact"]["parent_source"]["field_path"],
+            "Relationship.EndNode.NodeID"
+        );
+        assert_eq!(relation["source"]["raw_locator"]["line_number"], 2);
+        assert_eq!(
+            relation["basis"]["valid_time"]["start_at"],
+            "2024-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            relation["basis"]["provider_fact"]["start_source"]["field_path"],
+            "Relationship.RelationshipPeriods.RelationshipPeriod.2.startDate"
+        );
+        fs::write(root.join("golden/re.csv"), b"corrupt").unwrap();
+        refresh("golden.sqlite", 2);
+        let mut malformed = golden.clone();
+        malformed["files"]["golden/re.csv"] = json!(digest(b"corrupt"));
+        fs::write(root.join("input.json"), malformed.to_string()).unwrap();
+        refresh("malformed.sqlite", 2);
+        fs::write(root.join("profile.yaml"), policy.replace("US", "GB")).unwrap();
+        let error = runner.command(
+            &[
+                "registry",
+                "search-evidence",
+                "--source",
+                "gleif",
+                "--profile",
+                "profile.yaml",
+                "--observations",
+                "filings.jsonl",
+                "--cache",
+                "base.sqlite",
+                "--provider-config",
+                &format!("snapshot={pin}"),
+            ],
+            2,
+        );
+        let error: Value = serde_json::from_slice(&error).unwrap();
+        assert_eq!(error["refusal"]["detail"]["reason"], "artifact_contract");
+        assert!(!error.to_string().contains(&ids[0]));
+        fs::write(root.join("profile.yaml"), &policy).unwrap();
+        level2[0]["recorded_at"] = json!("2026-02-01");
+        local(&entities, &level2, &exceptions);
+        let (_, updated) = report("recorded.sqlite");
+        let parent = updated["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["basis"]["relation"] == "parent_of")
+            .unwrap();
+        assert_eq!(
+            parent["basis"]["valid_time"],
+            roles["parent_of"]["basis"]["valid_time"]
+        );
+        assert_ne!(
+            parent["basis"]["provider_fact"]["recorded_at"],
+            roles["parent_of"]["basis"]["provider_fact"]["recorded_at"]
+        );
+        let mut invalid_actors = entities.clone();
+        invalid_actors[3]["jurisdiction"] = json!("GB");
+        invalid_actors[5]
+            .as_object_mut()
+            .unwrap()
+            .remove("valid_from");
+        invalid_actors[5]["valid_to"] = json!("2023-01-01");
+        invalid_actors[7]["successor_lei_1"] = json!(ids[9]);
+        invalid_actors[7]["event_1_effective_date"] = json!("2020-01-01");
+        invalid_actors[7]["event_1_type"] = json!("CHANGE_LEGAL_NAME");
+        let mut invalid_edges = level2.clone();
+        invalid_edges[0]["registration_status"] = json!("LAPSED");
+        invalid_edges[1]["start_node_id_type"] = json!("OTHER");
+        local(&invalid_actors, &invalid_edges, &exceptions);
+        let (_, invalid) = report("unsupported.sqlite");
+        assert_eq!(invalid["matches"][5]["reason"], "vetoed");
+        assert!(invalid["matches"][7].to_string().contains("missing_period"));
+        assert!(
+            invalid["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["type"] != "related")
+        );
+        invalid_actors[0]["operation"] = json!("delete");
+        local(&invalid_actors, &level2, &exceptions);
+        refresh("deleted.sqlite", 2);
+        invalid_actors[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("operation");
+        invalid_actors[0]["veto"] = json!(true);
+        local(&invalid_actors, &level2, &exceptions);
+        refresh("boolean-veto.sqlite", 2);
+        let mut bounded = entities.clone();
+        bounded[3]["successors"] = json!([{"lei":ids[4],"valid_from":"2025-04-01","valid_to":"2027-04-01","recorded_at":"2025-05-01"}]);
+        local(&bounded, &level2, &exceptions);
+        let (_, dated) = report("dated.sqlite");
+        let successor = dated["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["basis"]["relation"] == "successor_of")
+            .unwrap();
+        assert_eq!(
+            successor["basis"]["provider_fact"]["start_source"]["field_path"],
+            "/successors/0/valid_from"
+        );
+        assert_eq!(
+            successor["basis"]["provider_fact"]["end_source"]["field_path"],
+            "/successors/0/valid_to"
+        );
+        bounded[3]["entity_status"] = json!("UNKNOWN");
+        local(&bounded, &level2, &exceptions);
+        let (_, unrecognized) = report("unknown.sqlite");
+        assert!(
+            unrecognized["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["basis"]["relation"] != "successor_of")
+        );
+        level2.push(edge(1, 0, direct, "2020-01-01"));
+        local(&entities, &level2, &exceptions);
+        let (_, cycle) = report("cycle.sqlite");
+        assert_eq!(cycle["withheld"]["cycle"], 2);
+        assert!(
+            cycle["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["basis"]["relation"] != "parent_of")
+        );
+        let mut broken = entities.clone();
+        broken[0]["lei"] = json!("bad");
+        local(&broken, &level2, &exceptions);
+        refresh("invalid.sqlite", 2);
+        println!(
+            "gleif entities={} filings={} selected={} withheld={} published={} relations={} failures=0",
+            entities.len(),
+            filings.len(),
+            first["selected"],
+            first["withheld"],
+            minted,
+            facts.len()
+        );
+        assert!(proxy.try_recv().unwrap().is_none());
+    }
+
+    #[test]
     fn external_binary_frozen_intake() {
         let selection = (
             env::var_os("CANON_CONFORMANCE_BIN"),

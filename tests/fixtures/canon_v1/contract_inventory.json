@@ -717,7 +717,7 @@
       "family": "registry",
       "clap_path": "registry search-evidence",
       "operator_name": "registry search-evidence",
-      "primary_contracts": ["canon.openfigi.search_evidence.v1", "canon.openfigi.match_profile.v1", "canon.provider.search_evidence.v1", "canon.sec_edgar.match_profile.v1"],
+      "primary_contracts": ["canon.openfigi.search_evidence.v1", "canon.openfigi.match_profile.v1", "canon.provider.search_evidence.v1", "canon.sec_edgar.match_profile.v1", "canon.gleif.match_profile.v1"],
       "action": "preserve"
     },
     {
@@ -741,7 +741,7 @@
       "family": "registry",
       "clap_path": "registry provider-index",
       "operator_name": "registry provider-index",
-      "primary_contracts": ["canon.provider.input.v1", "canon.sec_edgar.snapshot.v1"],
+      "primary_contracts": ["canon.provider.input.v1", "canon.sec_edgar.snapshot.v1", "canon.gleif.snapshot.v1"],
       "action": "preserve"
     },
     {
@@ -1275,6 +1275,24 @@
       "action": "preserve",
       "access_boundary": "internal_source_only",
       "source_path": "src/registry/provider/projection.rs"
+    },
+    {
+      "id": "canon.gleif.snapshot.v1",
+      "family": "provider",
+      "action": "preserve",
+      "source_path": "src/registry/provider/gleif.rs"
+    },
+    {
+      "id": "canon.gleif.match_profile.v1",
+      "family": "provider",
+      "action": "preserve",
+      "source_path": "src/registry/provider/gleif.rs"
+    },
+    {
+      "id": "canon.gleif.fact.v1",
+      "family": "provider",
+      "action": "preserve",
+      "source_path": "src/registry/provider/gleif.rs"
     },
     {
       "id": "canon.sec_edgar.snapshot.v1",

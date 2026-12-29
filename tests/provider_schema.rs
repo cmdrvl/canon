@@ -37,6 +37,7 @@ fn registry_providers_lists_implemented_providers() {
     assert!(ids.contains(&"openfigi"));
     assert!(ids.contains(&"openfigi-search"));
     assert!(ids.contains(&"sec-edgar"));
+    assert!(ids.contains(&"gleif"));
 }
 
 #[test]
@@ -1628,7 +1629,14 @@ fn provider_dispatch_refuses_before_reading_inputs_or_exposing_credentials() {
         if source == "unknown" {
             assert_eq!(
                 refusal["detail"]["available_providers"],
-                json!(["frozen", "mock", "openfigi", "openfigi-search", "sec-edgar"])
+                json!([
+                    "frozen",
+                    "gleif",
+                    "mock",
+                    "openfigi",
+                    "openfigi-search",
+                    "sec-edgar"
+                ])
             );
             assert_eq!(
                 refusal["next_command"],

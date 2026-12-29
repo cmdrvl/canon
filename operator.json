@@ -2303,7 +2303,7 @@
           "type": "path"
         },
         {
-          "description": "Verified full input, ordered delta or pinned SEC submissions snapshot",
+          "description": "Verified full input, ordered delta or pinned SEC or GLEIF snapshot",
           "flag": "--input-manifest",
           "name": "input_manifest",
           "type": "path"
@@ -4436,6 +4436,14 @@
       "id": "frozen",
       "name": "Frozen evidence",
       "seed_columns": []
+    },
+    {
+      "description": "Offline LEI identity, accounting consolidation and reporting exceptions",
+      "id": "gleif",
+      "name": "GLEIF",
+      "seed_columns": [
+        "lei"
+      ]
     },
     {
       "description": "Deterministic local materializer for tests and examples; ignores provider-config and contacts no network",

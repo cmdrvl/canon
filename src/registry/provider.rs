@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod frozen;
+pub mod gleif;
 pub mod index;
 pub mod projection;
 pub(crate) mod search;
@@ -250,13 +251,22 @@ impl Provider {
 
 // The order is part of the discovery contract. Each registration binds its
 // schema and entry points to the same source, independently of credentials.
-fn providers() -> [Provider; 5] {
+fn providers() -> [Provider; 6] {
     [
         Provider {
             id: "frozen",
             grain: "profile",
             offline: "interpret",
             adapter: Adapter::Frozen,
+        },
+        Provider {
+            id: "gleif",
+            grain: "organisation",
+            offline: "index and interpret",
+            adapter: Adapter::Offline {
+                schema: gleif::schema,
+                interpret: gleif::interpret,
+            },
         },
         Provider {
             id: "mock",
