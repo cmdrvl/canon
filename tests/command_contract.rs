@@ -1567,10 +1567,14 @@ impl RuntimeHarness {
                 )
                 .assert_eq("providers.0.id", json!("frozen"))
                 .assert_eq("providers.0.seed_columns", json!([]))
-                .assert_eq("providers.1.id", json!("mock"))
-                .assert_eq("providers.2.id", json!("openfigi"))
-                .assert_eq("providers.3.id", json!("openfigi-search"))
-                .assert_array_non_empty("providers.1.seed_columns")
+                .assert_eq("providers.1.id", json!("gleif"))
+                .assert_eq("providers.1.seed_columns", json!(["lei"]))
+                .assert_eq("providers.2.id", json!("mock"))
+                .assert_eq("providers.3.id", json!("openfigi"))
+                .assert_eq("providers.4.id", json!("openfigi-search"))
+                .assert_eq("providers.5.id", json!("sec-edgar"))
+                .assert_eq("providers.5.seed_columns", json!(["cik"]))
+                .assert_array_non_empty("providers.2.seed_columns")
                 .with_stderr(StderrExpectation::Empty),
             },
             RuntimeCase {
