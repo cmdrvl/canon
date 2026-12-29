@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+mod capture;
 pub mod frozen;
 pub mod gleif;
 pub mod index;

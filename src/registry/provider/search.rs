@@ -2,21 +2,19 @@
 
 use super::{
     OpenFigiProvider, ProviderExample, ProviderOption, ProviderSchema, RateLimit, RegistryProvider,
+    capture::{Capture, Limits, Page as PageReceipt, ensure_no_credential},
     openfigi_agent_builder, openfigi_auth_header_value, openfigi_mapping_filters,
-    send_openfigi_request,
 };
 use crate::distribution::cache::{ContentCache, sha256_digest};
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::Path,
-    thread,
-    time::Duration,
 };
 
 const SEARCH_URL: &str = "https://api.openfigi.com/v3/search";
@@ -77,6 +75,42 @@ pub(super) fn schema() -> ProviderSchema {
         title: "Collect U.S. dollar corporate instruments for a named issuer".into(),
         provider_config: vec!["marketSecDes=Corp".into(), "currency=USD".into()],
     }];
+    for (key, kind, description) in [
+        (
+            "revision",
+            "string",
+            "Explicit refresh revision. Replay uses the same revision.",
+        ),
+        ("scope", "string", "Scope bound to this capture."),
+        ("as_of", "string", "Capture cut date in YYYY-MM-DD format."),
+        (
+            "max_bytes",
+            "integer",
+            "Total response bytes including failed transfers.",
+        ),
+        (
+            "max_calls",
+            "integer",
+            "Total calls including retries across resumptions.",
+        ),
+        (
+            "deadline_ms",
+            "integer",
+            "Capture deadline including cooldown and retries.",
+        ),
+    ] {
+        schema.options.push(ProviderOption {
+            key: key.into(),
+            value_type: kind.into(),
+            required: false,
+            secret: false,
+            description: description.into(),
+            enum_values: vec![],
+            env_fallback: None,
+            default: None,
+            example: None,
+        });
+    }
     schema
 }
 
@@ -86,6 +120,18 @@ pub(crate) struct SearchOptions {
     max_pages: usize,
     credential: Option<String>,
     rate_limit: RateLimit,
+    binding: Option<Binding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    adapter: String,
+    method: String,
+    scope: Option<String>,
+    as_of: Option<String>,
+    revision: Option<String>,
+    limits: Limits,
 }
 
 impl SearchOptions {
@@ -143,12 +189,56 @@ impl SearchOptions {
                 .filter(|delay| *delay > 0)
                 .unwrap_or(default_delay),
         };
+        let binding = if [
+            "revision",
+            "scope",
+            "as_of",
+            "max_bytes",
+            "max_calls",
+            "deadline_ms",
+        ]
+        .iter()
+        .any(|k| config.contains_key(*k))
+        {
+            let number = |key: &str, default: u64, upper: u64| -> Result<u64, Box<dyn Error>> {
+                let value = config.get(key).map_or(Ok(default), |v| v.parse())?;
+                if !(1..=upper).contains(&value) {
+                    return Err("invalid capture limit".into());
+                }
+                Ok(value)
+            };
+            if let Some(date) = config.get("as_of") {
+                chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                    .map_err(|_| "invalid capture date")?;
+            }
+            Some(Binding {
+                adapter: "openfigi-search.v1".into(),
+                method: "POST".into(),
+                scope: config.get("scope").cloned(),
+                as_of: config.get("as_of").cloned(),
+                revision: config.get("revision").cloned(),
+                limits: Limits {
+                    max_pages,
+                    max_bytes: number(
+                        "max_bytes",
+                        max_pages as u64 * MAX_RESPONSE_BYTES,
+                        max_pages as u64 * MAX_RESPONSE_BYTES,
+                    )?,
+                    max_calls: number("max_calls", max_pages as u64 * 3, max_pages as u64 * 3)?
+                        as u32,
+                    deadline_ms: number("deadline_ms", 3_600_000, 3_600_000)?,
+                },
+            })
+        } else {
+            None
+        };
         Ok(Self {
             endpoint: endpoint.into(),
             filters,
             max_pages,
             credential,
             rate_limit,
+            binding,
         })
     }
 }
@@ -160,6 +250,8 @@ struct SearchRequest {
     query: String,
     filters: BTreeMap<String, Value>,
     max_pages: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<Binding>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -168,20 +260,14 @@ struct Receipt {
     version: ReceiptVersion,
     request: SearchRequest,
     pages: Vec<PageReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totals: Option<(u32, u64)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 enum ReceiptVersion {
     #[serde(rename = "canon.openfigi.search_receipt.v1")]
     V1,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PageReceipt {
-    start: Option<String>,
-    queried_utc: String,
-    response_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -208,12 +294,10 @@ fn read_page(raw: &[u8]) -> Result<(Vec<Value>, Option<String>), Box<dyn Error>>
     }) {
         return Err("OpenFIGI search response contains a candidate without a FIGI".into());
     }
-    if page
-        .next
-        .as_ref()
-        .is_some_and(|cursor| cursor.trim().is_empty())
-    {
-        return Err("OpenFIGI search returned a blank cursor".into());
+    if page.next.as_ref().is_some_and(|cursor| {
+        cursor.trim().is_empty() || cursor.contains("://") || cursor.starts_with("//")
+    }) {
+        return Err("OpenFIGI search returned an invalid cursor".into());
     }
     Ok((data, page.next))
 }
@@ -229,15 +313,14 @@ pub(crate) fn search(
     } else {
         ContentCache::new(cache_root)
     };
-    let agent = openfigi_agent_builder().redirects(0).build();
     let mut candidate_sets = Vec::new();
-    let mut sent_request = false;
     for query in queries {
         let request = SearchRequest {
             endpoint: options.endpoint.clone(),
             query: query.clone(),
             filters: options.filters.clone(),
             max_pages: options.max_pages,
+            binding: options.binding.clone(),
         };
         let request_bytes = serde_json::to_vec(&request)?;
         let request_digest = sha256_digest(&request_bytes);
@@ -248,8 +331,31 @@ pub(crate) fn search(
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound && !replay => {
                 ensure_no_credential(&request_bytes, options.credential.as_deref())?;
-                let receipt = acquire(request.clone(), options, &agent, &cache, &mut sent_request)?;
-                publish_receipt(&receipt_path, &receipt)?
+                let limits = request
+                    .binding
+                    .as_ref()
+                    .map(|b| b.limits.clone())
+                    .unwrap_or(Limits {
+                        max_pages: request.max_pages,
+                        max_bytes: request.max_pages as u64 * MAX_RESPONSE_BYTES,
+                        max_calls: request.max_pages as u32 * 3,
+                        deadline_ms: 3_600_000,
+                    });
+                let mut capture = Capture::begin(
+                    &cache,
+                    &request_digest,
+                    &source_origin(&request.endpoint),
+                    limits,
+                    options.rate_limit.delay_ms,
+                )?;
+                match fs::read(&receipt_path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        let receipt = acquire(request.clone(), options, &cache, &mut capture)?;
+                        publish_receipt(&receipt_path, &receipt)?
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(format!("No OpenFIGI search receipt for {request_digest}; capture this query before replay").into());
@@ -265,54 +371,100 @@ pub(crate) fn search(
     Ok(json!({"version":"canon.openfigi.search_candidates.v1","candidate_sets":candidate_sets}))
 }
 
+fn source_origin(endpoint: &str) -> String {
+    let (scheme, rest) = endpoint.split_once("://").expect("validated endpoint");
+    let authority = rest
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let default = if scheme == "https" { 443 } else { 80 };
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && let Ok(port) = port.parse::<u16>()
+    {
+        if port == default {
+            return format!("{scheme}://{host}");
+        }
+        return format!("{scheme}://{host}:{port}");
+    }
+    format!("{scheme}://{authority}")
+}
+
+fn verified_page(cache: &ContentCache, page: &PageReceipt) -> Result<Vec<u8>, Box<dyn Error>> {
+    if chrono::DateTime::parse_from_rfc3339(&page.queried_utc).is_err() {
+        return Err("OpenFIGI cache receipt has an invalid capture time".into());
+    }
+    if !page.response_sha256.starts_with("sha256:") {
+        return Err("OpenFIGI cache receipt requires a SHA-256 response digest".into());
+    }
+    let raw = cache
+        .get_blob(&page.response_sha256)?
+        .ok_or("OpenFIGI cache receipt references a missing response")?;
+    if page
+        .response_bytes
+        .is_some_and(|len| len != raw.len() as u64)
+        || raw.len() as u64 > MAX_RESPONSE_BYTES
+    {
+        return Err("invalid OpenFIGI response size".into());
+    }
+    Ok(raw)
+}
+
 fn acquire(
     request: SearchRequest,
     options: &SearchOptions,
-    agent: &ureq::Agent,
     cache: &ContentCache,
-    sent_request: &mut bool,
+    capture: &mut Capture<'_>,
 ) -> Result<Receipt, Box<dyn Error>> {
-    let mut pages = Vec::new();
     let mut next = None;
     let mut seen = BTreeSet::new();
-    for _ in 0..request.max_pages {
+    let mut resumed_bytes = 0_u64;
+    for (i, page) in capture.pages().iter().enumerate() {
+        if page.start != next || (i > 0 && next.is_none()) {
+            return Err("broken OpenFIGI checkpoint chain".into());
+        }
+        let raw = verified_page(cache, page)?;
+        resumed_bytes += raw.len() as u64;
+        if page.response_bytes.is_none() || resumed_bytes > capture.totals().1 {
+            return Err("invalid OpenFIGI checkpoint page".into());
+        }
+        ensure_no_credential(&raw, options.credential.as_deref())?;
+        next = read_page(&raw)?.1;
+        if next
+            .as_ref()
+            .is_some_and(|cursor| !seen.insert(cursor.clone()))
+        {
+            return Err("OpenFIGI search repeated a pagination cursor".into());
+        }
+    }
+    while capture.pages().len() < request.max_pages
+        && (capture.pages().is_empty() || next.is_some())
+    {
         let start = next.take();
         let mut body = serde_json::to_value(&request.filters)?;
         body["query"] = json!(request.query);
         if let Some(cursor) = &start {
             body["start"] = json!(cursor);
         }
-        if *sent_request {
-            thread::sleep(Duration::from_millis(options.rate_limit.delay_ms));
-        }
-        *sent_request = true;
-        let (response, _) = send_openfigi_request(
-            agent,
-            &request.endpoint,
+        let raw = capture.read(
+            |timeout| {
+                let agent = openfigi_agent_builder()
+                    .redirects(0)
+                    .timeout_connect(timeout.min(std::time::Duration::from_secs(10)))
+                    .build();
+                let mut post = agent
+                    .post(&request.endpoint)
+                    .timeout(timeout)
+                    .set("Content-Type", "application/json")
+                    .set("Accept", "application/json");
+                if let Some(secret) = &options.credential {
+                    post = post.set("X-OPENFIGI-APIKEY", secret);
+                }
+                post.send_json(body.clone()).map_err(Box::new)
+            },
+            MAX_RESPONSE_BYTES,
             options.credential.as_deref(),
-            &body,
-            Some(options.rate_limit),
-        )
-        .map_err(|error| match *error {
-            ureq::Error::Status(status, _) => format!("OpenFIGI search HTTP status {status}"),
-            ureq::Error::Transport(_) => "OpenFIGI search transport failed".into(),
-        })?;
-        if response.status() != 200 {
-            return Err(format!(
-                "Unexpected OpenFIGI search HTTP status {}",
-                response.status()
-            )
-            .into());
-        }
-        let queried_utc = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let mut raw = Vec::new();
-        response
-            .into_reader()
-            .take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut raw)?;
-        if raw.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err("OpenFIGI search page exceeded the response size limit".into());
-        }
+        )?;
         ensure_no_credential(&raw, options.credential.as_deref())?;
         let (_, cursor) = read_page(&raw)?;
         if cursor
@@ -321,38 +473,24 @@ fn acquire(
         {
             return Err("OpenFIGI search repeated a pagination cursor".into());
         }
-        let response_sha256 = sha256_digest(&raw);
-        cache.put_blob(&response_sha256, &raw)?;
-        pages.push(PageReceipt {
-            start,
-            queried_utc,
-            response_sha256,
-        });
+        capture.accept(start, &raw)?;
         next = cursor;
         if next.is_none() {
             break;
         }
     }
+    let mut pages = capture.pages().to_vec();
+    if request.binding.is_none() {
+        for page in &mut pages {
+            page.response_bytes = None;
+        }
+    }
     Ok(Receipt {
         version: ReceiptVersion::V1,
+        totals: request.binding.as_ref().map(|_| capture.totals()),
         request,
         pages,
     })
-}
-
-fn ensure_no_credential(bytes: &[u8], credential: Option<&str>) -> Result<(), Box<dyn Error>> {
-    if let Some(credential) = credential {
-        let json = serde_json::to_string(credential)?;
-        let escaped = &json.as_bytes()[1..json.len() - 1];
-        if [credential.as_bytes(), escaped].iter().any(|needle| {
-            !needle.is_empty() && bytes.windows(needle.len()).any(|window| window == *needle)
-        }) {
-            return Err(
-                "OpenFIGI search refused to cache content containing the API credential".into(),
-            );
-        }
-    }
-    Ok(())
 }
 
 fn replay_receipt(
@@ -366,19 +504,21 @@ fn replay_receipt(
     let mut next = None;
     let mut seen = BTreeSet::new();
     let mut candidates = Vec::new();
+    let mut total_bytes = 0;
     for (index, page) in receipt.pages.iter().enumerate() {
+        if page.validator != receipt.pages[0].validator {
+            return Err("OpenFIGI cache receipt changed its validator".into());
+        }
         if page.start != next || (index > 0 && next.is_none()) {
             return Err("OpenFIGI cache receipt has a broken pagination chain".into());
         }
-        if chrono::DateTime::parse_from_rfc3339(&page.queried_utc).is_err() {
-            return Err("OpenFIGI cache receipt has an invalid capture time".into());
+        let raw = verified_page(cache, page)?;
+        total_bytes += raw.len() as u64;
+        if receipt.request.binding.as_ref().is_some_and(|b| {
+            total_bytes > b.limits.max_bytes || receipt.pages.len() > b.limits.max_calls as usize
+        }) {
+            return Err("OpenFIGI cached response exceeds bound limits".into());
         }
-        if !page.response_sha256.starts_with("sha256:") {
-            return Err("OpenFIGI cache receipt requires a SHA-256 response digest".into());
-        }
-        let raw = cache
-            .get_blob(&page.response_sha256)?
-            .ok_or("OpenFIGI cache receipt references a missing response")?;
         let (data, cursor) = read_page(&raw)?;
         if cursor
             .as_ref()
@@ -392,6 +532,22 @@ fn replay_receipt(
         next = cursor;
     }
     let truncated = next.is_some();
+    if let Some(binding) = &receipt.request.binding {
+        let (calls, bytes) = receipt
+            .totals
+            .ok_or("missing OpenFIGI capture accounting")?;
+        if calls < receipt.pages.len() as u32
+            || calls > binding.limits.max_calls
+            || bytes < total_bytes
+            || bytes > binding.limits.max_bytes
+            || receipt
+                .pages
+                .iter()
+                .any(|page| page.response_bytes.is_none())
+        {
+            return Err("OpenFIGI capture accounting mismatch".into());
+        }
+    }
     if truncated && receipt.pages.len() != receipt.request.max_pages {
         return Err("OpenFIGI cache receipt ended before the page limit".into());
     }

@@ -233,6 +233,287 @@ fn openfigi_search_captures_pages_replays_and_marks_truncation() {
 }
 
 #[test]
+fn concurrent_openfigi_capture_resumes_one_chain_and_keeps_revision_pins() {
+    let temp = tempfile::tempdir().unwrap();
+    let seed = temp.path().join("seed.csv");
+    fs::write(&seed, "name\nCohort\n").unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("base_url=http://{}/v3/search", server.server_addr());
+    let first = r#"{"data":[{"figi":"ABC"}],"next":"second"}"#;
+    let second = r#"{"data":[{"figi":"DEF"}]}"#;
+    let cap = first.len() + second.len();
+    let command = |revision: &str, scope: &str, limit: usize, offline: bool| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_canon"));
+        cmd.env_clear()
+            .env("HOME", temp.path())
+            .args(["registry", "search", "--seed"])
+            .arg(&seed)
+            .args(["--seed-column", "name", "--cache"])
+            .arg(temp.path().join("cache"))
+            .args([
+                "--rate-limit-ms",
+                "1",
+                "--provider-config",
+                &endpoint,
+                "--provider-config",
+                "max_pages=2",
+                "--provider-config",
+                &format!("max_bytes={limit}"),
+                "--provider-config",
+                "max_calls=3",
+                "--provider-config",
+                "deadline_ms=15000",
+                "--provider-config",
+                &format!("revision={revision}"),
+                "--provider-config",
+                &format!("scope={scope}"),
+                "--provider-config",
+                "as_of=2026-01-01",
+            ]);
+        if offline {
+            cmd.arg("--replay");
+        } else {
+            cmd.env("OPENFIGI_API_KEY", "secret-in-process-only");
+        }
+        cmd
+    };
+    let serve = |body: &str, start: Option<&str>, etag: &str| {
+        let mut request = server
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+        let mut data = String::new();
+        request.as_reader().read_to_string(&mut data).unwrap();
+        let raw: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(raw["start"].as_str(), start);
+        let response = tiny_http::Response::new(
+            tiny_http::StatusCode(200),
+            vec![tiny_http::Header::from_bytes("ETag", etag).unwrap()],
+            std::io::Cursor::new(body.as_bytes().to_vec()),
+            None,
+            None,
+        );
+        request.respond(response).unwrap();
+    };
+    let launch = |revision: &str, limit: usize| {
+        command(revision, "alpha", limit, false)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let interrupted = launch("r1", cap);
+    serve(first, None, "stable");
+    let pending = server
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    let mut interrupted = interrupted;
+    interrupted.kill().unwrap();
+    interrupted.wait().unwrap();
+    drop(pending);
+    let left = launch("r1", cap);
+    let right = launch("r1", cap);
+    serve(second, Some("second"), "stable");
+    let a = left.wait_with_output().unwrap();
+    let b = right.wait_with_output().unwrap();
+    assert!(a.status.success() && b.status.success(), "{a:?} {b:?}");
+    assert_eq!(a.stdout, b.stdout);
+    let output: Value = serde_json::from_slice(&a.stdout).unwrap();
+    assert_eq!(
+        output["candidate_sets"][0]["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(output["candidate_sets"][0]["status"], "complete");
+    let cached = command("r1", "alpha", cap, true).output().unwrap();
+    assert_eq!(cached.stdout, a.stdout);
+    assert!(
+        !command("r1", "beta", cap, true)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !command("r2", "alpha", cap, true)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let changed = launch("r2", cap);
+    serve(first, None, "original");
+    serve(second, Some("second"), "different");
+    assert!(!changed.wait_with_output().unwrap().status.success());
+    let overflow = launch("r3", cap - 1);
+    serve(first, None, "stable");
+    serve(second, Some("second"), "stable");
+    assert!(!overflow.wait_with_output().unwrap().status.success());
+    let repeated = launch("r4", cap * 2);
+    serve(first, None, "same");
+    serve(first, Some("second"), "same");
+    assert!(!repeated.wait_with_output().unwrap().status.success());
+    assert_eq!(
+        command("r1", "alpha", cap, true).output().unwrap().stdout,
+        a.stdout
+    );
+    assert!(server.try_recv().unwrap().is_none());
+    for entry in fs::read_dir(temp.path().join("cache/provider-capture")).unwrap() {
+        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("secret-in-process-only"));
+    }
+    let foreign = launch("r5", cap * 4);
+    serve(
+        r#"{"data":[{"figi":"XYZ"}],"next":"https://other.invalid/page"}"#,
+        None,
+        "stable",
+    );
+    assert!(!foreign.wait_with_output().unwrap().status.success());
+    assert!(server.try_recv().unwrap().is_none());
+    let receipt_path = fs::read_dir(temp.path().join("cache/openfigi-search"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let receipt: Value = serde_json::from_slice(&fs::read(receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["totals"], json!([3, cap]));
+    assert_eq!(receipt["pages"][0]["response_bytes"], first.len());
+    assert_eq!(receipt["pages"][1]["response_bytes"], second.len());
+    println!("capture calls=10 resumed_pages=1 bytes={cap} successful_receipts=1");
+}
+
+#[test]
+#[ignore = "requires the pinned Twinning REST binary"]
+fn twinning_openfigi_capture_replays_without_reissuing_a_complete_chain() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("seed.csv"), "name\nTwin Issuer\nTwin Issuer\n").unwrap();
+    let stub = |id: &str, body: Value, reply: Value| {
+        json!({
+            "id":id,"method":"POST","path":"/v3/search","status":200,
+            "when":{"body-json-equals":body},"body":reply
+        })
+    };
+    let first = stub(
+        "page-one",
+        json!({"query":"Twin Issuer"}),
+        json!({"data":[{"figi":"ABC"}],"next":"second"}),
+    );
+    let second = stub(
+        "page-two",
+        json!({"query":"Twin Issuer","start":"second"}),
+        json!({"data":[{"figi":"DEF"}]}),
+    );
+    let spec = json!({"openapi":"3.0.3","info":{"title":"OpenFIGI","version":"1"},
+        "paths":{"/v3/search":{"post":{"responses":{"200":{"description":"page"}}}}},
+        "x-twinning":{"response-stubs":[first,second]}});
+    fs::write(root.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+    let binary = std::env::var_os("TWINNING_BIN").expect("provide the pinned Twinning executable");
+    let child = format!(
+        r#""{}" registry search --seed seed.csv --seed-column name --cache cache --rate-limit-ms 1 --provider-config base_url="$TWIN_BASE_URL/v3/search" --provider-config revision=wire --provider-config max_pages=2 --provider-config max_calls=3 --provider-config max_bytes=128 > result.json"#,
+        env!("CARGO_BIN_EXE_canon")
+    );
+    let run = std::process::Command::new(binary)
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "rest",
+            "--json",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--spec",
+            "spec.json",
+            "--report",
+            "twin.json",
+            "--run",
+            &child,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report: Value = serde_json::from_slice(&fs::read(root.join("twin.json")).unwrap()).unwrap();
+    assert_eq!(
+        report["session"]["response_stubs"],
+        json!({"page-one":1,"page-two":1})
+    );
+    let original: Value =
+        serde_json::from_slice(&fs::read(root.join("result.json")).unwrap()).unwrap();
+    assert_eq!(original["candidate_sets"][0]["status"], "complete");
+    assert_eq!(
+        original["candidate_sets"][0]["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(
+            fs::read_dir(root.join("cache/openfigi-search"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let endpoint = format!(
+        "base_url={}",
+        receipt["request"]["endpoint"].as_str().unwrap()
+    );
+    assert!(endpoint.starts_with("base_url=http://127.0.0.1:"));
+    for offline in [false, true] {
+        let mut replay = Command::new(env!("CARGO_BIN_EXE_canon"));
+        replay
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .args([
+                "registry",
+                "search",
+                "--seed",
+                "seed.csv",
+                "--seed-column",
+                "name",
+                "--cache",
+                "cache",
+                "--provider-config",
+                &endpoint,
+                "--provider-config",
+                "revision=wire",
+                "--provider-config",
+                "max_pages=2",
+                "--provider-config",
+                "max_calls=3",
+                "--provider-config",
+                "max_bytes=128",
+            ]);
+        if offline {
+            replay.arg("--replay");
+        }
+        let result = replay.assert().success();
+        assert_eq!(
+            result.get_output().stdout,
+            fs::read(root.join("result.json")).unwrap()
+        );
+    }
+    println!("Twinning REST calls=2 warm=0 replay=0");
+}
+
+#[test]
 fn openfigi_search_evidence_replays_fail_closed_and_enters_a_session() {
     use std::collections::BTreeMap;
 
