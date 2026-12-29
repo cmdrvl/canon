@@ -737,6 +737,14 @@
       "action": "preserve"
     },
     {
+      "id": "canon registry provider-index",
+      "family": "registry",
+      "clap_path": "registry provider-index",
+      "operator_name": "registry provider-index",
+      "primary_contracts": ["canon.provider.input.v1"],
+      "action": "preserve"
+    },
+    {
       "id": "canon registry provider-schema",
       "family": "registry",
       "clap_path": "registry provider-schema",
