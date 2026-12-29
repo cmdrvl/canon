@@ -709,7 +709,7 @@
       "family": "registry",
       "clap_path": "registry search",
       "operator_name": "registry search",
-      "primary_contracts": ["canon.openfigi.search_candidates.v1", "canon.openfigi.search_receipt.v1"],
+      "primary_contracts": ["canon.openfigi.search_candidates.v1", "canon.openfigi.search_receipt.v1", "canon.gleif.api.v1"],
       "action": "preserve"
     },
     {
@@ -1715,6 +1715,7 @@
       "access_boundary": "internal_source_only",
       "source_path": "src/strategy/registry.rs"
     },
+    { "id": "canon.gleif.api.v1", "family": "registry", "action": "preserve" },
     { "id": "canon.openfigi.search_candidates.v1", "family": "registry", "action": "preserve" },
     { "id": "canon.openfigi.search_evidence.v1", "family": "registry", "action": "preserve" },
     { "id": "canon.openfigi.match_profile.v1", "family": "registry", "action": "preserve" },
