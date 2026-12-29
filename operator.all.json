@@ -6228,7 +6228,7 @@
       "read_only":false,
       "safety":{
         "owned_temp_fixtures_only":true,
-        "notes":"Offline transaction confined to the declared provider index. Queries pin a read transaction.",
+        "notes":"Offline transactions confined to the declared provider index. A pinned query can cache a complete join.",
         "mutation_class":"CacheOnly",
         "network_class":"Offline",
         "concurrency_class":"CacheRaceSafe",

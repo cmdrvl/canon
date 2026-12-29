@@ -41,6 +41,11 @@ CREATE INDEX IF NOT EXISTS by_stop ON records(stop) WHERE stop IS NOT NULL;
 CREATE TABLE IF NOT EXISTS parts (
     generation INTEGER NOT NULL, path TEXT NOT NULL, digest TEXT NOT NULL,
     PRIMARY KEY(generation,path)
+);
+CREATE TABLE IF NOT EXISTS joins (
+    kind TEXT NOT NULL, selector TEXT NOT NULL, cap INTEGER NOT NULL,
+    facts TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(kind,selector,cap)
 );";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +55,8 @@ pub struct Snapshot {
     pub source: String,
     pub scope: String,
     pub as_of: String,
+    #[serde(default)]
+    pub profile_digest: String,
     pub namespace: String,
     pub candidate_field: String,
     pub sequence: u64,
@@ -71,6 +78,7 @@ pub struct Matches {
     pub snapshot: String,
     pub complete: bool,
     pub postings_visited: usize,
+    pub cache_hit: bool,
     pub facts: Vec<ProviderFactRecord>,
 }
 
@@ -222,6 +230,8 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
             return Err(invalid("source, parser, selector or scope changed"));
         }
         if old.manifest == package.manifest_digest {
+            // A verified replay can also install a missing cache table.
+            tx.commit().map_err(db)?;
             return Ok(Snapshot {
                 cache_hit: true,
                 changed_parts: 0,
@@ -259,6 +269,7 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
         source: source.source_id.clone(),
         scope: input.scope.clone(),
         as_of: input.as_of.clone(),
+        profile_digest: input.profile_blake3.clone(),
         namespace: mapping.namespace.clone(),
         candidate_field: mapping.match_field.clone(),
         sequence: delta.map_or(0, |d| d.sequence),
@@ -293,8 +304,35 @@ pub fn refresh(database: &Path, manifest: &Path, profile: &Path) -> ProviderSdkR
     }
     if delta.is_none() {
         result.changed_parts += parts.len();
+    } else {
+        for (path, digest) in parts {
+            tx.execute(
+                "INSERT INTO parts VALUES(?,?,?)",
+                params![generation, path, digest],
+            )
+            .map_err(db)?;
+        }
     }
     apply(&tx, &package, generation, &mut result)?;
+    if previous
+        .as_ref()
+        .is_some_and(|old| old.snapshot.profile_digest != result.profile_digest)
+    {
+        tx.execute("DELETE FROM joins", []).map_err(db)?;
+    } else {
+        let affected = changed_selectors(&tx, generation)?;
+        let mut invalidate = tx
+            .prepare("DELETE FROM joins WHERE kind=? AND selector=?")
+            .map_err(db)?;
+        for key in affected.keys {
+            invalidate.execute(params!["key", key]).map_err(db)?;
+        }
+        for candidate in affected.candidates {
+            invalidate
+                .execute(params!["candidate", candidate])
+                .map_err(db)?;
+        }
+    }
     let metadata =
         serde_json::to_string(&result).map_err(|_| invalid("unrepresentable snapshot"))?;
     tx.execute(
@@ -397,13 +435,96 @@ pub struct Reader {
     pub snapshot: Snapshot,
 }
 
+/// Join a declared selector against a pinned release. Only complete results
+/// are reusable. Refresh invalidates both sides of a move before publishing.
+pub fn join(
+    database: &Path,
+    expected: &str,
+    selector: Selector<'_>,
+    cap: usize,
+) -> ProviderSdkResult<Matches> {
+    let reader = Reader::pin(database, expected, true)?;
+    let (kind, value) = reader.normalize(selector, cap)?;
+    let cached = reader
+        .conn
+        .query_row(
+            "SELECT facts,digest FROM joins WHERE kind=? AND selector=? AND cap=?",
+            params![kind, value, cap],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(db)?;
+    let result = if let Some((data, digest)) = cached {
+        let facts: Vec<ProviderFactRecord> =
+            serde_json::from_str(&data).map_err(|_| invalid("invalid cached join"))?;
+        if facts.len() > cap
+            || canonical_digest(&(kind, &value, cap, &reader.snapshot.profile_digest, &facts))?
+                != digest
+        {
+            return Err(ProviderSdkError::new(
+                Code::DigestMismatch,
+                "corrupt cached join",
+            ));
+        }
+        Matches {
+            snapshot: reader.snapshot.snapshot.clone(),
+            complete: true,
+            postings_visited: 0,
+            cache_hit: true,
+            facts,
+        }
+    } else {
+        let matches = reader.lookup(selector, cap)?;
+        if matches.complete {
+            let data = serde_json::to_string(&matches.facts)
+                .map_err(|_| invalid("unrepresentable join"))?;
+            let digest = canonical_digest(&(
+                kind,
+                &value,
+                cap,
+                &reader.snapshot.profile_digest,
+                &matches.facts,
+            ))?;
+            reader
+                .conn
+                .execute(
+                    "INSERT INTO joins VALUES(?,?,?,?,?)",
+                    params![kind, value, cap, data, digest],
+                )
+                .map_err(db)?;
+        }
+        matches
+    };
+    reader.conn.execute_batch("COMMIT").map_err(db)?;
+    Ok(result)
+}
+
 impl Reader {
     pub fn open(database: &Path, expected: &str) -> ProviderSdkResult<Self> {
-        let conn =
-            Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db)?;
-        conn.execute_batch("PRAGMA trusted_schema=OFF; BEGIN")
-            .map_err(db)?;
+        Self::pin(database, expected, false)
+    }
+
+    fn pin(database: &Path, expected: &str, cache: bool) -> ProviderSdkResult<Self> {
+        let flags = if cache {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        let conn = Connection::open_with_flags(database, flags).map_err(db)?;
+        conn.busy_timeout(Duration::from_secs(15)).map_err(db)?;
+        conn.execute_batch(if cache {
+            "PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE"
+        } else {
+            "PRAGMA trusted_schema=OFF; BEGIN"
+        })
+        .map_err(db)?;
         check_database(&conn, false)?;
+        if cache && !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='joins')",
+            [],|row|row.get::<_,bool>(0)
+        ).map_err(db)? {
+            return Err(invalid("refresh the verified input manifest before querying this index"));
+        }
         let Head {
             generation,
             snapshot,
@@ -425,41 +546,37 @@ impl Reader {
     /// Selectors affected by the transition into this pinned generation.
     /// Unchanged rows do not participate in this query.
     pub fn changed_selectors(&self) -> ProviderSdkResult<ChangedSelectors> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT key_value,candidate FROM records WHERE start=?1
-             UNION ALL SELECT key_value,candidate FROM records WHERE stop=?1",
-            )
-            .map_err(db)?;
-        let mut rows = stmt.query([self.generation]).map_err(db)?;
-        let mut changed = ChangedSelectors::default();
-        while let Some(row) = rows.next().map_err(db)? {
-            if let Some(key) = row.get::<_, Option<String>>(0).map_err(db)? {
-                changed.keys.insert(key);
-            }
-            if let Some(candidate) = row.get::<_, Option<String>>(1).map_err(db)? {
-                changed.candidates.insert(candidate);
-            }
-        }
-        Ok(changed)
+        changed_selectors(&self.conn, self.generation)
     }
 
-    pub fn lookup(&self, selector: Selector<'_>, max_fanout: usize) -> ProviderSdkResult<Matches> {
+    fn normalize(
+        &self,
+        selector: Selector<'_>,
+        max_fanout: usize,
+    ) -> ProviderSdkResult<(&'static str, String)> {
         if !(1..=100_000).contains(&max_fanout) {
             return Err(invalid("fanout must be between 1 and 100000"));
         }
-        let (sql, value) = match selector {
+        Ok(match selector {
             Selector::Key(key) => (
-                "SELECT fact,digest FROM records WHERE key_value=? AND stop IS NULL ORDER BY id LIMIT ?",
+                "key",
                 KeyNamespace::from_name(&self.snapshot.namespace)
                     .canonicalise(key)
                     .map_err(|_| invalid("invalid identifier"))?,
             ),
-            Selector::Candidate(value) => (
-                "SELECT fact,digest FROM records WHERE candidate=? AND stop IS NULL ORDER BY id LIMIT ?",
-                value.to_owned(),
-            ),
+            Selector::Candidate(value) => ("candidate", value.to_owned()),
+        })
+    }
+
+    pub fn lookup(&self, selector: Selector<'_>, max_fanout: usize) -> ProviderSdkResult<Matches> {
+        let (_, value) = self.normalize(selector, max_fanout)?;
+        let sql = match selector {
+            Selector::Key(_) => {
+                "SELECT fact,digest FROM records WHERE key_value=? AND stop IS NULL ORDER BY id LIMIT ?"
+            }
+            Selector::Candidate(_) => {
+                "SELECT fact,digest FROM records WHERE candidate=? AND stop IS NULL ORDER BY id LIMIT ?"
+            }
         };
         let mut stmt = self.conn.prepare_cached(sql).map_err(db)?;
         let mut rows = stmt.query(params![value, max_fanout + 1]).map_err(db)?;
@@ -496,7 +613,28 @@ impl Reader {
             snapshot: self.snapshot.snapshot.clone(),
             complete,
             postings_visited,
+            cache_hit: false,
             facts,
         })
     }
+}
+
+fn changed_selectors(conn: &Connection, generation: i64) -> ProviderSdkResult<ChangedSelectors> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT key_value,candidate FROM records WHERE start=?1
+             UNION ALL SELECT key_value,candidate FROM records WHERE stop=?1",
+        )
+        .map_err(db)?;
+    let mut rows = stmt.query([generation]).map_err(db)?;
+    let mut changed = ChangedSelectors::default();
+    while let Some(row) = rows.next().map_err(db)? {
+        if let Some(key) = row.get::<_, Option<String>>(0).map_err(db)? {
+            changed.keys.insert(key);
+        }
+        if let Some(candidate) = row.get::<_, Option<String>>(1).map_err(db)? {
+            changed.candidates.insert(candidate);
+        }
+    }
+    Ok(changed)
 }

@@ -290,7 +290,7 @@ pub const COMMAND_SAFETY_DECLARATIONS: &[CommandSafetyDeclaration] = &[
         concurrency: ConcurrencyClass::CacheRaceSafe,
         platforms: &[PlatformClass::PortablePathUtf8],
         owned_temp_fixtures_only: true,
-        notes: "verified refresh writes only the declared SQLite index and its journal; pinned queries are read-only",
+        notes: "verified refresh and cached queries write only the declared SQLite index and its journal",
     },
     CommandSafetyDeclaration {
         command: "registry search-evidence",

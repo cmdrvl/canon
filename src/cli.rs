@@ -2562,7 +2562,7 @@ pub struct RegistryProviderIndexCli {
     /// Profile pinned by the input manifest
     #[arg(long, requires = "input_manifest")]
     pub profile: Option<PathBuf>,
-    /// Expected snapshot digest for a read-only query
+    /// Expected snapshot digest for a cached candidate query
     #[arg(long, required_unless_present = "input_manifest")]
     pub snapshot: Option<String>,
     /// Normalized identifier in the declared namespace

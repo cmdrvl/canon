@@ -5607,7 +5607,7 @@ fn run_registry_search(search: &cli::RegistrySearchCli) -> Result<u8, Box<dyn Er
 }
 
 fn run_registry_provider_index(args: &cli::RegistryProviderIndexCli) -> Result<u8, Box<dyn Error>> {
-    use registry::provider_index::{self, Reader, Selector};
+    use registry::provider_index::{self, Selector};
     let result = match (
         &args.input_manifest,
         &args.profile,
@@ -5625,8 +5625,7 @@ fn run_registry_provider_index(args: &cli::RegistryProviderIndexCli) -> Result<u
                 (None, Some(candidate)) => Selector::Candidate(candidate),
                 _ => return Err("expected exactly one provider selector".into()),
             };
-            Reader::open(&args.database, pin)
-                .and_then(|reader| reader.lookup(selector, args.max_fanout))
+            provider_index::join(&args.database, pin, selector, args.max_fanout)
                 .map(|matches| serde_json::json!(matches))
         }
         _ => return Err("invalid provider index arguments".into()),

@@ -380,9 +380,12 @@ fn verify_locators(
                         && (row["record_id"] != fact.fact_key
                             || fact.fields.get("record_id") != Some(&fact.fact_key)
                             || ["operation", "effective_from", "effective_to"].iter().any(
-                                |field| {
-                                    fact.fields.get(*field).map(String::as_str)
-                                        != row[*field].as_str()
+                                |field| match row.get(*field) {
+                                    None => fact.fields.contains_key(*field),
+                                    Some(Value::String(value)) => {
+                                        fact.fields.get(*field) != Some(value)
+                                    }
+                                    Some(_) => true,
                                 },
                             ))
                     {

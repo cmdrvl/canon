@@ -20,7 +20,7 @@ const SCHEMA_JSON: &str = include_str!("../schemas/canon.provider.manifest.v1.sc
 const MODULE_SOURCE: &str = include_str!("../src/provider_sdk.rs");
 
 mod indexed {
-    use canon::registry::provider_index::{Reader, Selector, refresh};
+    use canon::registry::provider_index::{Reader, Selector, join, refresh};
     use serde_json::{Value, json};
     use std::{
         fs,
@@ -60,8 +60,14 @@ mod indexed {
             if !operation.is_empty() {
                 row["operation"] = json!(operation);
             }
+            if id == &"malformed" {
+                row["effective_to"] = json!(20260301);
+            }
             source.push_str(&row.to_string());
             source.push('\n');
+            if id == &"malformed" {
+                row.as_object_mut().unwrap().remove("effective_to");
+            }
             row["value"] = json!(key);
             facts.push(json!({"fact_key":id,"fact_schema":input["provider_manifest"]["mapping"]["fact_schema"],
                 "locator":{"source_path":"source.jsonl","line_number":index+1,"record_ordinal":index+1,"field_path":"identifier_value"},
@@ -96,6 +102,113 @@ mod indexed {
     }
 
     #[test]
+    fn unchanged_parts_and_cached_joins_survive_ordered_deltas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = dir.join("index.sqlite");
+        let stable = package(dir, "stable", &[("three", "C", "stable", "upsert")], None);
+        let add_stable = |manifest: &Path| {
+            let mut input: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+            let fixed: Value = serde_json::from_slice(&fs::read(&stable).unwrap()).unwrap();
+            let mut source = fixed["source_manifest"]["files"][0].clone();
+            source["path"] = json!("stable.jsonl");
+            let rows = fs::read_to_string(stable.with_file_name("facts.jsonl"))
+                .unwrap()
+                .replace("source.jsonl", "stable.jsonl");
+            let mut part = fixed["parts"][0].clone();
+            part["path"] = json!("fixed.jsonl");
+            part["content_digest"] = json!(digest(rows.as_bytes()));
+            part["bytes"] = json!(rows.len());
+            fs::copy(
+                stable.with_file_name("source.jsonl"),
+                manifest.with_file_name("stable.jsonl"),
+            )
+            .unwrap();
+            fs::write(manifest.with_file_name("fixed.jsonl"), rows).unwrap();
+            input["source_manifest"]["files"]
+                .as_array_mut()
+                .unwrap()
+                .push(source);
+            input["parts"].as_array_mut().unwrap().push(part);
+            input["provider_manifest"]["limits"]["max_input_bytes"] = json!(8192);
+            fs::write(manifest, input.to_string()).unwrap();
+        };
+        let base = package(dir, "base", &[("one", "A", "prior", "")], None);
+        add_stable(&base);
+        let first = install(&db, &base).unwrap();
+        assert_eq!(first.changed_parts, 2);
+        let selectors = [
+            Selector::Key("A"),
+            Selector::Key("B"),
+            Selector::Key("C"),
+            Selector::Candidate("prior"),
+            Selector::Candidate("next"),
+            Selector::Candidate("stable"),
+        ];
+        for selector in selectors {
+            assert!(!join(&db, &first.snapshot, selector, 2).unwrap().cache_hit);
+        }
+        let bad = package(
+            dir,
+            "bad",
+            &[("malformed", "B", "next", "upsert")],
+            Some((&first.snapshot, 1)),
+        );
+        assert!(install(&db, &bad).is_err());
+        assert!(
+            join(&db, &first.snapshot, Selector::Key("A"), 2)
+                .unwrap()
+                .cache_hit
+        );
+        let moved = [("one", "B", "next", "upsert")];
+        let delta = package(dir, "move", &moved, Some((&first.snapshot, 1)));
+        let second = install(&db, &delta).unwrap();
+        assert_eq!(second.changed_parts, 1);
+        for (selector, count, cached) in [
+            (Selector::Key("A"), 0, false),
+            (Selector::Key("B"), 1, false),
+            (Selector::Key("C"), 1, true),
+            (Selector::Candidate("prior"), 0, false),
+            (Selector::Candidate("next"), 1, false),
+            (Selector::Candidate("stable"), 1, true),
+        ] {
+            let matches = join(&db, &second.snapshot, selector, 2).unwrap();
+            assert_eq!(matches.snapshot, second.snapshot);
+            assert_eq!(matches.facts.len(), count);
+            assert_eq!(matches.cache_hit, cached);
+            assert_eq!(matches.postings_visited, if cached { 0 } else { count });
+        }
+        let full = package(dir, "full", &moved, None);
+        add_stable(&full);
+        let third = install(&db, &full).unwrap();
+        assert_eq!(third.changed_parts, 0);
+        assert_eq!(third.changed_records, 0);
+        assert!(
+            join(&db, &third.snapshot, Selector::Key("C"), 2)
+                .unwrap()
+                .cache_hit
+        );
+        let changed = package(dir, "profile", &moved, None);
+        add_stable(&changed);
+        let profile = changed.with_file_name("profile.yaml");
+        let bytes = format!(
+            "# updated profile\n{}",
+            fs::read_to_string(&profile).unwrap()
+        );
+        fs::write(&profile, &bytes).unwrap();
+        let mut input: Value = serde_json::from_slice(&fs::read(&changed).unwrap()).unwrap();
+        input["profile_blake3"] = json!(digest(bytes.as_bytes()));
+        fs::write(&changed, input.to_string()).unwrap();
+        let fourth = install(&db, &changed).unwrap();
+        assert_eq!(fourth.changed_records, 0);
+        assert!(
+            !join(&db, &fourth.snapshot, Selector::Key("C"), 2)
+                .unwrap()
+                .cache_hit
+        );
+    }
+
+    #[test]
     fn provider_index_preserves_old_readers_and_rejects_gaps_and_partial_updates() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -111,8 +224,23 @@ mod indexed {
             None,
         );
         let first = install(&db, &original).unwrap();
+        // A previously created index can lack the join cache. Replaying the
+        // identical manifest must install the schema even on a snapshot hit.
+        let existing = rusqlite::Connection::open(&db).unwrap();
+        existing
+            .execute("ALTER TABLE joins RENAME TO prior_cache", [])
+            .unwrap();
+        drop(existing);
+        assert!(join(&db, &first.snapshot, Selector::Key("A"), 2).is_err());
         let cached = install(&db, &original).unwrap();
         assert!(cached.cache_hit);
+        assert_eq!(
+            join(&db, &first.snapshot, Selector::Key("A"), 2)
+                .unwrap()
+                .facts
+                .len(),
+            2
+        );
         assert_eq!(cached.changed_records, 0);
         assert_eq!(cached.changed_parts, 0);
         let old = Reader::open(&db, &first.snapshot).unwrap();
