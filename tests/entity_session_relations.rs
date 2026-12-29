@@ -319,6 +319,202 @@ fn issuance_keeps_the_instrument_and_issuer_distinct_and_rejects_reversed_grains
 }
 
 #[test]
+fn dated_relationships_preserve_each_period_and_authenticate_its_bounds() {
+    let temp = TempDir::new().unwrap();
+    let rules = write_lines(&temp, "rules.yaml", &[RULES.trim_end().into()]);
+    let (registry, session) = init(&temp, "dated", None);
+    let rows = write_lines(
+        &temp,
+        "rows.jsonl",
+        &[
+            observation("p", "register", "Parent", "100", None, None, None),
+            observation("c", "filing", "Child", "200", None, None, None),
+            observation("u", "filing", "Ultimate", "300", None, None, None),
+        ],
+    );
+    ingest(&session, &rows);
+    let dated =
+        |left: &str, right: &str, role: &str, start: &str, end: &str, from: &str, to: &str| {
+            let mut row: Value =
+                serde_json::from_str(&relation_evidence(left, right, role, start)).unwrap();
+            row["basis"]["valid_time"] =
+                json!({"start_at":start,"end_at":end,"start_bound":from,"end_bound":to});
+            row["source"]["observed_at"] = json!(if start == "2023-01-01T00:00:00Z" {
+                "2026-05-01T00:00:00Z"
+            } else {
+                "2026-06-01T00:00:00Z"
+            });
+            row.to_string()
+        };
+    let a = "2023-01-01T00:00:00Z";
+    let b = "2023-06-01T00:00:00Z";
+    let c = "2024-01-01T00:00:00Z";
+    let d = "2025-01-01T00:00:00Z";
+    let e = "2026-01-01T00:00:00Z";
+    let assertions = write_lines(
+        &temp,
+        "relations.jsonl",
+        &[
+            dated("p", "c", "parent_of", a, b, "inclusive", "exclusive"),
+            dated("p", "c", "parent_of", c, d, "exclusive", "inclusive"),
+            dated("u", "c", "parent_of", d, e, "exclusive", "inclusive"),
+            dated(
+                "u",
+                "c",
+                "ultimate_parent_of",
+                a,
+                e,
+                "inclusive",
+                "inclusive",
+            ),
+        ],
+    );
+    assert_evidence(&session, &assertions);
+    let solved = solve(&session, &rules);
+    assert_eq!(solved["summary"]["relations"], 4);
+    assert_eq!(solved["summary"]["cluster_count"], 3);
+    let written = commit(&session, Some("0.1.0"));
+    assert_eq!(written["relations_written"], 4);
+    let facts = relation_facts(&registry);
+    let mut periods: Vec<_> = facts
+        .iter()
+        .filter(|fact| {
+            fact["relation"]["value"] == "parent_of" && fact["valid_time"]["start_at"] != d
+        })
+        .collect();
+    periods.sort_by_key(|v| v["valid_time"]["start_at"].as_str().unwrap());
+    assert_eq!(periods.len(), 2);
+    assert_eq!(periods[0]["subject"], periods[1]["subject"]);
+    assert_eq!(periods[0]["object"], periods[1]["object"]);
+    assert_eq!(
+        periods[0]["valid_time"],
+        json!({"start_at":a,"end_at":b,"start_bound":"inclusive","end_bound":"exclusive"})
+    );
+    assert_eq!(
+        periods[1]["valid_time"],
+        json!({"start_at":c,"end_at":d,"start_bound":"exclusive","end_bound":"inclusive"})
+    );
+    assert_ne!(
+        periods[0]["provenance"]["outcome_ref"],
+        periods[1]["provenance"]["outcome_ref"]
+    );
+    let closures = temp.path().join("closures");
+    canon()
+        .args(["session", "export"])
+        .arg(&session)
+        .args(["--format", "evidence-closure", "--out"])
+        .arg(&closures)
+        .assert()
+        .success();
+    for fact in &facts {
+        assert!(fact["provenance"]["observed_at"].is_null());
+        let hash = fact["provenance"]["closure_hash"].as_str().unwrap();
+        let bytes = fs::read(
+            closures
+                .join(hash.strip_prefix("blake3:").unwrap())
+                .join("closure.json"),
+        )
+        .unwrap();
+        assert_eq!(hash, format!("blake3:{}", blake3::hash(&bytes)));
+        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(manifest["decision"]["valid_time"], fact["valid_time"]);
+        assert_eq!(manifest["evidence_ids"].as_array().unwrap().len(), 1);
+    }
+    let (_, control) = init(&temp, "identities", None);
+    ingest(&control, &rows);
+    solve(&control, &rules);
+    commit(&control, Some("0.1.0"));
+    let input = write_lines(
+        &temp,
+        "lookup.jsonl",
+        &["Parent", "Child", "Ultimate"].map(|name| json!({"name":name}).to_string()),
+    );
+    let lookup = |path: &Path| {
+        let output = canon()
+            .arg(&input)
+            .arg("--registry")
+            .arg(path)
+            .args([
+                "--column",
+                "name",
+                "--explicit",
+                "--plain-json-values",
+                "--no-witness",
+            ])
+            .assert()
+            .success();
+        json_stdout(&output)["mappings"].clone()
+    };
+    let accepted = lookup(&registry);
+    assert_eq!(accepted, lookup(&temp.path().join("identities-registry")));
+    let (_, later) = init(&temp, "day-two", Some(&registry));
+    ingest(&later, &rows);
+    assert_evidence(&later, &assertions);
+    solve(&later, &rules);
+    let repeat = canon()
+        .args(["session", "commit"])
+        .arg(&later)
+        .args(["--bump", "patch"])
+        .assert()
+        .code(1);
+    assert_eq!(json_stdout(&repeat)["outcome"], "nothing_to_commit");
+    assert_eq!(lookup(&registry), accepted);
+    let conflict = write_lines(
+        &temp,
+        "overlap.jsonl",
+        &[dated("u", "c", "parent_of", a, b, "exclusive", "exclusive")],
+    );
+    assert_evidence(&later, &conflict);
+    solve(&later, &rules);
+    let refused = canon()
+        .args(["session", "commit"])
+        .arg(&later)
+        .args(["--bump", "patch"])
+        .assert()
+        .code(2);
+    assert!(
+        json_stdout(&refused)
+            .to_string()
+            .contains("max_subjects_per_object")
+    );
+    assert_eq!(relation_facts(&registry), facts);
+    assert_eq!(lookup(&registry), accepted);
+
+    let (_, bridge) = init(&temp, "bridge", Some(&registry));
+    ingest(&bridge, &rows);
+    let extra = write_lines(
+        &temp,
+        "bridge.jsonl",
+        &[observation(
+            "x",
+            "archive",
+            "Intermediate",
+            "",
+            None,
+            None,
+            None,
+        )],
+    );
+    ingest(&bridge, &extra);
+    let aliases = write_lines(
+        &temp,
+        "aliases.jsonl",
+        &["p", "c"].map(|id| {
+            json!({
+                "type":"asserted_alias","left":id,"right":"x",
+                "basis":{"rule":"reviewed spelling"},
+                "asserted_by":"human:reviewer","source":{"channel":"review","id":"archive"}
+            })
+            .to_string()
+        }),
+    );
+    assert_evidence(&bridge, &aliases);
+    let blocked = solve(&bridge, &rules);
+    assert_eq!(blocked["contradictions"][0]["reason"], "related_not_same");
+    assert_eq!(lookup(&registry), accepted);
+}
+
+#[test]
 fn resolving_again_then_recommitting_keeps_relation_fact_and_id_stable() {
     let temp = TempDir::new().expect("tempdir");
     let rules = write_lines(&temp, "stable-rules.yaml", &[RULES.trim_end().to_string()]);

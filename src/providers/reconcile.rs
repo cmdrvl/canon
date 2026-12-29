@@ -10,7 +10,11 @@
 
 use chrono::{DateTime, NaiveDate};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, error::Error, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+};
 
 pub const CANON_PROVIDER_RECONCILE_VERSION: &str = "canon.provider.reconcile.v1";
 
@@ -70,6 +74,7 @@ pub enum ReconcileEvidenceKind {
 pub enum ReconcileReviewStateKind {
     MissingLink,
     OneToMany,
+    FanoutExceeded,
     StaleLink,
     ConflictingLink,
 }
@@ -192,7 +197,7 @@ pub struct ProviderReconcileMapRef {
     pub map_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProviderNativeRecord {
     pub provider_id: String,
     pub native_namespace: String,
@@ -265,6 +270,8 @@ pub struct ProviderReconcileAbstention {
 pub struct ProviderReconcileReport {
     pub package_digest: String,
     pub as_of: String,
+    pub indexed_rows: usize,
+    pub comparisons: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<ProviderReconcileEvidenceRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -458,6 +465,18 @@ pub fn reconcile_records(
     required_maps: &[ProviderReconcileMapRef],
     input: &ProviderReconcileRunInput,
 ) -> ProviderReconcileResult<ProviderReconcileReport> {
+    reconcile_bounded(package, required_maps, input, 100)
+}
+
+pub fn reconcile_bounded(
+    package: &ProviderReconcilePackage,
+    required_maps: &[ProviderReconcileMapRef],
+    input: &ProviderReconcileRunInput,
+    max_fanout: usize,
+) -> ProviderReconcileResult<ProviderReconcileReport> {
+    if !(1..=100_000).contains(&max_fanout) {
+        return Err(artifact_contract_error("invalid reconciliation fanout"));
+    }
     let package = finalize_package(package.clone())?;
     let package_digest = validate_package_for_execution(&package, required_maps)?;
     let as_of = parse_date(&input.as_of, "as_of")?;
@@ -465,6 +484,8 @@ pub fn reconcile_records(
     let mut evidence = Vec::new();
     let mut review_states = Vec::new();
     let mut abstentions = Vec::new();
+    let mut indexed_rows = 0;
+    let mut comparisons = 0;
 
     for reference in required_maps {
         let map = resolve_map_ref(&package, reference)?;
@@ -472,31 +493,68 @@ pub fn reconcile_records(
             .left_records
             .iter()
             .filter(|record| record.provider_id == map.left_provider_id)
-            .collect::<Vec<_>>();
-        let right_records = input
+            .collect::<BTreeSet<_>>();
+        let mut right_records = BTreeMap::<&str, BTreeSet<&ProviderNativeRecord>>::new();
+        for record in input
             .right_records
             .iter()
-            .filter(|record| record.provider_id == map.right_provider_id)
-            .collect::<Vec<_>>();
+            .filter(|r| r.provider_id == map.right_provider_id)
+        {
+            if let Some(value) =
+                field_value(record, &map.right_field_path).filter(|v| !v.trim().is_empty())
+            {
+                let bucket = right_records.entry(value).or_default();
+                if bucket.len() <= max_fanout {
+                    bucket.insert(record);
+                }
+                indexed_rows += 1;
+            }
+        }
 
         for left_record in left_records {
-            let Some(match_value) = field_value(left_record, &map.left_field_path) else {
+            let Some(match_value) =
+                field_value(left_record, &map.left_field_path).filter(|v| !v.trim().is_empty())
+            else {
+                review_states.push(build_review_state(
+                    &map,
+                    ReconcileReviewStateKind::MissingLink,
+                    "",
+                    left_record,
+                    Vec::new(),
+                    Vec::new(),
+                    "left record lacks the declared field".to_owned(),
+                )?);
                 continue;
             };
+            let Some(candidates) = right_records.get(match_value) else {
+                review_states.push(build_review_state(
+                    &map,
+                    ReconcileReviewStateKind::MissingLink,
+                    match_value,
+                    left_record,
+                    Vec::new(),
+                    Vec::new(),
+                    "declared field map found no right-side match".to_string(),
+                )?);
+                continue;
+            };
+            if candidates.len() > max_fanout {
+                review_states.push(build_review_state(
+                    &map,
+                    ReconcileReviewStateKind::FanoutExceeded,
+                    match_value,
+                    left_record,
+                    Vec::new(),
+                    Vec::new(),
+                    format!("more than {max_fanout} matching records"),
+                )?);
+                continue;
+            }
 
             let mut safe_matches = Vec::new();
             let mut stale_matches = Vec::new();
-            let mut had_any_candidate = false;
-
-            for right_record in &right_records {
-                let Some(right_value) = field_value(right_record, &map.right_field_path) else {
-                    continue;
-                };
-                if !values_match(match_value, right_value, map.comparator) {
-                    continue;
-                }
-
-                had_any_candidate = true;
+            for right_record in candidates {
+                comparisons += 1;
                 if let Some((kind, message)) = mismatch_reason(left_record, right_record, &map) {
                     abstentions.push(build_abstention(
                         &map,
@@ -522,7 +580,7 @@ pub fn reconcile_records(
                 safe_matches.push(native_ref(right_record));
             }
 
-            if safe_matches.len() == 1 {
+            if safe_matches.len() == 1 && stale_matches.is_empty() {
                 evidence.push(build_evidence(
                     &map,
                     match_value,
@@ -533,7 +591,8 @@ pub fn reconcile_records(
                 continue;
             }
 
-            if safe_matches.len() > 1 {
+            if !safe_matches.is_empty() {
+                safe_matches.extend(stale_matches);
                 review_states.push(build_review_state(
                     &map,
                     ReconcileReviewStateKind::OneToMany,
@@ -558,18 +617,6 @@ pub fn reconcile_records(
                 )?);
                 continue;
             }
-
-            if !had_any_candidate {
-                review_states.push(build_review_state(
-                    &map,
-                    ReconcileReviewStateKind::MissingLink,
-                    match_value,
-                    left_record,
-                    Vec::new(),
-                    Vec::new(),
-                    "declared field map found no right-side match".to_string(),
-                )?);
-            }
         }
     }
 
@@ -577,12 +624,17 @@ pub fn reconcile_records(
     review_states.append(&mut conflict_states);
 
     evidence.sort_by(|left, right| left.evidence_id.cmp(&right.evidence_id));
+    evidence.dedup();
     review_states.sort_by(|left, right| left.review_id.cmp(&right.review_id));
     abstentions.sort_by(|left, right| left.abstention_id.cmp(&right.abstention_id));
+    review_states.dedup();
+    abstentions.dedup();
 
     Ok(ProviderReconcileReport {
         package_digest,
         as_of: input.as_of.clone(),
+        comparisons,
+        indexed_rows,
         evidence,
         review_states,
         abstentions,
@@ -663,6 +715,15 @@ fn normalize_field_map(
             }
         }
     }
+    if map.evidence_kind == ReconcileEvidenceKind::ProposedIdentity
+        && map.left_field_path == "native_id"
+        && map.right_field_path == "native_id"
+        && map.left_namespace != map.right_namespace
+    {
+        return Err(artifact_contract_error(
+            "a cross-namespace identity map needs a shared field or a crosswalk",
+        ));
+    }
 
     Ok(map)
 }
@@ -701,6 +762,15 @@ fn mismatch_reason(
                 "scope mismatch: left {} vs {}, right {} vs {}",
                 left_record.scope_id, map.left_scope_id, right_record.scope_id, map.right_scope_id
             ),
+        ));
+    }
+    let jurisdiction = left_record.fields.get("jurisdiction");
+    if jurisdiction != right_record.fields.get("jurisdiction")
+        || jurisdiction.is_some_and(|value| value.trim().is_empty())
+    {
+        return Some((
+            ReconcileAbstentionKind::Scope,
+            "jurisdiction missing or inconsistent".to_owned(),
         ));
     }
     if left_record.object_type_ref != map.left_type_ref
@@ -816,9 +886,13 @@ fn conflicting_review_states(
         left_provider_id: String,
         left_namespace: String,
         left_native_id: String,
+        left_scope_id: String,
+        left_type: String,
         right_provider_id: String,
         right_namespace: String,
         right_native_id: String,
+        right_scope_id: String,
+        right_type: String,
     }
 
     let mut grouped =
@@ -829,9 +903,13 @@ fn conflicting_review_states(
                 left_provider_id: record.left.provider_id.clone(),
                 left_namespace: record.left.native_namespace.clone(),
                 left_native_id: record.left.native_id.clone(),
+                left_scope_id: record.left.scope_id.clone(),
+                left_type: record.left.object_type_ref.clone(),
                 right_provider_id: record.right.provider_id.clone(),
                 right_namespace: record.right.native_namespace.clone(),
                 right_native_id: record.right.native_id.clone(),
+                right_scope_id: record.right.scope_id.clone(),
+                right_type: record.right.object_type_ref.clone(),
             })
             .or_default()
             .push(record);
@@ -890,12 +968,6 @@ fn field_value<'a>(record: &'a ProviderNativeRecord, field_path: &str) -> Option
     record.fields.get(field_path).map(String::as_str)
 }
 
-fn values_match(left: &str, right: &str, comparator: ReconcileFieldComparator) -> bool {
-    match comparator {
-        ReconcileFieldComparator::Exact => left == right,
-    }
-}
-
 fn is_stale(
     left_record: &ProviderNativeRecord,
     right_record: &ProviderNativeRecord,
@@ -906,7 +978,10 @@ fn is_stale(
     let right_observed = parse_date(&right_record.observed_at, "right.observed_at")?;
     let left_age = (as_of - left_observed).num_days();
     let right_age = (as_of - right_observed).num_days();
-    Ok(left_age > i64::from(stale_after_days) || right_age > i64::from(stale_after_days))
+    Ok(left_age < 0
+        || right_age < 0
+        || left_age > i64::from(stale_after_days)
+        || right_age > i64::from(stale_after_days))
 }
 
 fn native_ref(record: &ProviderNativeRecord) -> ProviderNativeRef {

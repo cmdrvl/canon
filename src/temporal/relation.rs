@@ -1,10 +1,6 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    error::Error,
-    fmt,
-};
+use std::{collections::BTreeMap, error::Error, fmt};
 
 pub fn relation_schema_version() -> &'static str {
     concat!("canon.identity.relation", ".v1")
@@ -122,7 +118,7 @@ pub struct RelationEndpoint {
     pub entity_type: RelationEntityTypeRef,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 pub struct TimeInterval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_at: Option<String>,
@@ -375,7 +371,10 @@ fn normalize_provenance(mut provenance: RelationProvenance) -> RelationResult<Re
     Ok(provenance)
 }
 
-fn normalize_interval(mut interval: TimeInterval, field: &str) -> RelationResult<TimeInterval> {
+pub(crate) fn normalize_interval(
+    mut interval: TimeInterval,
+    field: &str,
+) -> RelationResult<TimeInterval> {
     interval.start_at = canonical_optional_timestamp(interval.start_at.take(), field, "start_at")?;
     interval.end_at = canonical_optional_timestamp(interval.end_at.take(), field, "end_at")?;
 
@@ -404,6 +403,36 @@ fn normalize_interval(mut interval: TimeInterval, field: &str) -> RelationResult
     )?;
 
     Ok(interval)
+}
+
+pub(crate) fn parse_valid_time(value: &serde_json::Value) -> RelationResult<TimeInterval> {
+    let fields = value
+        .as_object()
+        .ok_or_else(|| artifact_contract_error("valid_time must be an object"))?;
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "start_at" | "end_at" | "start_bound" | "end_bound"
+        )
+    }) {
+        return Err(artifact_contract_error("unknown valid_time field"));
+    }
+    let interval: TimeInterval = serde_json::from_value(value.clone())
+        .map_err(|error| artifact_contract_error(format!("invalid valid_time: {error}")))?;
+    if interval.start_at.is_none() && interval.end_at.is_none() {
+        return Err(artifact_contract_error(
+            "a declared valid_time needs at least one endpoint",
+        ));
+    }
+    for (key, limit) in [
+        ("start_bound", &interval.start_at),
+        ("end_bound", &interval.end_at),
+    ] {
+        if limit.is_none() && fields.contains_key(key) && fields[key] != "open" {
+            return Err(artifact_contract_error("a missing endpoint must be open"));
+        }
+    }
+    normalize_interval(interval, "valid_time")
 }
 
 fn normalize_constraints(
@@ -556,55 +585,50 @@ fn peak_distinct_counterparty_count(
     by_subject: bool,
     overlap_policy: RelationOverlapPolicy,
 ) -> RelationResult<u32> {
-    let candidate_times = facts
-        .iter()
-        .flat_map(|fact| {
-            [
-                fact.valid_time.start_at.as_deref(),
-                fact.valid_time.end_at.as_deref(),
-            ]
-        })
-        .flatten()
-        .collect::<BTreeSet<_>>();
-
-    if candidate_times.is_empty() {
-        let peak = facts
-            .iter()
-            .map(|fact| {
-                if by_subject {
-                    fact.object.identity_id.clone()
-                } else {
-                    fact.subject.identity_id.clone()
-                }
-            })
-            .collect::<BTreeSet<_>>()
-            .len() as u32;
-        if peak > 1 && matches!(overlap_policy, RelationOverlapPolicy::Disallow) {
-            return Err(policy_constraint_error(
-                "policy disallows overlapping targets for open-ended relations",
-            ));
+    // Sweep both the instant and the space after each endpoint. Sampling just
+    // the endpoint misses an overlap between two exclusive intervals.
+    let mut events = Vec::with_capacity(facts.len() * 2);
+    for fact in facts {
+        let other = if by_subject {
+            &fact.object.identity_id
+        } else {
+            &fact.subject.identity_id
+        };
+        let interval = &fact.valid_time;
+        let start = if interval.start_bound == IntervalBoundary::Exclusive {
+            3
+        } else {
+            1
+        };
+        events.push((interval.start_at.as_deref(), start, other));
+        if let Some(end) = interval.end_at.as_deref() {
+            let stop = if interval.end_bound == IntervalBoundary::Exclusive {
+                0
+            } else {
+                2
+            };
+            events.push((Some(end), stop, other));
         }
-        return Ok(peak);
     }
-
-    let mut peak = 0u32;
-    for timestamp in candidate_times {
-        let active = facts
-            .iter()
-            .filter(|fact| interval_contains(&fact.valid_time, timestamp))
-            .map(|fact| {
-                if by_subject {
-                    fact.object.identity_id.clone()
-                } else {
-                    fact.subject.identity_id.clone()
-                }
-            })
-            .collect::<BTreeSet<_>>();
-        peak = peak.max(active.len() as u32);
-        if active.len() > 1 && matches!(overlap_policy, RelationOverlapPolicy::Disallow) {
-            return Err(policy_constraint_error(format!(
-                "policy disallows overlapping targets at {timestamp}"
-            )));
+    events.sort_unstable();
+    let mut active = BTreeMap::<&String, usize>::new();
+    let mut peak = 0;
+    for (at, change, id) in events {
+        if change == 0 || change == 2 {
+            let count = active.get_mut(id).expect("normalized interval has started");
+            *count -= 1;
+            if *count == 0 {
+                active.remove(id);
+            }
+        } else {
+            *active.entry(id).or_default() += 1;
+            peak = peak.max(active.len() as u32);
+            if peak > 1 && matches!(overlap_policy, RelationOverlapPolicy::Disallow) {
+                return Err(policy_constraint_error(format!(
+                    "policy disallows overlapping targets at {}",
+                    at.unwrap_or("open start")
+                )));
+            }
         }
     }
     Ok(peak)
@@ -669,24 +693,6 @@ fn validate_cycles(group: &[&DirectedRelationFact]) -> RelationResult<()> {
     }
 
     Ok(())
-}
-
-fn interval_contains(interval: &TimeInterval, timestamp: &str) -> bool {
-    let after_start = match interval.start_at.as_deref() {
-        None => true,
-        Some(start) if timestamp > start => true,
-        Some(start) if timestamp == start => {
-            matches!(interval.start_bound, IntervalBoundary::Inclusive)
-        }
-        Some(_) => false,
-    };
-    let before_end = match interval.end_at.as_deref() {
-        None => true,
-        Some(end) if timestamp < end => true,
-        Some(end) if timestamp == end => matches!(interval.end_bound, IntervalBoundary::Inclusive),
-        Some(_) => false,
-    };
-    after_start && before_end
 }
 
 fn validate_interval_bounds(

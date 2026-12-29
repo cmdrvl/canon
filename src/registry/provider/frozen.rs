@@ -379,15 +379,22 @@ fn verify_locators(
                     if (indexing || input.delta.is_some())
                         && (row["record_id"] != fact.fact_key
                             || fact.fields.get("record_id") != Some(&fact.fact_key)
-                            || ["operation", "effective_from", "effective_to"].iter().any(
-                                |field| match row.get(*field) {
-                                    None => fact.fields.contains_key(*field),
-                                    Some(Value::String(value)) => {
-                                        fact.fields.get(*field) != Some(value)
-                                    }
-                                    Some(_) => true,
-                                },
-                            ))
+                            || [
+                                "operation",
+                                "effective_from",
+                                "effective_to",
+                                "start_bound",
+                                "end_bound",
+                                "jurisdiction",
+                            ]
+                            .iter()
+                            .any(|field| match row.get(*field) {
+                                None => fact.fields.contains_key(*field),
+                                Some(Value::String(value)) => {
+                                    fact.fields.get(*field) != Some(value)
+                                }
+                                Some(_) => true,
+                            }))
                     {
                         return Err(error(
                             Code::DigestMismatch,

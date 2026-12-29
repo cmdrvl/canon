@@ -1055,7 +1055,10 @@ fn relationship_inspection_follows_typed_relation_direction_before_and_after_com
         "subsidiary.jsonl",
         &[json!({
             "type":"related", "left":"p", "right":"c",
-            "basis":{"relation":"subsidiary_of","subject":"c"},
+            "basis":{"relation":"subsidiary_of","subject":"c","valid_time":{
+                "start_at":"2026-03-01T00:00:00Z","start_bound":"inclusive",
+                "end_at":"2026-05-01T00:00:00Z","end_bound":"exclusive"
+            }},
             "source":{"channel":"file","id":"ownership-filing","lineage":"filing"},
             "asserted_by":"agent:fixture"
         })],
@@ -1078,7 +1081,8 @@ fn relationship_inspection_follows_typed_relation_direction_before_and_after_com
             path["neighbor"]["canonical"]["canonical_id"],
             neighbor.as_str()
         );
-        assert_eq!(path["validity"]["kind"], "unknown");
+        assert_eq!(path["validity"]["kind"], "interval");
+        assert_eq!(path["validity"]["interval"]["end_bound"], "exclusive");
         assert!(path["provenance"]["evidence_id"].is_string());
     }
 
@@ -1124,7 +1128,11 @@ fn relationship_inspection_follows_typed_relation_direction_before_and_after_com
     assert_eq!(path["neighbor"]["canonical"]["canonical_id"], child);
     assert_eq!(path["subject"]["canonical_id"], parent);
     assert!(path["provenance"]["relation_id"].is_string());
-    assert_eq!(path["validity"]["kind"], "unknown");
+    assert_eq!(path["validity"]["kind"], "interval");
+    assert_eq!(
+        path["validity"]["interval"]["end_at"],
+        "2026-05-01T00:00:00Z"
+    );
     assert_eq!(
         fs::read(registry.join("relations.jsonl")).unwrap(),
         relation_bytes
@@ -1242,7 +1250,7 @@ fn relationship_inspection_follows_typed_relation_direction_before_and_after_com
     assert_eq!(export(&seed, false, 0)["relations"]["facts"], 1);
 
     // Keep the same work and review budgets across all three runs. The
-    // synthetic interval scopes the existing edge for this fixture only.
+    // The interval comes from the original assertion and committed closure.
     let closures = temp.path().join("closures");
     run_json(
         &[
@@ -1257,18 +1265,8 @@ fn relationship_inspection_follows_typed_relation_direction_before_and_after_com
         0,
     );
     let common = register("Independent Directory");
-    let mut dated: canon::temporal::relation::DirectedRelationFact =
+    let dated: canon::temporal::relation::DirectedRelationFact =
         serde_json::from_slice(&relation_bytes).unwrap();
-    dated.valid_time.start_at = Some("2026-03-01T00:00:00Z".into());
-    dated.valid_time.end_at = Some("2026-05-01T00:00:00Z".into());
-    dated.valid_time.start_bound = canon::temporal::relation::IntervalBoundary::Inclusive;
-    dated.valid_time.end_bound = canon::temporal::relation::IntervalBoundary::Exclusive;
-    let dated = canon::temporal::relation::finalize_relation(dated).unwrap();
-    fs::write(
-        &path,
-        format!("{}\n", serde_json::to_string(&dated).unwrap()),
-    )
-    .unwrap();
     let graph = temp.path().join("graph");
     run_json(
         &[
@@ -1352,6 +1350,23 @@ rules:
     assert_eq!(bridge["relation_id"], dated.relation_id);
     assert_eq!(bridge["closure_hash"], col("closure_hash"));
     assert_eq!(bridge["outcome_ref"], col("outcome_ref"));
+    let mut altered = dated.clone();
+    altered.valid_time.end_bound = canon::temporal::relation::IntervalBoundary::Inclusive;
+    let altered = canon::temporal::relation::finalize_relation(altered).unwrap();
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&altered).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        probe(&expanded)["relationship_discovery"]["eligible_pairs"],
+        0
+    );
+    fs::write(&path, &relation_bytes).unwrap();
+    assert_eq!(
+        probe(&expanded)["relationship_discovery"]["eligible_pairs"],
+        1
+    );
     fs::write(&path, "").unwrap();
     assert_eq!(
         probe(&expanded)["relationship_discovery"]["eligible_pairs"],

@@ -60,6 +60,16 @@ mod indexed {
             if !operation.is_empty() {
                 row["operation"] = json!(operation);
             }
+            if *id == "Parent second" {
+                row["primary_name"] = json!("Parent");
+                row["effective_from"] = json!("2025-01-01");
+                row["effective_to"] = json!("2025-06-01");
+                row["end_bound"] = json!("exclusive");
+            }
+            if *id == "Expired" {
+                row["effective_to"] = json!("2026-03-01");
+                row["end_bound"] = json!("exclusive");
+            }
             if id == &"malformed" {
                 row["effective_to"] = json!(20260301);
             }
@@ -99,6 +109,368 @@ mod indexed {
         manifest: &Path,
     ) -> canon::provider_sdk::ProviderSdkResult<canon::registry::provider_index::Snapshot> {
         refresh(database, manifest, &manifest.with_file_name("profile.yaml"))
+    }
+
+    #[test]
+    fn two_frozen_cuts_project_shared_keys_roles_and_vetoes_through_session_commit() {
+        use canon::providers::reconcile::*;
+        use canon::registry::projection::{FrozenSide, reconcile_frozen};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let left = package(
+            dir,
+            "alpha",
+            &[
+                ("Parent", "A", "B", ""),
+                ("Parent second", "A", "B", ""),
+                ("Name one", "C", "X", ""),
+                ("Other", "D", "Y", ""),
+            ],
+            None,
+        );
+        let right = package(
+            dir,
+            "beta",
+            &[
+                ("Child", "B", "Z", ""),
+                ("Name two", "C", "X", ""),
+                ("Distinct", "E", "Y", ""),
+            ],
+            None,
+        );
+        let mut input: Value = serde_json::from_slice(&fs::read(&right).unwrap()).unwrap();
+        let shared = input["origin_ids"].clone();
+        input["provider_manifest"]["provider_id"] = json!("pkg.neutral.second");
+        input["source_manifest"]["source_id"] = json!("second_directory");
+        input["origin_ids"] = json!(["second_directory"]);
+        fs::write(&right, input.to_string()).unwrap();
+        let map = |tag: &str, kind, left_field: &str, right_field: &str, role: Option<&str>| {
+            ProviderReconcileFieldMap {
+                map_id: format!("pkg.neutral:{tag}"),
+                evidence_kind: kind,
+                left_provider_id: "pkg.neutral.identity_provider".into(),
+                right_provider_id: "pkg.neutral.second".into(),
+                left_namespace: "key:id.synthetic.external".into(),
+                right_namespace: "key:id.synthetic.external".into(),
+                left_type_ref: "grain:organisation".into(),
+                right_type_ref: "grain:organisation".into(),
+                left_scope_id: "scope:subset-a".into(),
+                right_scope_id: "scope:subset-a".into(),
+                left_field_path: left_field.into(),
+                right_field_path: right_field.into(),
+                comparator: ReconcileFieldComparator::Exact,
+                relationship_term_id: role.map(String::from),
+            }
+        };
+        let declared = ProviderReconcilePackage {
+            version: provider_reconcile_schema_version().into(),
+            package_id: "pkg.neutral.crosswalk".into(),
+            package_version: "1.0.0".into(),
+            documentation: vec![],
+            field_maps: vec![
+                map(
+                    "identities",
+                    ReconcileEvidenceKind::ProposedIdentity,
+                    "native_id",
+                    "native_id",
+                    None,
+                ),
+                map(
+                    "parents",
+                    ReconcileEvidenceKind::ProposedRelationship,
+                    "entity_key",
+                    "native_id",
+                    Some("pkg.neutral:parent_of"),
+                ),
+                map(
+                    "distinct",
+                    ReconcileEvidenceKind::CannotLink,
+                    "entity_key",
+                    "entity_key",
+                    None,
+                ),
+            ],
+            evidence_policy: ProviderReconcileEvidencePolicy {
+                stale_after_days: 30,
+                unsafe_namespace_policy: UnsafeNamespacePolicy::Abstain,
+                unsafe_scope_policy: UnsafeScopePolicy::Abstain,
+                unsafe_type_policy: UnsafeTypePolicy::Abstain,
+                missing_link_policy: MissingLinkPolicy::Review,
+                one_to_many_policy: OneToManyPolicy::Review,
+                stale_link_policy: StaleLinkPolicy::Review,
+                conflict_policy: ConflictPolicy::Review,
+                registry_write_policy: RegistryWritePolicy::NeverImplicit,
+            },
+        };
+        let reconcile = |left: &Path, right: &Path, declared: &ProviderReconcilePackage| {
+            let digest = provider_reconcile_package_digest(declared).unwrap();
+            let maps: Vec<_> = declared
+                .field_maps
+                .iter()
+                .map(|map| ProviderReconcileMapRef {
+                    package_digest: digest.clone(),
+                    map_id: map.map_id.clone(),
+                })
+                .collect();
+            reconcile_frozen(
+                FrozenSide {
+                    manifest: left,
+                    profile: &left.with_file_name("profile.yaml"),
+                },
+                FrozenSide {
+                    manifest: right,
+                    profile: &right.with_file_name("profile.yaml"),
+                },
+                declared,
+                &maps,
+                2,
+            )
+        };
+        let project = |right: &Path| reconcile(&left, right, &declared).unwrap();
+        let independent = |label: &str, rows: &[(&str, &str, &str, &str)]| {
+            let path = package(dir, label, rows, None);
+            let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            manifest["provider_manifest"]["provider_id"] = json!("pkg.neutral.second");
+            manifest["source_manifest"]["source_id"] = json!("second_directory");
+            manifest["origin_ids"] = json!(["second_directory"]);
+            fs::write(&path, manifest.to_string()).unwrap();
+            path
+        };
+        let expired = independent("expired", &[("Expired", "C", "W", "")]);
+        let result = project(&expired);
+        assert_eq!(result.withheld["outside_validity"], 1);
+        assert!(result.observations.is_empty());
+        for count in [2, 3] {
+            let alternatives = [
+                ("Candidate", "C", "X", ""),
+                ("Second", "F", "X", ""),
+                ("Third", "G", "X", ""),
+            ];
+            let path = independent(&format!("alternatives-{count}"), &alternatives[..count]);
+            let result = project(&path);
+            assert_eq!(result.withheld["conflicting_link"], 1);
+            assert!(result.observations.is_empty());
+        }
+        let partner = independent("partner", &[("Partner", "X", "Z", "")]);
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&partner).unwrap()).unwrap();
+        let original = "id.synthetic.external";
+        let other = "id.synthetic.partner";
+        let read = |file: &str| {
+            fs::read_to_string(partner.with_file_name(file))
+                .unwrap()
+                .replace(original, other)
+        };
+        let profile = read("profile.yaml");
+        let source = read("source.jsonl");
+        let part = read("facts.jsonl").replace(
+            manifest["source_manifest"]["files"][0]["content_digest"]
+                .as_str()
+                .unwrap(),
+            &digest(source.as_bytes()),
+        );
+        for (file, bytes) in [
+            ("profile.yaml", &profile),
+            ("source.jsonl", &source),
+            ("facts.jsonl", &part),
+        ] {
+            fs::write(partner.with_file_name(file), bytes).unwrap();
+        }
+        manifest["profile_blake3"] = json!(digest(profile.as_bytes()));
+        manifest["source_manifest"]["files"][0]["content_digest"] =
+            json!(digest(source.as_bytes()));
+        manifest["source_manifest"]["files"][0]["bytes"] = json!(source.len());
+        manifest["parts"][0]["content_digest"] = json!(digest(part.as_bytes()));
+        manifest["parts"][0]["bytes"] = json!(part.len());
+        fs::write(&partner, manifest.to_string()).unwrap();
+        let mut crosswalk = declared.clone();
+        crosswalk.field_maps.truncate(1);
+        crosswalk.field_maps[0].right_namespace = format!("key:{other}");
+        crosswalk.field_maps[0].left_field_path = "entity_key".into();
+        let shared_field = reconcile(&left, &partner, &crosswalk).unwrap();
+        assert_eq!(shared_field.evidence.len(), 1);
+        assert_eq!(shared_field.evidence[0]["type"], "attribute_agreement");
+        let native = package(dir, "native", &[("Bare", "X", "A", "")], None);
+        let mut bare: Value = serde_json::from_slice(&fs::read(&native).unwrap()).unwrap();
+        let policy = fs::read_to_string(native.with_file_name("profile.yaml"))
+            .unwrap()
+            .replace("entity_key", "identifier_value");
+        bare["profile_blake3"] = json!(digest(policy.as_bytes()));
+        fs::write(native.with_file_name("profile.yaml"), policy).unwrap();
+        fs::write(&native, bare.to_string()).unwrap();
+        crosswalk.field_maps[0].left_field_path = "identifier_value".into();
+        assert!(reconcile(&native, &partner, &crosswalk).is_err());
+        let mut unsafe_map = declared.clone();
+        unsafe_map.field_maps[0].left_field_path = "jurisdiction".into();
+        unsafe_map.field_maps[0].right_field_path = "jurisdiction".into();
+        assert!(reconcile(&left, &right, &unsafe_map).is_err());
+        let deleted = package(dir, "deleted", &[("Former", "C", "X", "delete")], None);
+        assert!(reconcile(&deleted, &right, &declared).is_err());
+        let conflicting = project(&right);
+        assert!(conflicting.evidence.iter().all(|e| e["type"] != "same_key"));
+        assert_eq!(conflicting.withheld["conflicting_link"], 2);
+        let mut right_input = input.clone();
+        right_input["origin_ids"] = shared;
+        fs::write(&right, right_input.to_string()).unwrap();
+        let copied = project(&right);
+        assert!(copied.evidence.is_empty() && copied.observations.is_empty());
+        assert_eq!(copied.withheld["shared_origin"], 4);
+        fs::write(&right, input.to_string()).unwrap();
+        let second = independent(
+            "fresh",
+            &[
+                ("Child", "B", "Z", ""),
+                ("Name two", "C", "W", ""),
+                ("Distinct", "E", "Y", ""),
+            ],
+        );
+        let projected = project(&second);
+        assert_eq!(projected.evidence.len(), 4);
+        assert_eq!(projected.observations.len(), 7);
+        for kind in ["same_key", "related", "distinct"] {
+            assert_eq!(
+                projected
+                    .evidence
+                    .iter()
+                    .filter(|e| e["type"] == kind)
+                    .count(),
+                if kind == "related" { 2 } else { 1 }
+            );
+        }
+        for (file, rows) in [
+            ("observations.jsonl", &projected.observations),
+            ("evidence.jsonl", &projected.evidence),
+        ] {
+            let data: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            fs::write(dir.join(file), data).unwrap();
+        }
+        fs::write(dir.join("rules.yaml"),"version: canon.entity.session.rules.v1\nkeys:\n  authoritative: [id.synthetic.external]\ntier_a:\n  evidence_types: [same_key, asserted_alias]\ntier_b:\n  eligible_evidence_types: [attribute_agreement]\n  min_distinct_evidence_types: 2\n  min_distinct_lineages: 2\nstandalone:\n  mint_when_authoritative_key: true\n").unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_canon"))
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?} {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        run(&[
+            "session",
+            "init",
+            "--registry",
+            "registry",
+            "--registry-id",
+            "firms",
+            "--prefix",
+            "ORG",
+            "--zero-pad",
+            "3",
+            "--goal",
+            "Frozen identity",
+            "--work-dir",
+            "session",
+        ]);
+        assert_eq!(
+            run(&["session", "ingest", "session", "observations.jsonl"])["accepted"],
+            7
+        );
+        assert_eq!(
+            run(&["session", "assert", "session", "evidence.jsonl"])["accepted"],
+            4
+        );
+        let solve = run(&["session", "solve", "session", "--rules", "rules.yaml"]);
+        assert_eq!(solve["summary"]["cluster_count"], 5, "{solve}");
+        assert_eq!(solve["summary"]["relations"], 2);
+        let committed = run(&["session", "commit", "session", "--next-version", "0.1.0"]);
+        assert_eq!(committed["relations_written"], 2);
+        assert_eq!(committed["cannot_link_written"], 1);
+        let relations = fs::read_to_string(dir.join("registry/relations.jsonl")).unwrap();
+        let periods: Vec<Value> = relations
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(periods.len(), 2);
+        assert_eq!(periods[0]["subject"], periods[1]["subject"]);
+        assert!(
+            periods
+                .iter()
+                .any(|p| p["valid_time"]["end_at"] == "2025-06-01T00:00:00Z"
+                    && p["valid_time"]["end_bound"] == "exclusive")
+        );
+        run(&[
+            "session",
+            "export",
+            "session",
+            "--format",
+            "evidence-closure",
+            "--out",
+            "closures",
+        ]);
+        fs::write(dir.join("lookup.jsonl"),"{\"name\":\"Name one\"}\n{\"name\":\"Name two\"}\n{\"name\":\"Other\"}\n{\"name\":\"Distinct\"}\n").unwrap();
+        let result = run(&[
+            "lookup.jsonl",
+            "--registry",
+            "registry",
+            "--column",
+            "name",
+            "--explicit",
+            "--plain-json-values",
+            "--no-witness",
+        ]);
+        let ids: std::collections::BTreeMap<_, _> = result["mappings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["input"].as_str().unwrap(),
+                    m["canonical_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(ids["Name one"], ids["Name two"]);
+        assert_ne!(ids["Other"], ids["Distinct"]);
+        run(&[
+            "session",
+            "init",
+            "--registry",
+            "registry",
+            "--registry-id",
+            "firms",
+            "--goal",
+            "Day two",
+            "--work-dir",
+            "later",
+        ]);
+        run(&["session", "ingest", "later", "observations.jsonl"]);
+        // A fresh session gets only the competing claim. The original veto
+        // must survive publication in registry memory.
+        let veto = projected
+            .evidence
+            .iter()
+            .find(|e| e["type"] == "distinct")
+            .unwrap();
+        let alias = json!({"left":veto["left"],"right":veto["right"],"type":"asserted_alias",
+            "basis":{"rule":"reviewer claims same firm"},"asserted_by":"human:reviewer",
+            "source":{"channel":"review","id":"reviewer"}});
+        fs::write(dir.join("competing.jsonl"), format!("{alias}\n")).unwrap();
+        run(&["session", "assert", "later", "competing.jsonl"]);
+        let later = run(&["session", "solve", "later", "--rules", "rules.yaml"]);
+        assert_eq!(later["summary"]["contradiction"], 1, "{later}");
+        assert_eq!(
+            later["contradictions"][0]["reason"], "registry_cannot_link",
+            "{later}"
+        );
+        println!(
+            "comparisons={} reviews={} selected={} published={}",
+            projected.report.comparisons,
+            projected.report.review_states.len(),
+            projected.evidence.len(),
+            ids.len()
+        );
     }
 
     #[test]

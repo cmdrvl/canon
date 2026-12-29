@@ -1532,6 +1532,7 @@
     { "id": "canon.entity.session.entity-types.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.relations.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.entity.session.issuance.v1", "family": "entity", "action": "preserve", "source_path": "src/session/mod.rs" },
+    { "id": "canon.entity.session.accounting_consolidation.v1", "family": "entity", "action": "preserve", "source_path": "src/session/mod.rs" },
     { "id": "canon.session.registries.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.session.scoped_conflict.v1", "family": "entity", "action": "preserve" },
     { "id": "canon.session.adjudications.v1", "family": "entity", "action": "preserve" },

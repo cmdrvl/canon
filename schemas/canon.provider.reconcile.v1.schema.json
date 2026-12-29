@@ -199,7 +199,8 @@
       "missing_link",
       "one_to_many",
       "stale_link",
-      "conflicting_link"
+      "conflicting_link",
+      "fanout_exceeded"
     ],
     "evidence_kinds": [
       "proposed_identity",

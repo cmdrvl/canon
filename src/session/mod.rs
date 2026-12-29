@@ -260,6 +260,7 @@ pub struct SessionCommitRelation {
 /// role relations (`roles`), under names not in this list.
 pub const SESSION_RELATIONS: &[&str] = &[
     "issued_by",
+    "ultimate_parent_of",
     "part_of",
     "owned_by",
     "managed_by",
@@ -2715,6 +2716,8 @@ fn session_relation_statement(fact: &DirectedRelationFact) -> Result<Option<Vec<
     };
     if ![
         "canon.entity.session.relations",
+        "canon.entity.session.issuance",
+        "canon.entity.session.accounting_consolidation",
         party::PARTY_RELATION_VOCABULARY,
         DECLARED_ROLE_VOCABULARY,
     ]
@@ -2819,6 +2822,14 @@ fn build_relation_fact(
             vocabulary: "canon.entity.session.issuance".to_string(),
             value: relation.relation.clone(),
         }
+    } else if relation.relation == "ultimate_parent_of" {
+        RelationKindRef::Extension {
+            package_digest: hash_bytes(
+                b"canon.entity.session.accounting_consolidation.v1:ultimate_parent_of",
+            ),
+            vocabulary: "canon.entity.session.accounting_consolidation".to_string(),
+            value: relation.relation.clone(),
+        }
     } else if relation.declared_role {
         RelationKindRef::Extension {
             package_digest: declared_role_package_digest(&relation.relation)?,
@@ -2844,6 +2855,7 @@ fn build_relation_fact(
             | "owned_by"
             | "managed_by"
             | "parent_of"
+            | "ultimate_parent_of"
             | "successor_of"
             | "located_on"
             | "contains_unit"
@@ -2861,7 +2873,6 @@ fn build_relation_fact(
         evidence_ids.dedup();
         Some(evidence_ids.join(","))
     };
-    let observed_at = relation.valid_time.start_at.clone();
     Ok(Some(DirectedRelationFact {
         version: crate::temporal::relation::relation_schema_version().to_string(),
         relation_id: String::new(),
@@ -2880,14 +2891,18 @@ fn build_relation_fact(
             source_system: "canon.entity.session".to_string(),
             locator: format!("session:{session_id}:relation"),
             fragment,
-            observed_at,
+            observed_at: None,
             outcome_ref: closure.map(|closure| closure.outcome_ref.clone()),
             closure_hash: closure.map(|closure| closure.closure_hash.clone()),
         },
         policy_ref: "canon.entity.session.relations.v1".to_string(),
         constraints: RelationCardinalityConstraints {
             max_objects_per_subject: None,
-            max_subjects_per_object: None,
+            max_subjects_per_object: matches!(
+                relation.relation.as_str(),
+                "parent_of" | "ultimate_parent_of"
+            )
+            .then_some(1),
             overlap_policy: RelationOverlapPolicy::Allow,
             cycle_policy,
         },
@@ -2913,21 +2928,30 @@ fn relation_closure(
     let Some(object_id) = relation_endpoint_id(&relation.object, minted_by_cluster) else {
         return Ok(None);
     };
-    let start = relation.valid_time.start_at.clone().unwrap_or_default();
-    let subject = format!("{subject_id}|{}|{object_id}|{start}", relation.relation);
+    let mut subject = format!("{subject_id}|{}|{object_id}|", relation.relation);
+    let mut decision = json!({
+        "rule": "related_evidence",
+        "relation": relation.relation,
+        "subject_id": subject_id,
+        "object_id": object_id,
+        "valid_from": relation.valid_time.start_at,
+    });
+    if relation.valid_time.start_at.is_some() || relation.valid_time.end_at.is_some() {
+        let interval = crate::temporal::relation::normalize_interval(
+            relation.valid_time.clone(),
+            "valid_time",
+        )
+        .map_err(|error| relation_refusal(error.to_string(), false))?;
+        decision["valid_time"] = json!(interval);
+        subject.push_str(&hash_bytes(decision["valid_time"].to_string().as_bytes()));
+    }
     let closure = crate::entity::session_provenance::build_outcome_closure(
         crate::entity::session_provenance::OutcomeClosureInput {
             kind: "relation",
             subject: &subject,
             registry_id,
             rules_hash,
-            decision: json!({
-                "rule": "related_evidence",
-                "relation": relation.relation,
-                "subject_id": subject_id,
-                "object_id": object_id,
-                "valid_from": relation.valid_time.start_at,
-            }),
+            decision,
             observations: relation.observations.clone(),
             evidence_ids: relation.evidence_ids.clone(),
         },
@@ -3461,6 +3485,7 @@ fn compile_short_assertion(
                 "issued_by"
                     | "part_of"
                     | "parent_of"
+                    | "ultimate_parent_of"
                     | "successor_of"
                     | "affiliate_of"
                     | "co_borrower_of"
@@ -3477,6 +3502,16 @@ fn compile_short_assertion(
                 ));
             }
             let subject = required_basis_string(basis, "subject", line_number)?;
+            if let Some(value) = basis.get("valid_time") {
+                crate::temporal::relation::parse_valid_time(value).map_err(|error| {
+                    AssertionRowError::new(
+                        line_number,
+                        "invalid_valid_time",
+                        error.to_string(),
+                        "basis.valid_time",
+                    )
+                })?;
+            }
             if subject != left_id && subject != right_id {
                 return Err(AssertionRowError::new(
                     line_number,

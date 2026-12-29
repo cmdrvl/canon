@@ -376,8 +376,7 @@ struct EdgeFacts {
     evidence_ids: BTreeSet<String>,
     obs_ids: BTreeSet<String>,
     hits: Vec<EdgeEvidenceHit>,
-    relation: BTreeSet<String>,
-    relation_subject: BTreeMap<String, String>,
+    relation: BTreeMap<(String, String, TimeInterval), BTreeSet<String>>,
     positive: bool,
     variant_of_incumbent: bool,
     /// A variant only once legal suffixes are stripped, where another committed
@@ -1002,16 +1001,19 @@ fn compute_solve(
         }
         if RELATION_TYPES.contains(&evidence_type.as_str()) {
             let relation = relation_value(&record);
-            facts.relation.insert(relation.clone());
-            facts.relation_subject.entry(relation).or_insert_with(|| {
-                relation_subject_node(
-                    &record,
-                    left_target_id,
-                    right_target_id,
-                    &left_node,
-                    &right_node,
-                )
-            });
+            let subject = relation_subject_node(
+                &record,
+                left_target_id,
+                right_target_id,
+                &left_node,
+                &right_node,
+            );
+            let period = relation_valid_time(&record)?.unwrap_or_default();
+            facts
+                .relation
+                .entry((relation, subject, period))
+                .or_default()
+                .insert(record.evidence_id.clone());
         }
         facts.hits.push(hit_for_type(&evidence_type, &record));
     }
@@ -1729,53 +1731,41 @@ fn compute_solve(
         .values()
         .filter(|facts| !facts.relation.is_empty())
         .flat_map(|facts| {
-            facts.relation.iter().map(|relation| SessionSolveRelation {
-                left_surface: nodes
-                    .get(&facts.left)
-                    .map(|node| node.surface.clone())
-                    .unwrap_or_default(),
-                right_surface: nodes
-                    .get(&facts.right)
-                    .map(|node| node.surface.clone())
-                    .unwrap_or_default(),
-                subject_surface: nodes
-                    .get(facts.relation_subject.get(relation).unwrap_or(&facts.left))
-                    .map(|node| node.surface.clone())
-                    .unwrap_or_default(),
-                object_surface: nodes
-                    .get(
-                        if facts
-                            .relation_subject
-                            .get(relation)
-                            .is_some_and(|subject| subject == &facts.right)
-                        {
-                            &facts.left
-                        } else {
-                            &facts.right
-                        },
-                    )
-                    .map(|node| node.surface.clone())
-                    .unwrap_or_default(),
-                relation: relation.clone(),
-                evidence_ids: facts.evidence_ids.iter().cloned().collect(),
-                subject_entity_type: node_entity_type(
-                    facts.relation_subject.get(relation).unwrap_or(&facts.left),
-                ),
-                object_entity_type: node_entity_type(
-                    if facts
-                        .relation_subject
-                        .get(relation)
-                        .is_some_and(|subject| subject == &facts.right)
-                    {
+            facts
+                .relation
+                .iter()
+                .map(|((relation, subject, period), evidence)| {
+                    let object = if subject == &facts.right {
                         &facts.left
                     } else {
                         &facts.right
-                    },
-                ),
-                object_external_id: None,
-                valid_time: TimeInterval::default(),
-                declared_role: false,
-            })
+                    };
+                    SessionSolveRelation {
+                        left_surface: nodes
+                            .get(&facts.left)
+                            .map(|node| node.surface.clone())
+                            .unwrap_or_default(),
+                        right_surface: nodes
+                            .get(&facts.right)
+                            .map(|node| node.surface.clone())
+                            .unwrap_or_default(),
+                        subject_surface: nodes
+                            .get(subject)
+                            .map(|node| node.surface.clone())
+                            .unwrap_or_default(),
+                        object_surface: nodes
+                            .get(object)
+                            .map(|node| node.surface.clone())
+                            .unwrap_or_default(),
+                        relation: relation.clone(),
+                        evidence_ids: evidence.iter().cloned().collect(),
+                        subject_entity_type: node_entity_type(subject),
+                        object_entity_type: node_entity_type(object),
+                        object_external_id: None,
+                        valid_time: period.clone(),
+                        declared_role: false,
+                    }
+                })
         })
         .collect::<Vec<_>>();
     relations.extend(role_relations);
@@ -1784,6 +1774,7 @@ fn compute_solve(
             .cmp(&right.subject_surface)
             .then_with(|| left.object_surface.cmp(&right.object_surface))
             .then_with(|| left.relation.cmp(&right.relation))
+            .then_with(|| left.valid_time.cmp(&right.valid_time))
             .then_with(|| left.evidence_ids.cmp(&right.evidence_ids))
     });
     relations.dedup();
@@ -5425,6 +5416,29 @@ pub(super) fn relation_value(record: &crate::entity::evidence_ir::EvidenceRecord
             })
         })
         .unwrap_or_else(|| record.reason_code.clone())
+}
+
+pub(super) fn relation_valid_time(
+    record: &EvidenceRecord,
+) -> Result<Option<TimeInterval>, Refusal> {
+    let raw = if let Some(raw) = basis_object(record).and_then(|basis| basis.get("valid_time")) {
+        json!(raw)
+    } else if let Some(scope) = record
+        .temporal_scope
+        .as_ref()
+        .filter(|scope| scope.start_at.is_some() || scope.end_at.is_some())
+    {
+        json!({"start_at": scope.start_at, "end_at": scope.end_at})
+    } else {
+        return Ok(None);
+    };
+    crate::temporal::relation::parse_valid_time(&raw).map(Some).map_err(|error| {
+        solve_refusal(
+            error.to_string(),
+            json!({"reason":"invalid_valid_time","evidence_id":record.evidence_id,"writes_performed":false}),
+            "Correct the relationship interval and rerun canon session solve",
+        )
+    })
 }
 
 pub(super) fn relation_subject_node(

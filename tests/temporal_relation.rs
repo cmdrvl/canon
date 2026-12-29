@@ -1,10 +1,7 @@
 #![forbid(unsafe_code)]
 
-#[path = "../src/temporal/relation.rs"]
-mod relation;
-
-use relation::{
-    CoreEntityTypeClass, CoreRelationClass, DirectedRelationFact, IntervalBoundary,
+use canon::temporal::relation::{
+    self, CoreEntityTypeClass, CoreRelationClass, DirectedRelationFact, IntervalBoundary,
     RelationCardinalityConstraints, RelationCyclePolicy, RelationEntityTypeRef, RelationErrorCode,
     RelationIdentityImplication, RelationIdentityImplicationMode, RelationKindRef,
     RelationOverlapPolicy, RelationProvenance, RelationReview, ReviewDisposition, TimeInterval,

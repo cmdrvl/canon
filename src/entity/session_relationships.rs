@@ -112,8 +112,12 @@ impl Bridge {
             && decision["relation"] == relation
             && decision["subject_id"] == fact.subject.identity_id
             && decision["object_id"] == fact.object.identity_id
-            && (decision["valid_from"].is_null()
-                || decision["valid_from"] == json!(fact.valid_time.start_at))
+            && decision["valid_from"] == json!(fact.valid_time.start_at)
+            && (if fact.valid_time.start_at.is_none() && fact.valid_time.end_at.is_none() {
+                decision.get("valid_time").is_none()
+            } else {
+                decision["valid_time"] == json!(fact.valid_time)
+            })
             && manifest["evidence_ids"] == json!(fragment.split(',').collect::<Vec<_>>())
             && manifest["observations"]
                 .as_array()
@@ -1401,24 +1405,20 @@ fn related_assertions(
             } else {
                 BoundEndpoint::unseen("unknown", "unbound")
             };
-            let validity = record
-                .temporal_scope
-                .as_ref()
-                .map_or(Validity::Unknown, |scope| {
-                    if scope.start_at.is_some() || scope.end_at.is_some() {
-                        Validity::Interval {
-                            interval: TimeInterval {
-                                start_at: scope.start_at.clone(),
-                                end_at: scope.end_at.clone(),
-                                ..TimeInterval::default()
-                            },
+            let validity = if let Some(interval) = super::session::relation_valid_time(record)? {
+                Validity::Interval { interval }
+            } else {
+                record
+                    .temporal_scope
+                    .as_ref()
+                    .map_or(Validity::Unknown, |scope| {
+                        if let Some(at) = &scope.as_of {
+                            Validity::Instant { at: at.clone() }
+                        } else {
+                            Validity::Unknown
                         }
-                    } else if let Some(at) = &scope.as_of {
-                        Validity::Instant { at: at.clone() }
-                    } else {
-                        Validity::Unknown
-                    }
-                });
+                    })
+            };
             let provenance = if neighbor.status == "restricted" {
                 json!({"evidence_id": record.evidence_id, "sensitivity": "restricted"})
             } else {

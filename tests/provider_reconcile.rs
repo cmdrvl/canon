@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "../src/providers/reconcile.rs"]
-mod reconcile;
-
-use reconcile::{
+use canon::providers::reconcile::{
     CANON_PROVIDER_RECONCILE_VERSION, ConflictPolicy, MissingLinkPolicy, OneToManyPolicy,
     ProviderNativeRecord, ProviderReconcileDocumentationRef, ProviderReconcileErrorCode,
     ProviderReconcileEvidencePolicy, ProviderReconcileFieldMap, ProviderReconcileMapRef,
@@ -12,7 +9,7 @@ use reconcile::{
     ReconcileReviewStateKind, RegistryWritePolicy, StaleLinkPolicy, UnsafeNamespacePolicy,
     UnsafeScopePolicy, UnsafeTypePolicy, canonical_package_bytes, finalize_package,
     package_compatibility, provider_reconcile_package_digest, provider_reconcile_schema_version,
-    reconcile_records, resolve_map_ref, simulate_reconciliation_impact,
+    reconcile_bounded, reconcile_records, resolve_map_ref, simulate_reconciliation_impact,
     validate_package_for_execution,
 };
 use serde_json::Value;
@@ -48,7 +45,8 @@ fn schema_declares_evidence_only_cross_provider_boundary() {
             "missing_link",
             "one_to_many",
             "stale_link",
-            "conflicting_link"
+            "conflicting_link",
+            "fanout_exceeded"
         ])
     );
     assert_eq!(
@@ -70,11 +68,52 @@ fn declared_field_maps_emit_typed_evidence_abstentions_and_review_states_determi
     assert_eq!(canonical_json(&first), canonical_json(&second));
     assert!(first.registry_write_intents.is_empty());
 
+    // Enumerate every matching pair independently of the index, including
+    // candidates that were withheld for stale dates or incompatible scope.
+    let mut expected = BTreeSet::new();
+    for map in &package.field_maps {
+        for left in &input.left_records {
+            for right in &input.right_records {
+                if left.provider_id == map.left_provider_id
+                    && right.provider_id == map.right_provider_id
+                    && left.fields.contains_key(&map.left_field_path)
+                    && left.fields.get(&map.left_field_path)
+                        == right.fields.get(&map.right_field_path)
+                {
+                    expected.insert((&map.map_id, &left.native_id, &right.native_id));
+                }
+            }
+        }
+    }
+    let mut actual = BTreeSet::new();
+    for row in &first.evidence {
+        actual.insert((&row.map_id, &row.left.native_id, &row.right.native_id));
+    }
+    for row in &first.abstentions {
+        actual.insert((&row.map_id, &row.left.native_id, &row.right.native_id));
+    }
+    for row in &first.review_states {
+        for candidate in &row.right_candidates {
+            actual.insert((&row.map_id, &row.left.native_id, &candidate.native_id));
+        }
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(first.comparisons, expected.len());
+
     let impact = simulate_reconciliation_impact(&first);
     assert_eq!(impact.proposed_identity, 2);
     assert_eq!(impact.proposed_relationship, 1);
     assert_eq!(impact.cannot_link, 1);
-    assert_eq!(impact.review_states, 4);
+    assert_eq!(impact.review_states, 16);
+    assert_eq!(
+        first
+            .review_states
+            .iter()
+            .filter(|r| r.match_value.is_empty()
+                && r.state_kind == ReconcileReviewStateKind::MissingLink)
+            .count(),
+        12
+    );
     assert_eq!(impact.abstentions, 2);
 
     let evidence_kinds = first
@@ -148,6 +187,75 @@ fn declared_field_maps_emit_typed_evidence_abstentions_and_review_states_determi
     assert!(first.abstentions.iter().any(|abstention| {
         abstention.kind == ReconcileAbstentionKind::Scope && abstention.match_value == "600"
     }));
+}
+
+#[test]
+fn indexed_matches_bound_hot_keys_and_keep_unsafe_pairs_reviewable() {
+    let mut package = sample_package();
+    package.field_maps.truncate(1);
+    let digest = provider_reconcile_package_digest(&package).unwrap();
+    let refs = &map_refs(&digest)[..1];
+    let mut input = sample_input();
+    let left = input.left_records[0].clone();
+    let right = input
+        .right_records
+        .iter()
+        .find(|r| r.fields.get("provider_key").is_some_and(|k| k == "100"))
+        .unwrap()
+        .clone();
+    input.left_records = vec![left.clone(), left.clone()];
+    input.right_records = vec![right.clone(), right.clone()];
+    for i in 0..4096 {
+        let mut other = right.clone();
+        other.native_id = format!("other-{i}");
+        other
+            .fields
+            .insert("provider_key".into(), format!("cold-{i}"));
+        input.right_records.push(other);
+    }
+    let one = reconcile_bounded(&package, refs, &input, 1).unwrap();
+    assert_eq!(one.indexed_rows, 4098);
+    assert_eq!(one.comparisons, 1);
+    assert_eq!(one.evidence.len(), 1);
+    assert_eq!(one.evidence[0].right.native_id, right.native_id);
+    let mut reversed = package.clone();
+    let map = &mut reversed.field_maps[0];
+    std::mem::swap(&mut map.left_field_path, &mut map.right_field_path);
+    let rev_digest = provider_reconcile_package_digest(&reversed).unwrap();
+    let reversed_keys = reconcile_records(&reversed, &map_refs(&rev_digest)[..1], &input).unwrap();
+    assert!(reversed_keys.evidence.is_empty());
+    assert_eq!(reversed_keys.comparisons, 0);
+    assert!(reconcile_records(&reversed, refs, &input).is_err());
+    let mut alternative = right.clone();
+    alternative.native_id = "another".into();
+    input.right_records.push(alternative.clone());
+    let capped = reconcile_bounded(&package, refs, &input, 1).unwrap();
+    assert_eq!(capped.comparisons, 0);
+    assert!(capped.evidence.is_empty());
+    assert_eq!(
+        capped.review_states[0].state_kind,
+        ReconcileReviewStateKind::FanoutExceeded
+    );
+    assert!(capped.review_states[0].right_candidates.is_empty());
+    let two = reconcile_bounded(&package, refs, &input, 2).unwrap();
+    assert_eq!(two.comparisons, 2);
+    assert_eq!(two.review_states[0].right_candidates.len(), 2);
+    assert!(two.evidence.is_empty());
+    alternative.observed_at = "2027-01-01".into();
+    input.right_records = vec![right.clone(), alternative];
+    let future = reconcile_records(&package, refs, &input).unwrap();
+    assert!(future.evidence.is_empty());
+    assert_eq!(future.review_states[0].right_candidates.len(), 2);
+    input.right_records = vec![right.clone()];
+    input.right_records[0]
+        .fields
+        .insert("jurisdiction".into(), "GB".into());
+    let foreign = reconcile_records(&package, refs, &input).unwrap();
+    assert!(foreign.evidence.is_empty());
+    assert_eq!(foreign.abstentions[0].kind, ReconcileAbstentionKind::Scope);
+    package.field_maps[0].left_field_path = "native_id".into();
+    package.field_maps[0].right_field_path = "native_id".into();
+    assert!(finalize_package(package).is_err());
 }
 
 #[test]
