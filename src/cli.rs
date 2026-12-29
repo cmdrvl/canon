@@ -1306,6 +1306,8 @@ pub enum RegistrySubcommand {
     Search(RegistrySearchCli),
     /// Match cached OpenFIGI candidates and emit evidence for an existing session
     SearchEvidence(RegistrySearchEvidenceCli),
+    /// Refresh an offline provider index or query a pinned snapshot
+    ProviderIndex(RegistryProviderIndexCli),
     /// Check registry health before production use
     Lint(RegistryLintCli),
     /// List registry providers available for materialization or candidate search
@@ -2542,6 +2544,36 @@ pub struct RegistrySearchCli {
     /// OpenFIGI option such as currency=USD or max_pages=10
     #[arg(long, value_name = "KEY=VALUE")]
     pub provider_config: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RegistryProviderIndexCli {
+    /// Dedicated SQLite database for one source, scope and selector
+    #[arg(long)]
+    pub database: PathBuf,
+    /// Full provider manifest or ordered delta, for refresh
+    #[arg(
+        long,
+        conflicts_with = "snapshot",
+        requires = "profile",
+        required_unless_present = "snapshot"
+    )]
+    pub input_manifest: Option<PathBuf>,
+    /// Profile pinned by the input manifest
+    #[arg(long, requires = "input_manifest")]
+    pub profile: Option<PathBuf>,
+    /// Expected snapshot digest for a read-only query
+    #[arg(long, required_unless_present = "input_manifest")]
+    pub snapshot: Option<String>,
+    /// Normalized identifier in the declared namespace
+    #[arg(long, requires="snapshot", conflicts_with="candidate", required_unless_present_any=["input_manifest","candidate"])]
+    pub key: Option<String>,
+    /// Exact value of the declared candidate field
+    #[arg(long, requires = "snapshot")]
+    pub candidate: Option<String>,
+    /// Refuse to emit a partial candidate set above this size
+    #[arg(long, default_value_t = 100)]
+    pub max_fanout: usize,
 }
 
 #[derive(Args, Debug, Clone)]

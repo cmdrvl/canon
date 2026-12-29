@@ -242,6 +242,12 @@ pub(crate) fn project(
             "incomplete verification",
         ));
     };
+    if package.input.delta.is_some() {
+        return Err(ProviderSdkError::new(
+            Code::CheckpointConflict,
+            "a delta requires its pinned base snapshot",
+        ));
+    }
     let mapping = package
         .projection
         .as_ref()

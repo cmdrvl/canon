@@ -19,6 +19,358 @@ use std::collections::BTreeMap;
 const SCHEMA_JSON: &str = include_str!("../schemas/canon.provider.manifest.v1.schema.json");
 const MODULE_SOURCE: &str = include_str!("../src/provider_sdk.rs");
 
+mod indexed {
+    use canon::registry::provider_index::{Reader, Selector, refresh};
+    use serde_json::{Value, json};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    fn digest(bytes: &[u8]) -> String {
+        format!("blake3:{}", blake3::hash(bytes))
+    }
+
+    fn package(
+        root: &Path,
+        revision: &str,
+        records: &[(&str, &str, &str, &str)],
+        delta: Option<(&str, u64)>,
+    ) -> PathBuf {
+        let dir = root.join(revision);
+        fs::create_dir(&dir).unwrap();
+        let mut input: Value = serde_json::from_str(include_str!(
+            "fixtures/providers/neutral-identity/portable/input.json"
+        ))
+        .unwrap();
+        let profile = include_bytes!("fixtures/providers/neutral-identity/portable/profile.yaml");
+        fs::write(dir.join("profile.yaml"), profile).unwrap();
+        input["source_manifest"]["source_revision"] = json!(revision);
+        if let Some((previous, sequence)) = delta {
+            input["delta"] =
+                json!({"previous":previous,"sequence":sequence,"deletion":"explicit_tombstone"});
+        }
+        let mut source = String::new();
+        let mut facts = Vec::new();
+        for (index, (id, key, candidate, operation)) in records.iter().enumerate() {
+            let mut row = json!({"record_id":id,"record_kind":"identity_profile","cohort":"subset-a",
+                "entity_key":candidate,"primary_name":id,"identifier_namespace":"id.synthetic.external",
+                "identifier_value":key,"as_of":"2026-03-01","veto":"false","effective_from":"2026-02-01"});
+            if !operation.is_empty() {
+                row["operation"] = json!(operation);
+            }
+            source.push_str(&row.to_string());
+            source.push('\n');
+            row["value"] = json!(key);
+            facts.push(json!({"fact_key":id,"fact_schema":input["provider_manifest"]["mapping"]["fact_schema"],
+                "locator":{"source_path":"source.jsonl","line_number":index+1,"record_ordinal":index+1,"field_path":"identifier_value"},
+                "fields":row}));
+        }
+        let source_digest = digest(source.as_bytes());
+        let mut rows = String::new();
+        for mut fact in facts {
+            fact["source_digest"] = json!(source_digest);
+            rows.push_str(&fact.to_string());
+            rows.push('\n');
+        }
+        input["source_manifest"]["files"][0]["content_digest"] = json!(source_digest);
+        input["source_manifest"]["files"][0]["bytes"] = json!(source.len());
+        input["parts"] = json!([{"path":"facts.jsonl","records":records.len(),"bytes":rows.len(),"content_digest":digest(rows.as_bytes())}]);
+        let limits = &mut input["provider_manifest"]["limits"];
+        limits["max_rows"] = json!(records.len().max(64));
+        limits["max_facts"] = json!(records.len().max(64));
+        limits["max_input_bytes"] = json!(source.len() + rows.len());
+        fs::write(dir.join("source.jsonl"), source).unwrap();
+        fs::write(dir.join("facts.jsonl"), rows).unwrap();
+        let manifest = dir.join("input.json");
+        fs::write(&manifest, input.to_string()).unwrap();
+        manifest
+    }
+
+    fn install(
+        database: &Path,
+        manifest: &Path,
+    ) -> canon::provider_sdk::ProviderSdkResult<canon::registry::provider_index::Snapshot> {
+        refresh(database, manifest, &manifest.with_file_name("profile.yaml"))
+    }
+
+    #[test]
+    fn provider_index_preserves_old_readers_and_rejects_gaps_and_partial_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = dir.join("index.sqlite");
+        let original = package(
+            dir,
+            "original",
+            &[
+                ("one", "A", "shared", ""),
+                ("two", "A", "shared", ""),
+                ("three", "C", "untouched", ""),
+            ],
+            None,
+        );
+        let first = install(&db, &original).unwrap();
+        let cached = install(&db, &original).unwrap();
+        assert!(cached.cache_hit);
+        assert_eq!(cached.changed_records, 0);
+        assert_eq!(cached.changed_parts, 0);
+        let old = Reader::open(&db, &first.snapshot).unwrap();
+        assert_eq!(old.lookup(Selector::Key("A"), 2).unwrap().facts.len(), 2);
+        let change = [
+            ("one", "B", "new", "upsert"),
+            ("two", "A", "shared", "delete"),
+        ];
+        let gap = package(dir, "gap", &change, Some((&first.snapshot, 2)));
+        assert!(install(&db, &gap).is_err());
+        let broken = package(
+            dir,
+            "broken",
+            &[change[0], ("unknown", "A", "shared", "delete")],
+            Some((&first.snapshot, 1)),
+        );
+        assert!(install(&db, &broken).is_err());
+        let intact = Reader::open(&db, &first.snapshot).unwrap();
+        assert_eq!(intact.lookup(Selector::Key("A"), 2).unwrap().facts.len(), 2);
+        assert!(
+            intact
+                .lookup(Selector::Key("B"), 2)
+                .unwrap()
+                .facts
+                .is_empty()
+        );
+        let update = package(dir, "update", &change, Some((&first.snapshot, 1)));
+        #[cfg(debug_assertions)]
+        {
+            let status = Command::new(env!("CARGO_BIN_EXE_canon"))
+                .current_dir(dir)
+                .args([
+                    "registry",
+                    "provider-index",
+                    "--database",
+                    "index.sqlite",
+                    "--input-manifest",
+                    "update/input.json",
+                    "--profile",
+                    "update/profile.yaml",
+                ])
+                .env("CANON_TEST_INTERRUPT_PROVIDER_INDEX", "before_commit")
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(86));
+            let restarted = Reader::open(&db, &first.snapshot).unwrap();
+            assert_eq!(
+                restarted.lookup(Selector::Key("A"), 2).unwrap().facts.len(),
+                2
+            );
+            assert!(
+                restarted
+                    .lookup(Selector::Key("B"), 2)
+                    .unwrap()
+                    .facts
+                    .is_empty()
+            );
+        }
+        let next = std::thread::scope(|scope| {
+            let one = scope.spawn(|| install(&db, &update).unwrap());
+            let two = scope.spawn(|| install(&db, &update).unwrap());
+            let a = one.join().unwrap();
+            let b = two.join().unwrap();
+            assert_eq!(a.snapshot, b.snapshot);
+            assert_ne!(a.cache_hit, b.cache_hit);
+            if a.cache_hit { b } else { a }
+        });
+        assert_eq!(next.changed_records, 2);
+        assert_eq!(next.tombstones, 1);
+        assert!(install(&db, &update).unwrap().cache_hit);
+        assert!(install(&db, &gap).is_err());
+        let foreign = dir.join("foreign.sqlite");
+        let conn = rusqlite::Connection::open(&foreign).unwrap();
+        conn.execute("CREATE TABLE user_data (id TEXT PRIMARY KEY)", [])
+            .unwrap();
+        assert!(install(&foreign, &original).is_err());
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(old.lookup(Selector::Key("A"), 2).unwrap().facts.len(), 2);
+        assert!(old.lookup(Selector::Key("B"), 2).unwrap().facts.is_empty());
+        assert!(Reader::open(&db, &first.snapshot).is_err());
+        let clean = package(
+            dir,
+            "clean",
+            &[("one", "B", "new", ""), ("three", "C", "untouched", "")],
+            None,
+        );
+        let clean_db = dir.join("clean.sqlite");
+        let rebuilt = install(&clean_db, &clean).unwrap();
+        let other = Reader::open(&clean_db, &rebuilt.snapshot).unwrap();
+        for _ in 0..2 {
+            let current = Reader::open(&db, &next.snapshot).unwrap();
+            let changed = current.changed_selectors().unwrap();
+            assert_eq!(
+                changed.keys,
+                std::collections::BTreeSet::from(["A".into(), "B".into()])
+            );
+            assert_eq!(
+                changed.candidates,
+                std::collections::BTreeSet::from(["new".into(), "shared".into()])
+            );
+            for (key, count) in [("A", 0), ("B", 1), ("C", 1)] {
+                let actual = current.lookup(Selector::Key(key), 2).unwrap();
+                let expected = other.lookup(Selector::Key(key), 2).unwrap();
+                assert_eq!(actual.facts.len(), count);
+                assert_eq!(
+                    actual
+                        .facts
+                        .iter()
+                        .map(|f| (&f.fact_key, &f.fields["value"]))
+                        .collect::<Vec<_>>(),
+                    expected
+                        .facts
+                        .iter()
+                        .map(|f| (&f.fact_key, &f.fields["value"]))
+                        .collect::<Vec<_>>()
+                );
+            }
+            assert!(
+                current
+                    .lookup(Selector::Candidate("shared"), 2)
+                    .unwrap()
+                    .facts
+                    .is_empty()
+            );
+            assert_eq!(
+                current.lookup(Selector::Candidate("new"), 2).unwrap().facts[0].fact_key,
+                "one"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_index_cli_stops_at_the_first_excess_posting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ids = (0..4096)
+            .map(|i| format!("record-{i:04}"))
+            .collect::<Vec<_>>();
+        let rows = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                (
+                    id.as_str(),
+                    id.as_str(),
+                    if i < 8 { "hot" } else { id.as_str() },
+                    "",
+                )
+            })
+            .collect::<Vec<_>>();
+        let manifest = package(dir, "skew", &rows, None);
+        let call = |args: &[&str], code: i32| {
+            let executable = env!("CARGO_BIN_EXE_canon");
+            let mut command = if cfg!(target_os = "macos") && code == 0 {
+                let mut timed = Command::new("/usr/bin/time");
+                timed.args(["-l", executable]);
+                timed
+            } else {
+                Command::new(executable)
+            };
+            let out = command
+                .current_dir(dir)
+                .args(["registry", "provider-index", "--database", "index.sqlite"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(code),
+                "{} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            #[cfg(target_os = "macos")]
+            if code == 0 {
+                let timing = String::from_utf8_lossy(&out.stderr);
+                let rss = timing
+                    .lines()
+                    .find(|line| line.contains("maximum resident set size"))
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                assert!(rss > 0);
+                println!("{} peak_rss_bytes={rss}", args[0]);
+            }
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let snapshot = call(
+            &[
+                "--input-manifest",
+                manifest.to_str().unwrap(),
+                "--profile",
+                "skew/profile.yaml",
+            ],
+            0,
+        );
+        let pin = snapshot["snapshot"].as_str().unwrap();
+        let hit = call(
+            &["--snapshot", pin, "--candidate", "hot", "--max-fanout", "8"],
+            0,
+        );
+        assert_eq!(hit["complete"], true);
+        assert_eq!(hit["facts"].as_array().unwrap().len(), 8);
+        assert_eq!(hit["postings_visited"], 8);
+        let overflow = call(
+            &["--snapshot", pin, "--candidate", "hot", "--max-fanout", "7"],
+            0,
+        );
+        assert_eq!(overflow["complete"], false);
+        assert_eq!(overflow["facts"], json!([]));
+        assert_eq!(overflow["postings_visited"], 8);
+        let exact = call(&["--snapshot", pin, "--key", "record-4095"], 0);
+        assert_eq!(exact["postings_visited"], 1);
+        assert_eq!(exact["facts"][0]["fact_key"], "record-4095");
+        let repeated = call(
+            &[
+                "--input-manifest",
+                manifest.to_str().unwrap(),
+                "--profile",
+                "skew/profile.yaml",
+            ],
+            0,
+        );
+        assert_eq!(repeated["cache_hit"], true);
+        assert_eq!(repeated["snapshot"], pin);
+        let conn = rusqlite::Connection::open(dir.join("index.sqlite")).unwrap();
+        for field in ["key_value", "candidate"] {
+            let plan=conn.query_row(&format!("EXPLAIN QUERY PLAN SELECT fact,digest FROM records WHERE {field}=? AND stop IS NULL ORDER BY id LIMIT ?"),
+                rusqlite::params!["hot",9],|row|row.get::<_,String>(3)).unwrap();
+            assert!(plan.starts_with("SEARCH records USING INDEX"), "{plan}");
+        }
+        assert_eq!(
+            call(&["--snapshot", "other", "--key", "record-4095"], 2)["refusal"]["code"],
+            "E_PARSE"
+        );
+        println!(
+            "records=4096 changed_parts={} peak_buffered_records={} hot_visited={} overflow_visited={} exact_visited={} cache_hit={}",
+            snapshot["changed_parts"],
+            snapshot["peak_buffered_records"],
+            hit["postings_visited"],
+            overflow["postings_visited"],
+            exact["postings_visited"],
+            repeated["cache_hit"]
+        );
+    }
+}
+
 #[test]
 fn schema_declares_frozen_source_offline_materializer_boundary() {
     let schema: Value = serde_json::from_str(SCHEMA_JSON).expect("schema parses");

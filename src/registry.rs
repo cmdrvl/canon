@@ -92,6 +92,7 @@ pub use package::{
     plan_registry_package_merge, validate_registry_package,
 };
 pub use provider::frozen;
+pub use provider::index as provider_index;
 pub use provider::projection;
 pub(crate) use provider::search::SearchOptions;
 pub(crate) use provider::search_evidence::SearchEvidenceReport;

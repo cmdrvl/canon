@@ -143,6 +143,7 @@ canon registry export --format dbt-seed|search-index|key-crosswalk|relations-see
 canon registry providers [--emit json|summary | --json]
 canon registry provider-schema <PROVIDER> [--emit json|summary | --json]
 canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COLUMN> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]
+canon registry provider-index --database <PATH> (--input-manifest <JSON> --profile <YAML> | --snapshot <DIGEST> (--key <KEY> | --candidate <VALUE>)) [--max-fanout <N>]
 canon registry search-evidence [--source <SOURCE>] --observations <JSONL> --profile <YAML> [--cache <DIR>] [--input-manifest <JSON>] [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]
 canon registry next-id [PREFIX] --registry <DIR> [--zero-pad <N>] [--emit plain|json | --json]
 canon registry check-id <ID> [--registry <DIR> | --registries <MAP_YAML>] [--emit json|summary | --json]
@@ -321,6 +322,12 @@ On first default use, `canon` copy-migrates an existing legacy `~/.epistemic/wit
 - the cache stores request receipts in `openfigi-search/<request digest without prefix>.json` and exact response bytes in `oci/blobs/sha256/`. Endpoint, query, filters, and page limit identify a capture. Credentials are kept out of receipts. A repeated request uses the existing capture, and `--replay` refuses instead of using the network if the capture is missing or invalid. Use a new cache directory for a fresh capture.
 
 #### Frozen search evidence
+
+`canon registry provider-index --database index.sqlite --input-manifest input.json --profile profile.yaml` verifies the frozen source, facts and locators before activating a SQLite snapshot. Each indexed fact uses its cited `record_id` as `fact_key`. The index binds the source, parser, scope, namespace and candidate field. An ordinary full input starts a new sequence at zero.
+
+A delta declares `delta.previous` with the current snapshot digest, `delta.sequence` with the next integer and `delta.deletion` with `explicit_tombstone`. Its cited records carry `operation` equal to `upsert` or `delete`. A tombstone closes the old postings and retains its source record. Optional effective dates are checked against the cited row. A missing predecessor, skipped sequence or changed scope refuses the transaction.
+
+Use `--snapshot <DIGEST> --key <KEY>` for a normalized namespace lookup or `--snapshot <DIGEST> --candidate <VALUE>` for exact candidate matches. Readers already open retain their snapshot across refresh. New readers check the current digest. A set above `--max-fanout` returns `complete: false`, no facts and the number of postings visited through the first excess match.
 
 `canon registry search-evidence --source frozen --input-manifest input.json --observations filings.jsonl --profile profile.yaml` verifies a local `canon.provider.input.v1` package offline. The manifest pins the profile bytes, version, package bindings, grain, scope and as-of. The profile's `projection` names a `namespace`, a `match_field` and a `surface_field`. The filing's `entity_type`, `context.scope` and `attrs.as_of` must match the profile. Its scalar `attrs` match field selects candidates by exact equality.
 

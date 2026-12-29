@@ -35,12 +35,24 @@ pub struct Input {
     pub profile_blake3: String,
     pub package_bindings: Bindings,
     pub parts: Vec<Part>,
+    /// A delta is a patch to a specific verified snapshot. Ordinary frozen
+    /// packages remain complete snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<Delta>,
     #[serde(default)]
     pub pages: Vec<Page>,
     #[serde(default)]
     pub attempted_network_access: bool,
     #[serde(default)]
     pub used_source_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delta {
+    pub previous: String,
+    pub sequence: u64,
+    pub deletion: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,6 +170,12 @@ pub(super) fn bounded_bytes(path: &Path) -> ProviderSdkResult<Vec<u8>> {
 }
 
 fn validate(input: &Input, profile: &[u8]) -> ProviderSdkResult<Option<Projection>> {
+    if let Some(delta) = &input.delta {
+        digest(&delta.previous, "blake3")?;
+        if delta.sequence == 0 || delta.deletion != "explicit_tombstone" || !input.complete {
+            return Err(error(Code::ArtifactContract, "invalid delta declaration"));
+        }
+    }
     if input.version != INPUT_VERSION
         || input.parts.is_empty()
         || input.origin_ids.is_empty()
@@ -323,6 +341,7 @@ fn verify_locators(
     input: &Input,
     facts: &[ProviderFactRecord],
     projection: Option<&Projection>,
+    indexing: bool,
 ) -> ProviderSdkResult<()> {
     let mut locators = BTreeMap::<(&str, u64), Vec<&ProviderFactRecord>>::new();
     for fact in facts {
@@ -357,6 +376,21 @@ fn verify_locators(
                 let row: Value = serde_json::from_slice(line)
                     .map_err(|_| error(Code::ArtifactContract, "invalid cited row"))?;
                 for fact in cited {
+                    if (indexing || input.delta.is_some())
+                        && (row["record_id"] != fact.fact_key
+                            || fact.fields.get("record_id") != Some(&fact.fact_key)
+                            || ["operation", "effective_from", "effective_to"].iter().any(
+                                |field| {
+                                    fact.fields.get(*field).map(String::as_str)
+                                        != row[*field].as_str()
+                                },
+                            ))
+                    {
+                        return Err(error(
+                            Code::DigestMismatch,
+                            "unbound indexed record or change",
+                        ));
+                    }
                     if let Some(mapping) = projection {
                         for field in [
                             mapping.match_field.as_str(),
@@ -423,6 +457,20 @@ pub fn read(
     profile_path: &Path,
     checkpoint: Option<&Checkpoint>,
     stop_after: Option<usize>,
+) -> ProviderSdkResult<Outcome> {
+    read_inner(manifest_path, profile_path, checkpoint, stop_after, false)
+}
+
+pub(super) fn read_indexed(manifest: &Path, profile: &Path) -> ProviderSdkResult<Outcome> {
+    read_inner(manifest, profile, None, None, true)
+}
+
+fn read_inner(
+    manifest_path: &Path,
+    profile_path: &Path,
+    checkpoint: Option<&Checkpoint>,
+    stop_after: Option<usize>,
+    indexing: bool,
 ) -> ProviderSdkResult<Outcome> {
     let raw = bounded_bytes(manifest_path)?;
     let mut input: Input = serde_json::from_slice(&raw)
@@ -526,7 +574,7 @@ pub fn read(
             return Ok(Outcome::Interrupted(state));
         }
     }
-    verify_locators(root, &input, &facts, projection.as_ref())?;
+    verify_locators(root, &input, &facts, projection.as_ref(), indexing)?;
     let package = finalize_verified_materialization(
         &input.provider_manifest,
         &input.source_manifest,

@@ -281,6 +281,18 @@ pub const COMMAND_SAFETY_DECLARATIONS: &[CommandSafetyDeclaration] = &[
         notes: "live capture writes only the declared cache; replay has no network or writes",
     },
     CommandSafetyDeclaration {
+        command: "registry provider-index",
+        operator_contract_name: Some("registry provider-index"),
+        usage: "canon registry provider-index --database <PATH> --input-manifest <JSON> --profile <YAML>",
+        read_only: false,
+        mutation: MutationClass::CacheOnly,
+        network: NetworkClass::Offline,
+        concurrency: ConcurrencyClass::CacheRaceSafe,
+        platforms: &[PlatformClass::PortablePathUtf8],
+        owned_temp_fixtures_only: true,
+        notes: "verified refresh writes only the declared SQLite index and its journal; pinned queries are read-only",
+    },
+    CommandSafetyDeclaration {
         command: "registry search-evidence",
         operator_contract_name: Some("registry search-evidence"),
         usage: "canon registry search-evidence --observations <JSONL> --profile <YAML> --cache <DIR>",

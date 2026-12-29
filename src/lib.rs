@@ -232,6 +232,7 @@ fn run_command(command: &CanonCommand) -> Result<u8, Box<dyn Error>> {
             RegistrySubcommand::Build(build) => run_registry_build(build),
             RegistrySubcommand::Search(search) => run_registry_search(search),
             RegistrySubcommand::SearchEvidence(search) => run_registry_search_evidence(search),
+            RegistrySubcommand::ProviderIndex(index) => run_registry_provider_index(index),
             RegistrySubcommand::Lint(lint) => run_registry_lint(lint),
             RegistrySubcommand::Providers(providers) => run_registry_providers(providers),
             RegistrySubcommand::ProviderSchema(schema) => run_registry_provider_schema(schema),
@@ -5599,6 +5600,49 @@ fn run_registry_search(search: &cli::RegistrySearchCli) -> Result<u8, Box<dyn Er
             Ok(0)
         }
         Err(refusal) => {
+            println!("{}", serde_json::to_string(&refusal)?);
+            Ok(2)
+        }
+    }
+}
+
+fn run_registry_provider_index(args: &cli::RegistryProviderIndexCli) -> Result<u8, Box<dyn Error>> {
+    use registry::provider_index::{self, Reader, Selector};
+    let result = match (
+        &args.input_manifest,
+        &args.profile,
+        &args.snapshot,
+        &args.key,
+        &args.candidate,
+    ) {
+        (Some(manifest), Some(profile), None, None, None) => {
+            provider_index::refresh(&args.database, manifest, profile)
+                .map(|snapshot| serde_json::json!(snapshot))
+        }
+        (None, None, Some(pin), key, candidate) => {
+            let selector = match (key, candidate) {
+                (Some(key), None) => Selector::Key(key),
+                (None, Some(candidate)) => Selector::Candidate(candidate),
+                _ => return Err("expected exactly one provider selector".into()),
+            };
+            Reader::open(&args.database, pin)
+                .and_then(|reader| reader.lookup(selector, args.max_fanout))
+                .map(|matches| serde_json::json!(matches))
+        }
+        _ => return Err("invalid provider index arguments".into()),
+    };
+    match result {
+        Ok(value) => {
+            println!("{value}");
+            Ok(0)
+        }
+        Err(error) => {
+            let refusal = refusal::create_refusal(
+                RefusalCode::EParse,
+                "Provider index operation refused".to_string(),
+                serde_json::json!({"reason":error.code,"detail":error.message}),
+                Some("canon registry provider-index --help".into()),
+            );
             println!("{}", serde_json::to_string(&refusal)?);
             Ok(2)
         }

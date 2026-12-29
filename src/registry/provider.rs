@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod frozen;
+pub mod index;
 pub mod projection;
 pub(crate) mod search;
 pub(crate) mod search_evidence;

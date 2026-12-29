@@ -2281,6 +2281,104 @@
       "usage": "canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]"
     },
     {
+      "description": "Install a verified full snapshot or ordered delta, or retrieve bounded candidates from a pinned offline provider index",
+      "exit_codes": {
+        "0": {
+          "domain": "positive",
+          "meaning": "Snapshot installed or candidate set returned, including explicit overflow"
+        },
+        "2": {
+          "domain": "error",
+          "meaning": "Invalid input, index or snapshot binding"
+        }
+      },
+      "name": "registry provider-index",
+      "next_command": "canon registry provider-index --help",
+      "options": [
+        {
+          "description": "Dedicated SQLite provider index",
+          "flag": "--database",
+          "name": "database",
+          "required": true,
+          "type": "path"
+        },
+        {
+          "description": "Verified full input or ordered delta",
+          "flag": "--input-manifest",
+          "name": "input_manifest",
+          "type": "path"
+        },
+        {
+          "description": "Profile pinned by the input manifest",
+          "flag": "--profile",
+          "name": "profile",
+          "type": "path"
+        },
+        {
+          "description": "Expected snapshot digest for a lookup",
+          "flag": "--snapshot",
+          "name": "snapshot",
+          "type": "string"
+        },
+        {
+          "description": "Identifier in the declared namespace",
+          "flag": "--key",
+          "name": "key",
+          "type": "string"
+        },
+        {
+          "description": "Exact value of the declared candidate field",
+          "flag": "--candidate",
+          "name": "candidate",
+          "type": "string"
+        },
+        {
+          "default": 100,
+          "description": "Maximum complete posting set to return",
+          "flag": "--max-fanout",
+          "name": "max_fanout",
+          "type": "integer"
+        }
+      ],
+      "output_mode": "json",
+      "output_schema": "provider snapshot or bounded candidate set",
+      "read_only": false,
+      "recovery": {
+        "next_command": "canon registry provider-index --help",
+        "refusal_exit_code": 2
+      },
+      "safety": {
+        "concurrency_class": "CacheRaceSafe",
+        "declaration_command": "registry provider-index",
+        "mutation_class": "CacheOnly",
+        "network_class": "Offline",
+        "notes": "Offline transaction confined to the declared provider index. Queries pin a read transaction.",
+        "owned_temp_fixtures_only": true,
+        "platform_classes": [
+          "PortablePathUtf8"
+        ]
+      },
+      "side_effects": {
+        "appends_witness_ledger": false,
+        "creates_witness_directory": false,
+        "loads_sqlite": true,
+        "reads_input_files": true,
+        "reads_registry_files": false,
+        "reads_stdin": false,
+        "reads_strategy_files": false,
+        "uses_network": false,
+        "writes_deprecation_notices": false,
+        "writes_mapping_sidecars": false,
+        "writes_migration_logs": false,
+        "writes_output_files": true,
+        "writes_project_files": false,
+        "writes_registry_files": false,
+        "writes_work_dir": false
+      },
+      "status": "implemented",
+      "usage": "canon registry provider-index --database <PATH> (--input-manifest <JSON> --profile <YAML> | --snapshot <DIGEST> (--key <KEY> | --candidate <VALUE>)) [--max-fanout <N>]"
+    },
+    {
       "description": "Match verified OpenFIGI receipts or frozen provider facts with filing observations and emit separate provider observations and session evidence",
       "exit_codes": {
         "0": {
@@ -4146,6 +4244,7 @@
       "canon doctor --robot-triage",
       "canon registry build --source <SOURCE> --seed <SEED> --seed-column <COL> --output <DIR> --version <VER> [--incremental] [--max-rows <N>] [--max-bytes <N>] [--batch-size <N>] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>] [--json]",
       "canon registry search [--source <SOURCE>] --seed <SEED> --seed-column <COL> --cache <DIR> [--replay] [--rate-limit-ms <MS>] [--provider-config <KEY=VALUE>]",
+      "canon registry provider-index --database <PATH> (--input-manifest <JSON> --profile <YAML> | --snapshot <DIGEST> (--key <KEY> | --candidate <VALUE>)) [--max-fanout <N>]",
       "canon registry search-evidence [--source <SOURCE>] --observations <JSONL> --profile <YAML> [--cache <DIR>] [--input-manifest <JSON>] [--provider-config <KEY=VALUE>] [--emit json|observations|evidence]",
       "canon registry init --registry <DIR> --registry-id <ID> --prefix <PREFIX> [--zero-pad <N>] [--description <TEXT>] [--emit json|summary | --json]",
       "canon registry export --format dbt-seed|search-index|key-crosswalk|relations-seed|entity-card|lookup-snapshot|link-evidence (--registry <DIR>|--registries <MAP>) [--out <PATH>] [--from <A> --to <B>] [--namespace <CONTEXT>] [--source-file <FILE>...] [--canonical-type <TYPE>...] [--rule-id-prefix <PREFIX>...] [--canonical-iri-prefix <PREFIX>] [--schema-out <schema.yml>] [--anti-collapse-test-out <test.sql>] [--id <ID>...] [--max-bytes <N>] [--parquet] [--emit json|summary | --json]",
