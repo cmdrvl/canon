@@ -48,7 +48,14 @@ mod portable {
 
     impl Runner {
         fn command(&self, args: &[&str], code: i32) -> Vec<u8> {
-            let mut command = Command::new(&self.binary);
+            let timed = cfg!(target_os = "macos") && args.starts_with(&["session", "solve"]);
+            let mut command = if timed {
+                let mut command = Command::new("/usr/bin/time");
+                command.arg("-l").arg(&self.binary);
+                command
+            } else {
+                Command::new(&self.binary)
+            };
             command.env_clear().env("HOME", &self.home);
             if let Some(proxy) = &self.proxy {
                 for variable in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
@@ -56,12 +63,26 @@ mod portable {
                 }
             }
             let out = command.current_dir(&self.cwd).args(args).output().unwrap();
+            if timed && out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let rss = stderr
+                    .lines()
+                    .find(|line| line.contains("maximum resident set size"))
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(rss > 0);
+                println!("session solve peak_rss_bytes={rss}");
+            }
             assert_eq!(
                 out.status.code(),
                 Some(code),
-                "{} exit {:?}",
-                args[0],
-                out.status.code()
+                "{args:?} exit {:?} {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout)
             );
             if args[0] == "registry" && args[1] == "search-evidence" {
                 assert!(out.stderr.is_empty(), "unexpected projection diagnostic");
@@ -1516,6 +1537,518 @@ mod portable {
         assert!(proxy.try_recv().unwrap().is_none());
     }
 
+    // One installed binary processes every stream. The expected partitions are
+    // declared by the filing, independently of the provider responses.
+    fn mixed_publication(installed: &Runner) {
+        use std::{
+            collections::BTreeMap,
+            time::{Duration, Instant},
+        };
+        let start = Instant::now();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let runner = Runner {
+            binary: installed.binary.clone(),
+            cwd: root.to_owned(),
+            home: installed.home.clone(),
+            bundle: installed.bundle.clone(),
+            proxy: None,
+        };
+        let run = |args: &[&str], exit| -> Value {
+            let bytes = runner.command(args, exit);
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let write = |name: &str, data: &str| {
+            fs::write(root.join(name), data).unwrap();
+            format!("blake3:{}", blake3::hash(data.as_bytes()))
+        };
+        let rows = |values: &[Value]| values.iter().map(|v| format!("{v}\n")).collect::<String>();
+        let lei = |i: u32| {
+            let body = format!("123400{i:012}");
+            let check = 98 - format!("{body}00").parse::<u128>().unwrap() % 97;
+            format!("{body}{check:02}")
+        };
+        let day = "2026-03-01";
+        let filing = |id: &str, name: &str, keys: Value| {
+            json!({
+                "obs_id":id,"entity_type":"organisation","surface":name,"keys":keys,
+                "attrs":{"as_of":day},"context":{"scope":"group"},
+                "source":{"channel":"filing","id":"filing","ancestry":{"status":"known","origin_source_ids":["filing:1"]}}
+            })
+        };
+        let mut originals = vec![
+            filing("issuer", "Issuer filing", json!({"lei":lei(1),"cik":"123"})),
+            filing("fund", "Fund filing", json!({"lei":lei(2),"cik":"456"})),
+            filing("parent", "Parent filing", json!({"lei":lei(3)})),
+            filing("retired", "Prior filing", json!({"lei":lei(4)})),
+            filing("unknown", "Unknown filing", json!({})),
+        ];
+        let expected = [
+            ["Issuer filing", "Issuer Ltd", "Issuer Corporation"],
+            ["Fund filing", "Trust Fund", "Trust Registrant"],
+            ["Parent filing", "Group Parent", "Group Parent"],
+            ["Prior filing", "Prior filing", "Prior filing"],
+        ];
+        let key = "BBG000B9XRY4";
+        let note = |id: &str, issuer: &str| {
+            json!({
+                "obs_id":id,"entity_type":"instrument","surface":format!("{issuer}: CLASS A"),
+                "source":{"channel":"filing","id":"fixture","lineage":"filing:1"},
+                "attrs":{"issuer":issuer,"currency":"USD","subtype":"CLASS A","maturity":"2030-04-12"}
+            })
+        };
+        let mut instrument = note("note", "Issuer Ltd");
+        instrument["keys"] = json!({"figi":key,"isin":"US0378331005"});
+        let notes = [instrument, note("partial", "Other Issuer")];
+        write("notes.jsonl", &rows(&notes));
+        write("seed.csv", "query\nIssuer Ltd\nOther Issuer\n");
+        write(
+            "figi.yml",
+            "version: canon.openfigi.match_profile.v1\ndistinct_subtypes: [CLASS A, CLASS B]\n",
+        );
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("base_url=http://{}/v3/search", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            for issuer in ["Issuer Ltd", "Other Issuer"] {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap()
+                    .unwrap();
+                let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                assert_eq!(body["query"], issuer);
+                let mut page = json!({"data":[{"figi":key,"name":issuer,"securityType":"CLASS A","marketSector":"Mtge","ticker":"TWIN 04/12/30","securityDescription":"CLASS A USD"}]});
+                if issuer == "Other Issuer" {
+                    page["next"] = json!("unread");
+                }
+                req.respond(tiny_http::Response::from_string(page.to_string()))
+                    .unwrap();
+            }
+        });
+        let capture = [
+            "registry",
+            "search",
+            "--seed",
+            "seed.csv",
+            "--seed-column",
+            "query",
+            "--cache",
+            "figi",
+            "--provider-config",
+            &endpoint,
+            "--provider-config",
+            "max_pages=1",
+            "--rate-limit-ms",
+            "1",
+        ];
+        let result = run(&capture, 0);
+        worker.join().unwrap();
+        assert_eq!(
+            result["candidate_sets"][1]["status"],
+            "incomplete_pagination"
+        );
+        assert_eq!(
+            result,
+            run(&[capture.as_slice(), &["--replay"]].concat(), 0)
+        );
+        let figi = run(
+            &[
+                "registry",
+                "search-evidence",
+                "--observations",
+                "notes.jsonl",
+                "--profile",
+                "figi.yml",
+                "--cache",
+                "figi",
+                "--provider-config",
+                &endpoint,
+                "--provider-config",
+                "max_pages=1",
+                "--emit",
+                "json",
+            ],
+            0,
+        );
+        assert_eq!(figi["evidence"][0]["type"], "same_key");
+        assert_eq!(figi["evidence"].as_array().unwrap().len(), 1);
+        let mut level1:Vec<_> = ["Issuer Ltd","Trust Fund","Group Parent","Retired"].iter().enumerate().map(|(i,name)|json!({
+            "lei":lei(i as u32+1),"legal_name":name,"entity_status":"ACTIVE","registration_status":"ISSUED"
+        })).collect();
+        level1[3]["entity_status"] = json!("INACTIVE");
+        level1[3]["successors"] =
+            json!([{"lei":lei(1),"effective_date":"2025-01-01","recorded_at":"2025-02-01"}]);
+        let edges:Vec<_> = [1,2].map(|i|json!({"start_node_id":lei(i),"end_node_id":lei(3),"relationship_type":"IS_DIRECTLY_CONSOLIDATED_BY","relationship_status":"ACTIVE","valid_from":"2020-01-01"})).into();
+        let local = |provider: &str,
+                     schema: &str,
+                     mut manifest: Value,
+                     files: BTreeMap<&str, String>| {
+            let profile = json!({"version":format!("canon.{schema}.match_profile.v1"),"grain":"organisation","scope":"group","as_of":day});
+            manifest["profile_blake3"] =
+                json!(write(&format!("{provider}.yml"), &profile.to_string()));
+            manifest["version"] = json!(format!("canon.{schema}.snapshot.v1"));
+            manifest["scope"] = json!("group");
+            manifest["as_of"] = json!(day);
+            manifest["origin_ids"] = json!([provider]);
+            manifest["files"] = json!(files);
+            write(&format!("{provider}.json"), &manifest.to_string());
+        };
+        let gleif = |entities: &[Value]| {
+            local(
+                "gleif",
+                "gleif",
+                json!({"level1":["l1.json"],"level2":["l2.json"],"exceptions":["exceptions.json"]}),
+                BTreeMap::from([
+                    ("l1.json", write("l1.json", &json!(entities).to_string())),
+                    ("l2.json", write("l2.json", &json!(edges).to_string())),
+                    ("exceptions.json", write("exceptions.json", "[]")),
+                ]),
+            )
+        };
+        gleif(&level1);
+        fs::create_dir(root.join("sec")).unwrap();
+        local("sec-edgar","sec_edgar",json!({"index_dir":"sec","submissions_dir":"sec","ciks":["123","456"]}),BTreeMap::from([
+            ("sec/company_tickers_exchange.json",write("sec/company_tickers_exchange.json",&json!({"fields":["cik","name","ticker","exchange"],"data":[[123,"Issuer Corporation","A","NYSE"],[456,"Trust Registrant","B","NYSE"]]}).to_string())),
+            ("sec/cik-lookup-data.txt",write("sec/cik-lookup-data.txt","Issuer Corporation:0000000123:\nTrust Registrant:0000000456:\n")),
+            ("sec/CIK0000000123.json",write("sec/CIK0000000123.json",&json!({"cik":"123","name":"Issuer Corporation","formerNames":[{"name":"Former issuer","from":"2012-01-01","to":"2019-01-01"}]}).to_string())),
+            ("sec/CIK0000000456.json",write("sec/CIK0000000456.json",&json!({"cik":"456","name":"Trust Registrant"}).to_string()))
+        ]));
+        write("filings.jsonl", &rows(&originals));
+        let project = |source: &str| {
+            let database = format!("{source}.sqlite");
+            let profile = format!("{source}.yml");
+            let info = run(
+                &[
+                    "registry",
+                    "provider-index",
+                    "--profile",
+                    &profile,
+                    "--input-manifest",
+                    &format!("{source}.json"),
+                    "--database",
+                    &database,
+                ],
+                0,
+            );
+            let pin = format!("snapshot={}", info["snapshot"].as_str().unwrap());
+            let args = [
+                "registry",
+                "search-evidence",
+                "--source",
+                source,
+                "--profile",
+                &profile,
+                "--cache",
+                &database,
+                "--provider-config",
+                &pin,
+                "--observations",
+                "filings.jsonl",
+                "--emit",
+                "json",
+            ];
+            let result = run(&args, 0);
+            assert_eq!(result, run(&args, 0));
+            result
+        };
+        let sec = project("sec-edgar");
+        let first = project("gleif");
+        let external: Value = serde_json::from_slice(&installed.search("json", 0)).unwrap();
+        assert_eq!(external["selected"], 1);
+        assert_eq!(external["withheld"]["ambiguous"], 1);
+        originals.extend(
+            fs::read_to_string(installed.bundle.join("filings.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()),
+        );
+        assert_eq!(sec["selected"], 2);
+        assert_eq!(first["selected"], 3);
+        assert_eq!(first["withheld"]["inactive_entity"], 1);
+        let mut kinds = serde_json::Map::new();
+        for (grain, prefix) in [("instrument", "INS"), ("organisation", "ORG")] {
+            kinds.insert(grain.into(),json!({"registry":grain,"registry_id":grain,"canonical_type":grain,"prefix":prefix,"zero_pad":4,"alias_file":"aliases.json","key_file":"keys.json"}));
+        }
+        write(
+            "registries.json",
+            &json!({"version":"canon.session.registries.v1","kinds":kinds}).to_string(),
+        );
+        write(
+            "rules.yml",
+            "version: canon.entity.session.rules.v1\nkeys:\n  authoritative: [cik, lei, figi, isin, id.synthetic.external]\ntier_a:\n  evidence_types: [same_key, asserted_alias]\ntier_b:\n  eligible_evidence_types: [attribute_agreement]\n  min_distinct_evidence_types: 2\n  min_distinct_lineages: 2\nstandalone:\n  mint_when_authoritative_key: true\n",
+        );
+        write(
+            "review.yml",
+            "schema_version: canon.session.adjudications.v1\nasserted_by: human:reviewer\ndecisions:\n  - id: fund-is-separate\n    type: distinct\n    left: {observation_id: issuer}\n    right: {observation_id: fund}\n    rationale: Separate registrations in the filing.\n    citations: ['filing:1']\n",
+        );
+        let evidence = vec![
+            json!({"type":"related","left":"note","right":"issuer","basis":{"relation":"issued_by","subject":"note"},"source":{"channel":"filing","id":"fixture","lineage":"filing:1"},"asserted_by":"agent:fixture"}),
+        ];
+        originals.extend(notes);
+        write("originals.jsonl", &rows(&originals));
+        let publish = |work: &str, gleif: &Value, version: &str| {
+            let mut observations = Vec::new();
+            let mut assertions = evidence.clone();
+            for report in [gleif, &sec, &figi, &external] {
+                observations.extend_from_slice(report["observations"].as_array().unwrap());
+                assertions.extend_from_slice(report["evidence"].as_array().unwrap());
+            }
+            write("providers.jsonl", &rows(&observations));
+            write("evidence.jsonl", &rows(&assertions));
+            run(
+                &[
+                    "session",
+                    "init",
+                    "--goal",
+                    "Mixed identity",
+                    "--registries",
+                    "registries.json",
+                    "--work-dir",
+                    work,
+                ],
+                0,
+            );
+            for (verb, file, count) in [
+                ("ingest", "originals.jsonl", originals.len()),
+                ("ingest", "providers.jsonl", observations.len()),
+                ("assert", "evidence.jsonl", assertions.len()),
+            ] {
+                let receipt = run(&["session", verb, work, file], 0);
+                assert_eq!(receipt["accepted"], count, "{receipt}");
+                assert_eq!(receipt["rejected"], json!([]));
+            }
+            assert_eq!(
+                run(
+                    &["session", "assert", work, "--adjudications", "review.yml"],
+                    0
+                )["accepted"],
+                1
+            );
+            let solved = run(&["session", "solve", work, "--rules", "rules.yml"], 0);
+            assert_eq!(solved["summary"]["dangling_evidence"], 0);
+            let committed = run(&["session", "commit", work, "--next-version", version], 0);
+            for grain in ["instrument", "organisation"] {
+                run(&["registry", "lint", grain], 0);
+            }
+            committed
+        };
+        let commit = publish("first", &first, "0.1.0");
+        assert_eq!(commit["minted"].as_array().unwrap().len(), 6, "{commit}");
+        assert_eq!(commit["relations_written"], 4);
+        let exported = run(
+            &[
+                "session",
+                "export",
+                "first",
+                "--format",
+                "evidence-closure",
+                "--out",
+                "closures",
+            ],
+            0,
+        );
+        let closure = exported["closures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| root.join("closures").join(v["directory"].as_str().unwrap()))
+            .map(|dir| fs::read_to_string(dir.join("observations.jsonl")).unwrap())
+            .collect::<String>();
+        for report in [&first, &sec, &figi, &external] {
+            for observation in report["observations"].as_array().unwrap() {
+                assert!(closure.contains(observation["obs_id"].as_str().unwrap()));
+            }
+        }
+        let lookup = |grain: &str, names: &[&str]| {
+            write("tape.csv", &format!("name\n{}\n", names.join("\n")));
+            let args = [
+                "tape.csv",
+                "--registry",
+                grain,
+                "--column",
+                "name",
+                "--explicit",
+                "--plain-json-values",
+                "--no-witness",
+            ];
+            let bytes = runner.command(&args, 1);
+            assert_eq!(bytes, runner.command(&args, 1));
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let orgs = lookup(
+            "organisation",
+            &[
+                "Issuer filing",
+                "Issuer Ltd",
+                "Issuer Corporation",
+                "Fund filing",
+                "Trust Fund",
+                "Trust Registrant",
+                "Group Parent",
+                "Parent filing",
+                "Prior filing",
+                "Former issuer",
+                "Unknown filing",
+                "Retired",
+                "Alfa Research Collective",
+                "Alpha Research Collective",
+                "Beta Analysis Bureau",
+            ],
+        );
+        let ids: BTreeMap<_, _> = orgs["mappings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["input"].as_str().unwrap(),
+                    row["canonical_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(ids.len(), 11);
+        assert_eq!(
+            ids["Alfa Research Collective"],
+            ids["Alpha Research Collective"]
+        );
+        for group in expected {
+            assert!(group.iter().all(|name| ids[name] == ids[group[0]]));
+        }
+        assert_eq!(
+            ids.values()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            5
+        );
+        let ins = lookup(
+            "instrument",
+            &["Issuer Ltd: CLASS A", "Other Issuer: CLASS A"],
+        );
+        assert_eq!(ins["summary"]["resolved"], 1);
+        for grain in ["organisation", "instrument"] {
+            run(
+                &[
+                    "registry",
+                    "export",
+                    "--format",
+                    "key-crosswalk",
+                    "--registry",
+                    grain,
+                    "--out",
+                    &format!("{grain}.csv"),
+                ],
+                0,
+            );
+        }
+        let crosswalk = fs::read_to_string(root.join("organisation.csv")).unwrap();
+        assert!(
+            crosswalk
+                .lines()
+                .any(|line| line.contains(&lei(1)) && line.contains("123"))
+        );
+        let security = fs::read_to_string(root.join("instrument.csv")).unwrap();
+        assert!(security.contains(key) && security.contains("US0378331005"));
+        level1[0]["legal_name"] = json!("Issuer Renamed");
+        gleif(&level1);
+        let corrected = project("gleif");
+        let next = publish("second", &corrected, "0.1.1");
+        assert_eq!(next["minted"], json!([]), "{next}");
+        let reread = lookup(
+            "organisation",
+            &[
+                "Issuer filing",
+                "Issuer Renamed",
+                "Trust Fund",
+                "Unknown filing",
+            ],
+        );
+        assert_eq!(reread["summary"]["resolved"], 3);
+        assert!(
+            reread["mappings"].as_array().unwrap().iter().any(
+                |v| v["input"] == "Issuer Renamed" && v["canonical_id"] == ids["Issuer filing"]
+            )
+        );
+        let veto = root.join("organisation/_escrow/cannot_link.jsonl");
+        let before = fs::read_to_string(&veto).unwrap();
+        let constraint: Value = serde_json::from_str(&before).unwrap();
+        assert_eq!(constraint["left_key"], "cik:123");
+        assert_eq!(constraint["right_key"], "cik:456");
+        assert_eq!(constraint["reason"], "distinct");
+        let correction = json!({"op":"supersede","superseded":ids["Prior filing"],"successor":ids["Issuer filing"],"succession":"merged_into","effective_date":"2025-01-01","inputs":["Successor notice"],"reviewer":"human:reviewer","evidence_ids":["filing:1"],"reason":"Reviewed successor in the filing","source":{"channel":"filing","id":"filing:1"}});
+        write("correction.jsonl", &rows(&[correction]));
+        let fix = [
+            "registry",
+            "correct",
+            "--registry",
+            "organisation",
+            "--from",
+            "correction.jsonl",
+            "--next-version",
+            "0.1.2",
+        ];
+        assert_eq!(run(&fix, 0)["outcome"], "applied");
+        assert_eq!(run(&fix, 0)["outcome"], "already_applied");
+        let constraints = fs::read_to_string(veto).unwrap();
+        assert!(constraints.starts_with(&before));
+        let added: Value = serde_json::from_str(&constraints[before.len()..]).unwrap();
+        assert_eq!(added["reason"], "superseded");
+        let merge = json!({
+            "op":"merge","survivor":ids["Issuer filing"],"retired":ids["Fund filing"],
+            "reviewer":"human:reviewer","evidence_ids":["filing:1"],"reason":"Proposed common identity",
+            "source":{"solve_hash":"blake3:solve","cluster_id":"cluster:issuer"}
+        });
+        write("merge.jsonl", &rows(&[merge]));
+        let refused = run(
+            &[
+                "registry",
+                "correct",
+                "--registry",
+                "organisation",
+                "--from",
+                "merge.jsonl",
+                "--next-version",
+                "0.1.3",
+            ],
+            2,
+        );
+        assert!(refused.to_string().contains("cannot-link"), "{refused}");
+        assert_eq!(
+            fs::read_to_string(root.join("organisation/_escrow/cannot_link.jsonl")).unwrap(),
+            constraints
+        );
+        run(&["registry", "lint", "organisation"], 0);
+        let readback = lookup(
+            "organisation",
+            &[
+                "Prior filing",
+                "Successor notice",
+                "Trust Fund",
+                "Unknown filing",
+            ],
+        );
+        let mapped = readback["mappings"].as_array().unwrap();
+        let old = mapped
+            .iter()
+            .find(|v| v["input"] == "Prior filing")
+            .unwrap();
+        assert_eq!(old["canonical_id"], ids["Prior filing"]);
+        assert_eq!(old["succession"]["superseded_by"], ids["Issuer filing"]);
+        assert!(
+            mapped
+                .iter()
+                .any(|v| v["input"] == "Successor notice"
+                    && v["canonical_id"] == ids["Issuer filing"])
+        );
+        assert!(
+            mapped
+                .iter()
+                .any(|v| v["input"] == "Trust Fund" && v["canonical_id"] == ids["Fund filing"])
+        );
+        println!(
+            "mixed replay: 9 filings, 6 minted, 4 relations, 3 unresolved, 0 duplicate mints, elapsed_ms={}",
+            start.elapsed().as_millis()
+        );
+    }
+
     #[test]
     fn external_binary_frozen_intake() {
         let selection = (
@@ -1598,6 +2131,7 @@ mod portable {
             expected["report"],
             expected["profile"]
         );
+        mixed_publication(&original);
         let first = original.replay(&expected);
         let moved = stage("relocated with spaces");
         fs::rename(&original.bundle, tmp.path().join("offline")).unwrap();
